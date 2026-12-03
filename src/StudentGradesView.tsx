@@ -479,6 +479,12 @@ export default function StudentGradesView({
     return assignments.find((a) => a.id === selectedAssignmentId);
   }, [assignments, selectedAssignmentId]);
 
+  // Students in selected class (Input mode) sorted by class & name
+  const studentsInInputClass = useMemo(() => {
+    const classSt = students.filter((s) => s.class === selectedClassInput);
+    return classSt.slice().sort(compareStudentsByClass);
+  }, [students, selectedClassInput]);
+
   // Load scores when selected assignment changes
   useEffect(() => {
     if (!selectedAssignmentId) {
@@ -490,22 +496,29 @@ export default function StudentGradesView({
     if (found) {
       const strScores: Record<string, string> = {};
       const hasScores = Object.keys(found.scores || {}).length > 0;
-      Object.entries(found.scores || {}).forEach(([stId, val]) => {
-        strScores[stId] = val !== undefined && val !== null ? String(val) : '';
+      const isPtsOrAsas = found.title === 'PTS' || found.title === 'ASAS';
+      
+      studentsInInputClass.forEach((st) => {
+        const existingVal = found.scores[st.id];
+        if (existingVal !== undefined && existingVal !== null && String(existingVal).trim() !== '') {
+          strScores[st.id] = String(existingVal);
+        } else {
+          strScores[st.id] = isPtsOrAsas ? '' : '0';
+        }
       });
+
       setScoresInput(strScores);
       setIsScoresDisabled(hasScores);
     } else {
-      setScoresInput({});
+      const isPtsOrAsas = selectedAssignmentObj?.title === 'PTS' || selectedAssignmentObj?.title === 'ASAS';
+      const strScores: Record<string, string> = {};
+      studentsInInputClass.forEach((st) => {
+        strScores[st.id] = isPtsOrAsas ? '' : '0';
+      });
+      setScoresInput(strScores);
       setIsScoresDisabled(false);
     }
-  }, [selectedAssignmentId, assignments]);
-
-  // Students in selected class (Input mode) sorted by class & name
-  const studentsInInputClass = useMemo(() => {
-    const classSt = students.filter((s) => s.class === selectedClassInput);
-    return classSt.slice().sort(compareStudentsByClass);
-  }, [students, selectedClassInput]);
+  }, [selectedAssignmentId, assignments, studentsInInputClass, selectedAssignmentObj]);
 
   // Edit Assignment Modal States
   const [isEditingAssignmentModal, setIsEditingAssignmentModal] = useState(false);
@@ -630,14 +643,12 @@ export default function StudentGradesView({
     setIsSaving(true);
     const uid = activeAuth?.currentUser?.uid || 'guest';
 
-    // Format clean scores object
+    // Format clean scores object (defaulting to 0 if empty or invalid)
     const cleanScores: Record<string, number | string> = {};
-    Object.entries(scoresInput).forEach(([stId, val]) => {
-      const v = (val || '').trim();
-      if (v !== '') {
-        const num = Number(v);
-        cleanScores[stId] = !isNaN(num) ? num : v;
-      }
+    studentsInInputClass.forEach((st) => {
+      const val = (scoresInput[st.id] ?? '0').toString().trim();
+      const num = Number(val);
+      cleanScores[st.id] = !isNaN(num) ? num : 0;
     });
 
     const updatedAssignment: StudentAssignment = {
@@ -665,6 +676,102 @@ export default function StudentGradesView({
     } finally {
       setIsSaving(false);
     }
+  };
+
+  // Handler: Import Excel Grades with columns [Nama Lengkap Siswa, NIS, Nilai]
+  const handleImportExcelGrades = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!selectedAssignmentId) {
+      showToast?.('Pilih atau buat tugas terlebih dahulu sebelum mengimpor nilai Excel.', 'error');
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async (evt) => {
+      try {
+        const data = new Uint8Array(evt.target?.result as ArrayBuffer);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[firstSheetName];
+        
+        // Convert to JSON array
+        const rawJson = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { header: 1 });
+        if (!rawJson || rawJson.length < 2) {
+          showToast?.('File Excel kosong atau format tidak sesuai.', 'error');
+          e.target.value = '';
+          return;
+        }
+
+        // Find header row (looking for 'Nama', 'NIS', 'Nilai')
+        let headerRowIdx = 0;
+        let colNameIdx = -1;
+        let colNisIdx = -1;
+        let colScoreIdx = -1;
+
+        for (let i = 0; i < Math.min(5, rawJson.length); i++) {
+          const row = rawJson[i] as unknown[];
+          if (!row) continue;
+          for (let j = 0; j < row.length; j++) {
+            const cellStr = String(row[j] || '').toLowerCase().trim();
+            if (cellStr.includes('nama')) colNameIdx = j;
+            if (cellStr.includes('nis')) colNisIdx = j;
+            if (cellStr.includes('nilai') || cellStr.includes('score')) colScoreIdx = j;
+          }
+          if (colNameIdx !== -1 || colNisIdx !== -1 || colScoreIdx !== -1) {
+            headerRowIdx = i;
+            break;
+          }
+        }
+
+        // Fallback standard columns if headers not found strictly
+        if (colNameIdx === -1) colNameIdx = 0;
+        if (colNisIdx === -1) colNisIdx = 1;
+        if (colScoreIdx === -1) colScoreIdx = 2;
+
+        const newScoresInput = { ...scoresInput };
+        let matchedCount = 0;
+
+        for (let i = headerRowIdx + 1; i < rawJson.length; i++) {
+          const row = rawJson[i] as unknown[];
+          if (!row || row.length === 0) continue;
+
+          const nameVal = String(row[colNameIdx] || '').trim();
+          const nisVal = String(row[colNisIdx] || '').trim();
+          const scoreVal = row[colScoreIdx];
+
+          if (!nameVal && !nisVal) continue;
+
+          // Match student in current class by NIS or Name
+          const matchedStudent = studentsInInputClass.find(st => {
+            const stNis = String(st.nisn || '').trim();
+            const stName = st.name.toLowerCase().trim();
+            if (nisVal && stNis && stNis === nisVal) return true;
+            if (nameVal && stName === nameVal.toLowerCase()) return true;
+            return false;
+          });
+
+          if (matchedStudent) {
+            const numScore = Number(scoreVal);
+            const finalScore = !isNaN(numScore) ? numScore : 0;
+            newScoresInput[matchedStudent.id] = String(finalScore);
+            matchedCount++;
+          }
+        }
+
+        setScoresInput(newScoresInput);
+        setIsScoresDisabled(false);
+        showToast?.(`Berhasil mengimpor nilai untuk ${matchedCount} siswa dari Excel! Klik "Simpan Nilai" untuk menyimpan ke database.`, 'success');
+      } catch (err) {
+        console.error('Error parsing excel grades:', err);
+        showToast?.('Gagal membaca file Excel. Pastikan format kolom [Nama Lengkap Siswa, NIS, Nilai].', 'error');
+      } finally {
+        e.target.value = '';
+      }
+    };
+    reader.readAsArrayBuffer(file);
   };
 
   // Handler: Open Delete Assignment Confirmation Modal
@@ -1824,7 +1931,19 @@ export default function StudentGradesView({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Import Excel Grades Button */}
+                  <label className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md active:scale-95" title="Impor Nilai dari File Excel dengan format: Nama Lengkap Siswa, NIS, Nilai">
+                    <Download className="w-4 h-4 text-white rotate-180" />
+                    <span>Import Excel Nilai</span>
+                    <input
+                      type="file"
+                      accept=".xlsx, .xls, .csv"
+                      onChange={handleImportExcelGrades}
+                      className="hidden"
+                    />
+                  </label>
+
                   {isScoresDisabled && selectedAssignmentId && (
                     <button
                       type="button"
@@ -2140,13 +2259,16 @@ export default function StudentGradesView({
                               {activeAssignmentsColumns.map((assign) => {
                                 const scoreVal = assign.scores[student.id];
                                 const hasScore = scoreVal !== undefined && scoreVal !== null && scoreVal !== '';
+                                const isPtsOrAsas = assign.title === 'PTS' || assign.title === 'ASAS';
 
                                 return (
                                   <td key={assign.id} className="p-3 sm:p-3.5 text-center font-extrabold text-slate-800 text-xs sm:text-sm border border-slate-300">
                                     {hasScore ? (
                                       scoreVal
-                                    ) : (
+                                    ) : isPtsOrAsas ? (
                                       <span className="text-slate-400 font-medium">-</span>
+                                    ) : (
+                                      <span className="text-slate-800 font-extrabold">0</span>
                                     )}
                                   </td>
                                 );
