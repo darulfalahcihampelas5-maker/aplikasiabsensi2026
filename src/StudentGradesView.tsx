@@ -19,7 +19,10 @@ import {
   Printer,
   FileDown,
   UserCheck,
-  Sliders
+  Sliders,
+  Eye,
+  AlertCircle,
+  FileSpreadsheet
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
@@ -194,6 +197,12 @@ export default function StudentGradesView({
   });
   const [assignmentFilterPreview, setAssignmentFilterPreview] = useState<string>('all');
   const [searchStudentQuery, setSearchStudentQuery] = useState<string>('');
+  const [completenessFilterPreview, setCompletenessFilterPreview] = useState<'all' | 'complete' | 'incomplete'>('all');
+
+  // Excel Export Preview Modal states
+  const [isExcelPreviewModalOpen, setIsExcelPreviewModalOpen] = useState<boolean>(false);
+  const [excelPreviewFilter, setExcelPreviewFilter] = useState<'all' | 'complete' | 'incomplete'>('all');
+  const [includeStatusColInExcel, setIncludeStatusColInExcel] = useState<boolean>(false);
 
   // Signer states for official reports & Excel export
   const [leftSignerRole, setLeftSignerRole] = useState<SignerRoleType>('kepala_sekolah');
@@ -841,6 +850,99 @@ export default function StudentGradesView({
     return list.slice().sort(compareStudentsByClass);
   }, [students, selectedClassPreview, searchStudentQuery]);
 
+  // Helper: Check student grade completeness ("Sudah Lengkap" vs "Belum Lengkap")
+  const getStudentCompleteness = (
+    studentId: string,
+    columnsToCheck: StudentAssignment[],
+    forceSingleFilter?: boolean
+  ) => {
+    const isSingleFilter =
+      forceSingleFilter !== undefined
+        ? forceSingleFilter
+        : assignmentFilterPreview !== 'all' && columnsToCheck.length === 1;
+
+    let requiredAssignments = columnsToCheck;
+
+    if (!isSingleFilter) {
+      const activeOnes = columnsToCheck.filter((assign) => {
+        const upperTitle = assign.title.trim().toUpperCase();
+        if (upperTitle !== 'PTS' && upperTitle !== 'ASAS') {
+          return true;
+        }
+        // Include PTS / ASAS in completeness check once at least one student in class has a recorded score
+        return Object.values(assign.scores || {}).some(
+          (v) => v !== undefined && v !== null && String(v).trim() !== '' && String(v).trim() !== '-'
+        );
+      });
+      requiredAssignments = activeOnes.length > 0 ? activeOnes : columnsToCheck;
+    }
+
+    if (requiredAssignments.length === 0) {
+      return {
+        isComplete: true,
+        missingTitles: [] as string[],
+        filledCount: 0,
+        requiredCount: 0,
+        requiredIds: new Set<string>()
+      };
+    }
+
+    const missingTitles: string[] = [];
+    const requiredIds = new Set<string>(requiredAssignments.map((a) => a.id));
+
+    requiredAssignments.forEach((assign) => {
+      const rawVal = assign.scores?.[studentId];
+      const strVal = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
+      const numVal = Number(strVal);
+      // 0 (default for unsubmitted tasks/exams), blank, or '-' indicates incomplete
+      const isMissing = strVal === '' || strVal === '-' || isNaN(numVal) || numVal <= 0;
+      if (isMissing) {
+        missingTitles.push(assign.title);
+      }
+    });
+
+    return {
+      isComplete: missingTitles.length === 0,
+      missingTitles,
+      filledCount: requiredAssignments.length - missingTitles.length,
+      requiredCount: requiredAssignments.length,
+      requiredIds
+    };
+  };
+
+  // Completeness map and filtered lists for Preview & Excel Preview Modal
+  const studentCompletenessMap = useMemo(() => {
+    const map: Record<
+      string,
+      { isComplete: boolean; missingTitles: string[]; filledCount: number; requiredCount: number; requiredIds: Set<string> }
+    > = {};
+    studentsInPreviewClass.forEach((student) => {
+      map[student.id] = getStudentCompleteness(student.id, activeAssignmentsColumns);
+    });
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studentsInPreviewClass, activeAssignmentsColumns, assignmentFilterPreview]);
+
+  const completeStudentsPreview = useMemo(() => {
+    return studentsInPreviewClass.filter((s) => studentCompletenessMap[s.id]?.isComplete);
+  }, [studentsInPreviewClass, studentCompletenessMap]);
+
+  const incompleteStudentsPreview = useMemo(() => {
+    return studentsInPreviewClass.filter((s) => !studentCompletenessMap[s.id]?.isComplete);
+  }, [studentsInPreviewClass, studentCompletenessMap]);
+
+  const filteredPreviewStudents = useMemo(() => {
+    if (completenessFilterPreview === 'complete') return completeStudentsPreview;
+    if (completenessFilterPreview === 'incomplete') return incompleteStudentsPreview;
+    return studentsInPreviewClass;
+  }, [completenessFilterPreview, studentsInPreviewClass, completeStudentsPreview, incompleteStudentsPreview]);
+
+  const excelPreviewStudents = useMemo(() => {
+    if (excelPreviewFilter === 'complete') return completeStudentsPreview;
+    if (excelPreviewFilter === 'incomplete') return incompleteStudentsPreview;
+    return studentsInPreviewClass;
+  }, [excelPreviewFilter, studentsInPreviewClass, completeStudentsPreview, incompleteStudentsPreview]);
+
   // Helper: Calculate attendance percentage (rounded integer, no '%' symbol, no decimals)
   const getStudentAttendanceScore = (studentId: string, className: string): number => {
     if (!attendanceSessions || attendanceSessions.length === 0) return 0;
@@ -899,23 +1001,35 @@ export default function StudentGradesView({
   const generateAndExportExcel = (
     targetClass: string,
     studentList: Student[],
-    assignmentList: StudentAssignment[]
+    assignmentList: StudentAssignment[],
+    options?: {
+      allClassAssignmentsForRapor?: StudentAssignment[];
+      completenessFilter?: 'all' | 'complete' | 'incomplete';
+      includeStatusColumn?: boolean;
+    }
   ) => {
     if (studentList.length === 0) {
       showToast?.('Tidak ada data siswa untuk diekspor.', 'error');
       return;
     }
 
+    const completenessFilter = options?.completenessFilter || 'all';
+    const includeStatusColumn = Boolean(options?.includeStatusColumn);
+    const raporAssignmentsSource = options?.allClassAssignmentsForRapor || assignmentList;
+
     const rawMapel = (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
     const mapel = rawMapel ? rawMapel.toUpperCase() : '';
     const tahun = (effectiveProfile.tahunPelajaran || '').trim();
     const tanggalUpdateStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
 
-    // 1. Table Headers: with "Nilai Rapor" replacing "Rata-Rata"
+    // 1. Table Headers: with optional Status Kelengkapan and "Nilai Rapor"
     const tableHeaders = ['No', 'Nama Lengkap Siswa', 'Nis', 'Nilai Kehadiran'];
     assignmentList.forEach((assign) => {
       tableHeaders.push(assign.title);
     });
+    if (includeStatusColumn) {
+      tableHeaders.push('Status Kelengkapan');
+    }
     if (assignmentList.length > 0) {
       tableHeaders.push('Nilai Rapor');
     }
@@ -931,47 +1045,60 @@ export default function StudentGradesView({
         getStudentAttendanceScore(student.id, targetClass)
       ];
 
-      let totalScore = 0;
-      let gradedCount = 0;
-
       assignmentList.forEach((assign) => {
         const val = assign.scores?.[student.id];
-        if (val !== undefined && val !== null && val !== '') {
+        const isPtsOrAsas = assign.title.trim().toUpperCase() === 'PTS' || assign.title.trim().toUpperCase() === 'ASAS';
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
           const num = Number(val);
           if (!isNaN(num)) {
             rowData.push(num);
-            totalScore += num;
-            gradedCount++;
           } else {
             rowData.push(String(val));
           }
         } else {
-          rowData.push('-');
+          rowData.push(isPtsOrAsas ? '-' : 0);
         }
       });
 
+      if (includeStatusColumn) {
+        const comp = getStudentCompleteness(student.id, assignmentList);
+        rowData.push(
+          comp.isComplete
+            ? 'Sudah Lengkap'
+            : `Belum Lengkap (${comp.missingTitles.join(', ')})`
+        );
+      }
+
       if (assignmentList.length > 0) {
-        rowData.push(gradedCount > 0 ? Math.round(totalScore / gradedCount) : '-');
+        rowData.push(calculateRaporScore(student.id, targetClass, raporAssignmentsSource));
       }
 
       return rowData;
     });
 
     // 3. Official Kop Surat & Title Rows
+    const filterTitleTag =
+      completenessFilter === 'complete'
+        ? ' (NILAI SUDAH LENGKAP)'
+        : completenessFilter === 'incomplete'
+        ? ' (NILAI BELUM LENGKAP)'
+        : '';
     const rowTitle1 = ['PEMERINTAH PROVINSI JAWA BARAT'];
     const rowTitle2 = ['DINAS PENDIDIKAN PROVINSI JAWA BARAT'];
     const rowTitle3 = ['CABANG DINAS PENDIDIKAN WILAYAH VI'];
     const rowTitle4 = ['SMA NEGERI 1 CILILIN'];
     const rowTitle5 = ['Jalan Radio Cililin Telp. (022) 6940049 Cililin, Kab. Bandung Barat 40562'];
     const rowTitle6 = ['Website: www.sman1cililin.sch.id | Email: sman1_cililin@yahoo.co.id'];
-    const rowTitle7 = [mapel ? `REKAPITULASI NILAI MATA PELAJARAN ${mapel}` : 'REKAPITULASI NILAI MATA PELAJARAN'];
+    const rowTitle7 = [
+      (mapel ? `REKAPITULASI NILAI MATA PELAJARAN ${mapel}` : 'REKAPITULASI NILAI MATA PELAJARAN') + filterTitleTag
+    ];
     const rowTitle8 = [tahun ? `TAHUN PELAJARAN ${tahun}` : 'TAHUN PELAJARAN'];
 
     // Row 9: Split into Left: Tanggal Update Data, Right: Kelas
     const splitCol = Math.max(Math.floor(numCols / 2), 2);
     const rowTitle9 = Array(numCols).fill('');
     rowTitle9[0] = `Tanggal Update Data : ${tanggalUpdateStr}`;
-    rowTitle9[splitCol] = `Kelas : ${targetClass}`;
+    rowTitle9[splitCol] = `Kelas : ${targetClass} (${studentList.length} Siswa)`;
 
     // Pad title rows with empty strings so all merged cells are initialized
     for (let i = 1; i < numCols; i++) {
@@ -1101,6 +1228,7 @@ export default function StudentGradesView({
       if (header === 'No') return { wch: 6 };
       if (header === 'Nis') return { wch: 14 };
       if (header === 'Nilai Kehadiran') return { wch: 16 };
+      if (header === 'Status Kelengkapan') return { wch: 28 };
       if (header === 'Nilai Rapor') return { wch: 15 };
       if (header === 'Nama Lengkap Siswa' || header === 'Nama Siswa') return { wch: 28 };
       // Seluruh kolom Tugas-Tugas berukuran presisi 15
@@ -1253,24 +1381,43 @@ export default function StudentGradesView({
         const headerTitle = tableHeaders[c];
         const isNameCol = headerTitle === 'Nama Lengkap Siswa' || headerTitle === 'Nama Siswa';
         const isRaporCol = headerTitle === 'Nilai Rapor';
+        const isStatusCol = headerTitle === 'Status Kelengkapan';
 
         let cellValue = worksheet[ref].v;
         if (isRaporCol) {
-          cellValue = calculateRaporScore(studentList[r - startDataRow].id, targetClass, assignmentList);
+          cellValue = calculateRaporScore(studentList[r - startDataRow].id, targetClass, raporAssignmentsSource);
           worksheet[ref].v = cellValue;
           worksheet[ref].t = 'n';
         }
 
+        const statusStr = isStatusCol ? String(cellValue || '') : '';
+        const isCompleteStatus = isStatusCol && statusStr.startsWith('Sudah Lengkap');
+        const isIncompleteStatus = isStatusCol && statusStr.startsWith('Belum Lengkap');
+
         worksheet[ref].s = {
           font: {
-            bold: isRaporCol,
-            color: { rgb: isRaporCol ? '15803D' : '1E293B' },
+            bold: isRaporCol || isStatusCol,
+            color: {
+              rgb: isRaporCol
+                ? '15803D'
+                : isCompleteStatus
+                ? '15803D'
+                : isIncompleteStatus
+                ? 'B45309'
+                : '1E293B'
+            },
             sz: isRaporCol ? 14 : 10,
             name: 'Calibri'
           },
-          alignment: { horizontal: isNameCol ? 'left' : 'center', vertical: 'center', wrapText: true },
+          alignment: { horizontal: isNameCol || isIncompleteStatus ? 'left' : 'center', vertical: 'center', wrapText: true },
           border: tableBorder,
-          ...(isRaporCol ? { fill: { fgColor: { rgb: 'F0FDF4' } } } : {})
+          ...(isRaporCol
+            ? { fill: { fgColor: { rgb: 'F0FDF4' } } }
+            : isCompleteStatus
+            ? { fill: { fgColor: { rgb: 'DCFCE7' } } }
+            : isIncompleteStatus
+            ? { fill: { fgColor: { rgb: 'FEF3C7' } } }
+            : {})
         };
       }
     }
@@ -1330,10 +1477,25 @@ export default function StudentGradesView({
     XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName);
 
     const dateStr = format(new Date(), 'yyyyMMdd');
-    const filename = `Rekap_Nilai_Siswa_Kelas_${targetClass.replace(/\s+/g, '_')}_${dateStr}.xlsx`;
+    const filterFileSuffix =
+      completenessFilter === 'complete'
+        ? '_Sudah_Lengkap'
+        : completenessFilter === 'incomplete'
+        ? '_Belum_Lengkap'
+        : '';
+    const filename = `Rekap_Nilai_Siswa_Kelas_${targetClass.replace(/\s+/g, '_')}${filterFileSuffix}_${dateStr}.xlsx`;
     XLSX.writeFile(workbook, filename);
 
-    showToast?.(`Rekap nilai kelas ${targetClass} berhasil diekspor (Format Cetak F4 ${isAutoLandscape ? 'Landscape' : 'Portrait'})!`, 'success');
+    const filterLabelToast =
+      completenessFilter === 'complete'
+        ? ' (Sudah Lengkap)'
+        : completenessFilter === 'incomplete'
+        ? ' (Belum Lengkap)'
+        : '';
+    showToast?.(
+      `Rekap nilai${filterLabelToast} kelas ${targetClass} berhasil diekspor (Format Cetak F4 ${isAutoLandscape ? 'Landscape' : 'Portrait'})!`,
+      'success'
+    );
   };
 
   // Handler: Build and export / print PDF on F4 paper with auto landscape/portrait
@@ -1603,9 +1765,20 @@ export default function StudentGradesView({
     }
   };
 
-  // Handler: Export Preview Nilai to Excel (.xlsx)
+  // Handler: Open Excel Export Preview Modal before downloading (.xlsx)
   const handleExportExcelPreview = () => {
-    generateAndExportExcel(selectedClassPreview, studentsInPreviewClass, classAssignmentsPreview);
+    setExcelPreviewFilter(completenessFilterPreview);
+    setIsExcelPreviewModalOpen(true);
+  };
+
+  // Handler: Confirm and download Excel from Preview Modal
+  const handleExecuteExcelExport = () => {
+    generateAndExportExcel(selectedClassPreview, excelPreviewStudents, activeAssignmentsColumns, {
+      allClassAssignmentsForRapor: classAssignmentsPreview,
+      completenessFilter: excelPreviewFilter,
+      includeStatusColumn: includeStatusColInExcel
+    });
+    setIsExcelPreviewModalOpen(false);
   };
 
   // Handler: Print / Download PDF
@@ -2092,14 +2265,14 @@ export default function StudentGradesView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
-                  {/* Export Excel Button */}
+                  {/* Export Excel Button (opens Preview Modal first) */}
                   <button
                     type="button"
                     onClick={handleExportExcelPreview}
                     className="flex-1 md:flex-none px-5 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#8dc63f]/30 active:scale-95"
-                    title="Eksport Rekap Nilai ke File Excel (.xlsx) dengan Format Kertas F4 & Tanda Tangan"
+                    title="Lihat Preview Nilai Sudah Lengkap / Belum Lengkap sebelum Ekspor Excel (.xlsx)"
                   >
-                    <Download className="w-4 h-4" />
+                    <FileSpreadsheet className="w-4 h-4" />
                     <span>Eksport Excel</span>
                   </button>
 
@@ -2129,6 +2302,7 @@ export default function StudentGradesView({
                     onChange={(e) => {
                       setSelectedClassPreview(e.target.value);
                       setAssignmentFilterPreview('all');
+                      setCompletenessFilterPreview('all');
                     }}
                     className="w-full p-3 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none"
                   >
@@ -2182,6 +2356,59 @@ export default function StudentGradesView({
                   />
                 </div>
               </div>
+
+              {/* Status Kelengkapan Nilai Filter Pills */}
+              {studentsInPreviewClass.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-extrabold text-slate-600 mr-1">Filter Kelengkapan Nilai:</span>
+                    <button
+                      type="button"
+                      onClick={() => setCompletenessFilterPreview('all')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
+                        completenessFilterPreview === 'all'
+                          ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Semua ({studentsInPreviewClass.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCompletenessFilterPreview('complete')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                        completenessFilterPreview === 'complete'
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCompletenessFilterPreview('incomplete')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                        completenessFilterPreview === 'incomplete'
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                          : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleExportExcelPreview}
+                    className="self-start sm:self-auto px-3.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Preview Sebelum Ekspor Excel</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Table Preview Nilai */}
@@ -2189,6 +2416,21 @@ export default function StudentGradesView({
               {studentsInPreviewClass.length === 0 ? (
                 <div className="text-center py-12 text-slate-500 italic">
                   Tidak ada data siswa ditemukan di kelas {selectedClassPreview}.
+                </div>
+              ) : filteredPreviewStudents.length === 0 ? (
+                <div className="text-center py-12 px-4 bg-slate-50 rounded-2xl border border-dashed border-slate-300 space-y-2">
+                  <p className="text-sm font-extrabold text-slate-700">
+                    {completenessFilterPreview === 'incomplete'
+                      ? 'Semua siswa pada filter ini nilainya sudah lengkap!'
+                      : 'Belum ada siswa dengan nilai lengkap pada filter ini.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCompletenessFilterPreview('all')}
+                    className="px-4 py-1.5 bg-slate-800 text-white text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-700"
+                  >
+                    Tampilkan Semua Siswa
+                  </button>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -2237,6 +2479,10 @@ export default function StudentGradesView({
                             </th>
                           ))}
 
+                          <th className="p-3 sm:p-3.5 font-black text-slate-800 text-center min-w-[140px] border border-slate-300 bg-slate-100">
+                            Status Nilai
+                          </th>
+
                           {activeAssignmentsColumns.length > 0 && (
                             <th className="p-3 sm:p-3.5 font-black text-[#5a8c20] text-center w-28 bg-[#8dc63f]/20 border border-slate-300">
                               Nilai Rapor
@@ -2245,7 +2491,8 @@ export default function StudentGradesView({
                         </tr>
                       </thead>
                       <tbody className="bg-white">
-                        {studentsInPreviewClass.map((student, idx) => {
+                        {filteredPreviewStudents.map((student, idx) => {
+                          const comp = studentCompletenessMap[student.id];
                           return (
                             <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
                               <td className="p-3 sm:p-3.5 text-center font-bold text-slate-600 border border-slate-300">{idx + 1}</td>
@@ -2258,21 +2505,51 @@ export default function StudentGradesView({
                               {/* Scores for each assignment */}
                               {activeAssignmentsColumns.map((assign) => {
                                 const scoreVal = assign.scores[student.id];
-                                const hasScore = scoreVal !== undefined && scoreVal !== null && scoreVal !== '';
+                                const hasScore = scoreVal !== undefined && scoreVal !== null && String(scoreVal).trim() !== '';
                                 const isPtsOrAsas = assign.title === 'PTS' || assign.title === 'ASAS';
+                                const isRequiredMissing =
+                                  comp?.requiredIds.has(assign.id) &&
+                                  (!hasScore || String(scoreVal).trim() === '-' || Number(scoreVal) <= 0);
 
                                 return (
-                                  <td key={assign.id} className="p-3 sm:p-3.5 text-center font-extrabold text-slate-800 text-xs sm:text-sm border border-slate-300">
+                                  <td
+                                    key={assign.id}
+                                    className={`p-3 sm:p-3.5 text-center font-extrabold text-xs sm:text-sm border border-slate-300 ${
+                                      isRequiredMissing ? 'bg-amber-50/80 text-amber-800' : 'text-slate-800'
+                                    }`}
+                                  >
                                     {hasScore ? (
                                       scoreVal
                                     ) : isPtsOrAsas ? (
-                                      <span className="text-slate-400 font-medium">-</span>
+                                      <span className={isRequiredMissing ? 'text-amber-700 font-bold' : 'text-slate-400 font-medium'}>-</span>
                                     ) : (
-                                      <span className="text-slate-800 font-extrabold">0</span>
+                                      <span className={isRequiredMissing ? 'text-amber-800 font-extrabold' : 'text-slate-800 font-extrabold'}>0</span>
                                     )}
                                   </td>
                                 );
                               })}
+
+                              {/* Status Kelengkapan Nilai */}
+                              <td className="p-3 sm:p-3.5 text-center border border-slate-300">
+                                {comp?.isComplete ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[11px] font-extrabold">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Sudah Lengkap
+                                  </span>
+                                ) : (
+                                  <div className="flex flex-col items-center gap-0.5">
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-extrabold">
+                                      <AlertCircle className="w-3 h-3" />
+                                      Belum Lengkap
+                                    </span>
+                                    {comp?.missingTitles.length > 0 && (
+                                      <span className="text-[10px] font-semibold text-amber-700">
+                                        Kosong/0: {comp.missingTitles.join(', ')}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
 
                               {/* Nilai Rapor Column */}
                               {classAssignmentsPreview.length > 0 && (
@@ -2845,6 +3122,353 @@ export default function StudentGradesView({
                   <Printer className="w-4 h-4" />
                   <span>{isExportingPDF ? 'Mencetak...' : 'Cetak Langsung'}</span>
                 </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {/* Excel Export Preview Modal (Sudah Lengkap & Belum Lengkap Preview before export) */}
+        {isExcelPreviewModalOpen && (
+          <div className="fixed inset-0 z-[220] flex items-center justify-center p-2 sm:p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setIsExcelPreviewModalOpen(false)}
+              className="absolute inset-0 bg-slate-900/65 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ scale: 0.96, opacity: 0, y: 10 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.96, opacity: 0, y: 10 }}
+              className="relative bg-white rounded-3xl p-4 sm:p-6 max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl border-2 border-slate-400 z-10 space-y-4"
+            >
+              {/* Modal Header */}
+              <div className="flex items-center justify-between pb-3 border-b border-slate-200 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-[#8dc63f]/20 text-[#5a8c20] flex items-center justify-center font-bold shrink-0">
+                    <FileSpreadsheet className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base sm:text-lg font-black text-slate-800">
+                      Preview Ekspor Excel — Rekapitulasi Nilai
+                    </h3>
+                    <p className="text-xs text-slate-500 font-medium">
+                      Periksa daftar nilai <span className="font-bold text-emerald-700">Sudah Lengkap</span> dan{' '}
+                      <span className="font-bold text-amber-700">Belum Lengkap</span> sebelum mencetak / mengunduh ke Excel (.xlsx).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsExcelPreviewModalOpen(false)}
+                  className="p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Filter Tabs & Quick Controls */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExcelPreviewFilter('all')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border ${
+                      excelPreviewFilter === 'all'
+                        ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Semua Siswa ({studentsInPreviewClass.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExcelPreviewFilter('complete')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      excelPreviewFilter === 'complete'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExcelPreviewFilter('incomplete')}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      excelPreviewFilter === 'incomplete'
+                        ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                        : 'bg-white text-amber-800 border-amber-200 hover:bg-amber-50'
+                    }`}
+                  >
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none bg-white px-3 py-2 rounded-xl border border-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={includeStatusColInExcel}
+                    onChange={(e) => setIncludeStatusColInExcel(e.target.checked)}
+                    className="w-4 h-4 accent-[#8dc63f] rounded cursor-pointer"
+                  />
+                  <span>Sertakan kolom &quot;Status Kelengkapan&quot; di Excel</span>
+                </label>
+              </div>
+
+              {/* WYSIWYG Excel Sheet Preview */}
+              <div className="flex-1 overflow-auto bg-slate-100 p-3 sm:p-5 rounded-2xl border border-slate-300 scrollbar-thin">
+                {(() => {
+                  const rawMapel = (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
+                  const mapel = rawMapel ? rawMapel.toUpperCase() : '';
+                  const tahun = (effectiveProfile.tahunPelajaran || '').trim();
+                  const tanggalUpdateStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
+                  const filterTitleTag =
+                    excelPreviewFilter === 'complete'
+                      ? ' (NILAI SUDAH LENGKAP)'
+                      : excelPreviewFilter === 'incomplete'
+                      ? ' (NILAI BELUM LENGKAP)'
+                      : '';
+                  const leftSig = getSignerDetails(leftSignerRole);
+                  const midSig = getSignerDetails(midSignerRole);
+                  const is3Sig = leftSig.enabled && midSig.enabled;
+                  const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo(mapel);
+
+                  return (
+                    <div className="bg-white border border-slate-400 shadow-md p-5 sm:p-7 min-w-[720px] mx-auto space-y-4 text-slate-900">
+                      {/* Official Kop Surat */}
+                      <div className="text-center pb-2 border-b-4 border-double border-slate-900 space-y-0.5">
+                        <p className="text-xs font-bold tracking-wide">PEMERINTAH PROVINSI JAWA BARAT</p>
+                        <p className="text-xs font-bold tracking-wide">DINAS PENDIDIKAN PROVINSI JAWA BARAT</p>
+                        <p className="text-xs font-bold tracking-wide">CABANG DINAS PENDIDIKAN WILAYAH VI</p>
+                        <p className="text-base font-black tracking-wider">SMA NEGERI 1 CILILIN</p>
+                        <p className="text-[10px] italic text-slate-700">
+                          Jalan Radio Cililin Telp. (022) 6940049 Cililin, Kab. Bandung Barat 40562
+                        </p>
+                        <p className="text-[10px] text-slate-600">
+                          Website: www.sman1cililin.sch.id | Email: sman1_cililin@yahoo.co.id
+                        </p>
+                      </div>
+
+                      {/* Title & Metadata */}
+                      <div className="text-center space-y-0.5 pt-1">
+                        <h4 className="text-sm font-black uppercase">
+                          {(mapel ? `REKAPITULASI NILAI MATA PELAJARAN ${mapel}` : 'REKAPITULASI NILAI MATA PELAJARAN') +
+                            filterTitleTag}
+                        </h4>
+                        <p className="text-xs font-bold">
+                          {tahun ? `TAHUN PELAJARAN ${tahun}` : 'TAHUN PELAJARAN'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs font-bold text-slate-700 pt-1">
+                        <span>Tanggal Update Data : {tanggalUpdateStr}</span>
+                        <span>
+                          Kelas : {selectedClassPreview || '-'} ({excelPreviewStudents.length} Siswa)
+                        </span>
+                      </div>
+
+                      {/* Sheet Table Preview */}
+                      {excelPreviewStudents.length === 0 ? (
+                        <div className="py-12 text-center border border-dashed border-slate-300 rounded-xl bg-slate-50 space-y-2">
+                          <p className="text-sm font-extrabold text-slate-700">
+                            {excelPreviewFilter === 'incomplete'
+                              ? 'Tidak ada siswa dengan nilai Belum Lengkap (Semua nilai siswa sudah lengkap!).'
+                              : excelPreviewFilter === 'complete'
+                              ? 'Belum ada siswa dengan nilai Sudah Lengkap pada filter saat ini.'
+                              : 'Tidak ada data siswa untuk ditampilkan.'}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            Pilih tab filter lain di atas untuk melihat data siswa yang tersedia.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full border-collapse border border-slate-900 text-[11px]">
+                            <thead>
+                              <tr className="bg-slate-200 text-slate-900 font-black text-center">
+                                <th className="border border-slate-900 px-2 py-2 w-10">No</th>
+                                <th className="border border-slate-900 px-2.5 py-2 text-left min-w-[180px]">
+                                  Nama Lengkap Siswa
+                                </th>
+                                <th className="border border-slate-900 px-2 py-2 w-24">Nis</th>
+                                <th className="border border-slate-900 px-2 py-2 w-24">Nilai Kehadiran</th>
+                                {activeAssignmentsColumns.map((assign) => (
+                                  <th key={assign.id} className="border border-slate-900 px-2 py-2 min-w-[85px]">
+                                    {assign.title}
+                                  </th>
+                                ))}
+                                {includeStatusColInExcel && (
+                                  <th className="border border-slate-900 px-2 py-2 min-w-[160px]">
+                                    Status Kelengkapan
+                                  </th>
+                                )}
+                                {activeAssignmentsColumns.length > 0 && (
+                                  <th className="border border-slate-900 px-2 py-2 w-24 bg-[#DCFCE7] text-[#15803D]">
+                                    Nilai Rapor
+                                  </th>
+                                )}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {excelPreviewStudents.map((student, idx) => {
+                                const comp = studentCompletenessMap[student.id];
+                                return (
+                                  <tr key={student.id} className="hover:bg-slate-50">
+                                    <td className="border border-slate-900 px-2 py-1.5 text-center font-semibold">
+                                      {idx + 1}
+                                    </td>
+                                    <td className="border border-slate-900 px-2.5 py-1.5 font-bold text-left">
+                                      {student.name}
+                                    </td>
+                                    <td className="border border-slate-900 px-2 py-1.5 text-center">
+                                      {student.nisn || '-'}
+                                    </td>
+                                    <td className="border border-slate-900 px-2 py-1.5 text-center font-bold">
+                                      {getStudentAttendanceScore(student.id, selectedClassPreview)}
+                                    </td>
+
+                                    {activeAssignmentsColumns.map((assign) => {
+                                      const val = assign.scores?.[student.id];
+                                      const isPtsOrAsas =
+                                        assign.title.trim().toUpperCase() === 'PTS' ||
+                                        assign.title.trim().toUpperCase() === 'ASAS';
+                                      const hasScore = val !== undefined && val !== null && String(val).trim() !== '';
+                                      const displayVal = hasScore ? val : isPtsOrAsas ? '-' : 0;
+                                      const isMissingCell =
+                                        comp?.requiredIds.has(assign.id) &&
+                                        (!hasScore || String(val).trim() === '-' || Number(val) <= 0);
+
+                                      return (
+                                        <td
+                                          key={assign.id}
+                                          className={`border border-slate-900 px-2 py-1.5 text-center font-bold ${
+                                            isMissingCell ? 'bg-amber-100 text-amber-900' : ''
+                                          }`}
+                                          title={
+                                            isMissingCell
+                                              ? `${assign.title}: Nilai belum lengkap (kosong / 0)`
+                                              : undefined
+                                          }
+                                        >
+                                          {displayVal}
+                                        </td>
+                                      );
+                                    })}
+
+                                    {includeStatusColInExcel && (
+                                      <td
+                                        className={`border border-slate-900 px-2 py-1.5 font-bold text-[10px] ${
+                                          comp?.isComplete
+                                            ? 'bg-emerald-50 text-emerald-800 text-center'
+                                            : 'bg-amber-50 text-amber-900 text-left'
+                                        }`}
+                                      >
+                                        {comp?.isComplete
+                                          ? 'Sudah Lengkap'
+                                          : `Belum Lengkap (${comp?.missingTitles.join(', ')})`}
+                                      </td>
+                                    )}
+
+                                    {activeAssignmentsColumns.length > 0 && (
+                                      <td className="border border-slate-900 px-2 py-1.5 text-center font-black text-[#15803D] bg-[#F0FDF4]">
+                                        {calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)}
+                                      </td>
+                                    )}
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {/* Symmetrical Signatures Preview */}
+                      <div
+                        className={`pt-6 grid gap-6 text-center text-[11px] ${
+                          is3Sig ? 'grid-cols-3' : 'grid-cols-2'
+                        }`}
+                      >
+                        {leftSig.enabled ? (
+                          <div className="space-y-8">
+                            <div>
+                              <p>Mengetahui,</p>
+                              <p className="font-bold">{leftSig.title}</p>
+                            </div>
+                            <div>
+                              <p className="font-bold underline">{leftSig.name}</p>
+                              {leftSig.nip && <p className="text-[10px] text-slate-600">{leftSig.nip}</p>}
+                            </div>
+                          </div>
+                        ) : (
+                          <div />
+                        )}
+
+                        {is3Sig && (
+                          <div className="space-y-8">
+                            <div>
+                              <p>Mengetahui,</p>
+                              <p className="font-bold">{midSig.title}</p>
+                            </div>
+                            <div>
+                              <p className="font-bold underline">{midSig.name}</p>
+                              {midSig.nip && <p className="text-[10px] text-slate-600">{midSig.nip}</p>}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-8">
+                          <div>
+                            <p>Cililin, {tanggalUpdateStr}</p>
+                            <p className="font-bold">{teacherTitle}</p>
+                          </div>
+                          <div>
+                            <p className="font-bold underline">{teacherName}</p>
+                            {teacherNIP && <p className="text-[10px] text-slate-600">{teacherNIP}</p>}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-slate-200 shrink-0">
+                <div className="text-[11px] text-slate-500 font-semibold flex items-center gap-2">
+                  <span className="inline-block w-3 h-3 rounded-xs bg-amber-100 border border-amber-400"></span>
+                  <span>Sel berwarna kuning menandakan nilai masih kosong (-) atau 0.</span>
+                </div>
+
+                <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setIsExcelPreviewModalOpen(false)}
+                    className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                  <button
+                    type="button"
+                    disabled={excelPreviewStudents.length === 0}
+                    onClick={handleExecuteExcelExport}
+                    className="px-5 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>
+                      Unduh Excel{' '}
+                      {excelPreviewFilter === 'complete'
+                        ? 'Sudah Lengkap'
+                        : excelPreviewFilter === 'incomplete'
+                        ? 'Belum Lengkap'
+                        : 'Semua'}{' '}
+                      ({excelPreviewStudents.length} Siswa)
+                    </span>
+                  </button>
+                </div>
               </div>
             </motion.div>
           </div>
