@@ -698,6 +698,18 @@ export default function StudentGradesView({
       return;
     }
 
+    const cleanCellText = (val: unknown): string =>
+      String(val ?? '')
+        .replace(/[\uFEFF\u200B\u00A0]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const normalizeNameForMatch = (val: unknown): string =>
+      cleanCellText(val).toLowerCase();
+
+    const normalizeNisForMatch = (val: unknown): string =>
+      cleanCellText(val).replace(/^'+/, '').trim();
+
     const reader = new FileReader();
     reader.onload = async (evt) => {
       try {
@@ -705,68 +717,166 @@ export default function StudentGradesView({
         const workbook = XLSX.read(data, { type: 'array' });
         const firstSheetName = workbook.SheetNames[0];
         const worksheet = workbook.Sheets[firstSheetName];
-        
-        // Convert to JSON array
-        const rawJson = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { header: 1 });
-        if (!rawJson || rawJson.length < 2) {
+
+        // Convert to JSON array of rows
+        const rawJson = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1 });
+        if (!rawJson || rawJson.length === 0) {
           showToast?.('File Excel kosong atau format tidak sesuai.', 'error');
           e.target.value = '';
           return;
         }
 
-        // Find header row (looking for 'Nama', 'NIS', 'Nilai')
-        let headerRowIdx = 0;
+        // Find genuine header row (requires >= 2 recognized header columns so title rows or student names like "Anisa" are never misidentified as headers)
+        let headerRowIdx = -1;
         let colNameIdx = -1;
         let colNisIdx = -1;
         let colScoreIdx = -1;
 
-        for (let i = 0; i < Math.min(5, rawJson.length); i++) {
-          const row = rawJson[i] as unknown[];
-          if (!row) continue;
+        for (let i = 0; i < Math.min(25, rawJson.length); i++) {
+          const row = rawJson[i];
+          if (!row || !Array.isArray(row)) continue;
+
+          let rowNameIdx = -1;
+          let rowNisIdx = -1;
+          let rowScoreIdx = -1;
+          let nonEmptyCount = 0;
+
           for (let j = 0; j < row.length; j++) {
-            const cellStr = String(row[j] || '').toLowerCase().trim();
-            if (cellStr.includes('nama')) colNameIdx = j;
-            if (cellStr.includes('nis')) colNisIdx = j;
-            if (cellStr.includes('nilai') || cellStr.includes('score')) colScoreIdx = j;
+            const cellStr = cleanCellText(row[j]).toLowerCase();
+            if (!cellStr) continue;
+            nonEmptyCount++;
+
+            const cleanAlpha = cellStr.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+
+            const isNameHeader =
+              cleanAlpha === 'nama' ||
+              cleanAlpha === 'nama siswa' ||
+              cleanAlpha === 'nama lengkap' ||
+              cleanAlpha === 'nama lengkap siswa' ||
+              cleanAlpha === 'peserta didik' ||
+              cleanAlpha === 'nama peserta didik' ||
+              cleanAlpha === 'name' ||
+              cleanAlpha === 'full name' ||
+              cleanAlpha.startsWith('nama ');
+
+            const isNisHeader =
+              cleanAlpha === 'nis' ||
+              cleanAlpha === 'nisn' ||
+              cleanAlpha === 'nis nisn' ||
+              cleanAlpha === 'no induk' ||
+              cleanAlpha === 'nomor induk' ||
+              cleanAlpha === 'nomor induk siswa';
+
+            const isScoreHeader =
+              cleanAlpha === 'nilai' ||
+              cleanAlpha === 'score' ||
+              cleanAlpha === 'skor' ||
+              cleanAlpha === 'angka' ||
+              cleanAlpha.startsWith('nilai ') ||
+              cleanAlpha.endsWith(' nilai');
+
+            if (isNameHeader && rowNameIdx === -1) rowNameIdx = j;
+            if (isNisHeader && rowNisIdx === -1) rowNisIdx = j;
+            if (isScoreHeader && rowScoreIdx === -1) rowScoreIdx = j;
           }
-          if (colNameIdx !== -1 || colNisIdx !== -1 || colScoreIdx !== -1) {
+
+          const matchedHeadersCount =
+            (rowNameIdx !== -1 ? 1 : 0) +
+            (rowNisIdx !== -1 ? 1 : 0) +
+            (rowScoreIdx !== -1 ? 1 : 0);
+
+          if (matchedHeadersCount >= 2 && nonEmptyCount >= 2) {
             headerRowIdx = i;
+            colNameIdx = rowNameIdx;
+            colNisIdx = rowNisIdx;
+            colScoreIdx = rowScoreIdx;
             break;
           }
         }
 
-        // Fallback standard columns if headers not found strictly
-        if (colNameIdx === -1) colNameIdx = 0;
-        if (colNisIdx === -1) colNisIdx = 1;
-        if (colScoreIdx === -1) colScoreIdx = 2;
+        // Determine column indices & starting data row
+        let startDataRowIdx = 0;
+        if (headerRowIdx !== -1) {
+          startDataRowIdx = headerRowIdx + 1;
+          if (colNameIdx === -1) colNameIdx = 0;
+          // If header row has Name + NIS but score column uses custom task title (e.g. "Tugas 1"), pick next available column
+          if (colScoreIdx === -1) {
+            const headerRow = rawJson[headerRowIdx] || [];
+            const selectedTitle = cleanCellText(selectedAssignmentObj?.title).toLowerCase();
+            const titleColIdx = selectedTitle
+              ? headerRow.findIndex((cell) => cleanCellText(cell).toLowerCase() === selectedTitle)
+              : -1;
+            if (titleColIdx !== -1 && titleColIdx !== colNameIdx && titleColIdx !== colNisIdx) {
+              colScoreIdx = titleColIdx;
+            } else {
+              const usedCols = new Set([colNameIdx, colNisIdx].filter((idx) => idx !== -1));
+              let candidate = Math.max(colNameIdx, colNisIdx, 0) + 1;
+              while (usedCols.has(candidate)) candidate++;
+              colScoreIdx = candidate;
+            }
+          }
+        } else {
+          // No header row found -> start reading from row 0 so the first student (nomor absen 1) is NOT skipped
+          startDataRowIdx = 0;
+          const firstRow = rawJson[0] || [];
+          const firstCellStr = cleanCellText(firstRow[0]);
+          const secondCellStr = cleanCellText(firstRow[1]);
+          // Detect if column 0 is serial number (e.g. "1") and column 1 is student name
+          if (firstRow.length >= 4 && /^\d+$/.test(firstCellStr) && Number(firstCellStr) === 1 && secondCellStr && !/^\d+$/.test(secondCellStr)) {
+            colNameIdx = 1;
+            colNisIdx = 2;
+            colScoreIdx = 3;
+          } else if (firstRow.length === 2) {
+            colNameIdx = 0;
+            colNisIdx = -1;
+            colScoreIdx = 1;
+          } else {
+            colNameIdx = 0;
+            colNisIdx = 1;
+            colScoreIdx = 2;
+          }
+        }
 
         const newScoresInput = { ...scoresInput };
         let matchedCount = 0;
+        const isPtsOrAsas = selectedAssignmentObj?.title === 'PTS' || selectedAssignmentObj?.title === 'ASAS';
 
-        for (let i = headerRowIdx + 1; i < rawJson.length; i++) {
-          const row = rawJson[i] as unknown[];
-          if (!row || row.length === 0) continue;
+        for (let i = startDataRowIdx; i < rawJson.length; i++) {
+          const row = rawJson[i];
+          if (!row || !Array.isArray(row) || row.length === 0) continue;
 
-          const nameVal = String(row[colNameIdx] || '').trim();
-          const nisVal = String(row[colNisIdx] || '').trim();
-          const scoreVal = row[colScoreIdx];
+          const nameVal = colNameIdx !== -1 ? normalizeNameForMatch(row[colNameIdx]) : '';
+          const nisVal = colNisIdx !== -1 ? normalizeNisForMatch(row[colNisIdx]) : '';
+          const rawScore = colScoreIdx !== -1 ? row[colScoreIdx] : undefined;
 
           if (!nameVal && !nisVal) continue;
 
-          // Match student in current class by NIS or Name
-          const matchedStudent = studentsInInputClass.find(st => {
-            const stNis = String(st.nisn || '').trim();
-            const stName = st.name.toLowerCase().trim();
-            if (nisVal && stNis && stNis === nisVal) return true;
-            if (nameVal && stName === nameVal.toLowerCase()) return true;
+          // Match student in current class by NIS (exact or leading-zero normalized) or normalized Name
+          const matchedStudent = studentsInInputClass.find((st) => {
+            const stNis = normalizeNisForMatch(st.nisn);
+            const stName = normalizeNameForMatch(st.name);
+
+            if (nisVal && stNis) {
+              if (stNis === nisVal) return true;
+              const nisDigits = nisVal.replace(/\D/g, '').replace(/^0+/, '');
+              const stNisDigits = stNis.replace(/\D/g, '').replace(/^0+/, '');
+              if (nisDigits.length >= 4 && nisDigits === stNisDigits) return true;
+            }
+            if (nameVal && stName === nameVal) return true;
             return false;
           });
 
           if (matchedStudent) {
-            const numScore = Number(scoreVal);
-            const finalScore = !isNaN(numScore) ? numScore : 0;
-            newScoresInput[matchedStudent.id] = String(finalScore);
-            matchedCount++;
+            const scoreStr = cleanCellText(rawScore).replace(',', '.');
+            if (scoreStr !== '') {
+              const numScore = Number(scoreStr);
+              const finalScore = !isNaN(numScore) ? numScore : 0;
+              newScoresInput[matchedStudent.id] = String(finalScore);
+              matchedCount++;
+            } else {
+              newScoresInput[matchedStudent.id] = isPtsOrAsas ? '' : '0';
+              matchedCount++;
+            }
           }
         }
 
