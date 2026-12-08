@@ -160,12 +160,20 @@ export default function StudentGradesView({
     }
   }, [initialSubTab]);
 
-  // Weighting percentages states
+  // Weighting percentages & KKTP/KKM states
   const [weightAttendance, setWeightAttendance] = useState<number | ''>(10);
   const [weightAssignments, setWeightAssignments] = useState<number | ''>(50);
   const [weightPTS, setWeightPTS] = useState<number | ''>(20);
   const [weightASAS, setWeightASAS] = useState<number | ''>(20);
   const [isSavingWeight, setIsSavingWeight] = useState<boolean>(false);
+  const [kktpValue, setKktpValue] = useState<number | ''>(75);
+  const [isKktpLocked, setIsKktpLocked] = useState<boolean>(false);
+  const [isSavingKktp, setIsSavingKktp] = useState<boolean>(false);
+  const isEditingKktpRef = useRef<boolean>(false);
+  const effectiveKktp = useMemo(() => {
+    if (kktpValue === '' || isNaN(Number(kktpValue))) return 75;
+    return Number(kktpValue);
+  }, [kktpValue]);
 
   // Firestore Assignments state
   const [assignments, setAssignments] = useState<StudentAssignment[]>([]);
@@ -184,6 +192,7 @@ export default function StudentGradesView({
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>('');
   const [scoresInput, setScoresInput] = useState<Record<string, string>>({});
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [isScoresLocked, setIsScoresLocked] = useState<boolean>(false);
   const hasUnsavedChangesRef = useRef<boolean>(false);
   const loadedContextKeyRef = useRef<string>('');
   const assignmentsLoadedRef = useRef<boolean>(false);
@@ -381,6 +390,10 @@ export default function StudentGradesView({
         setWeightAssignments(parsed.assignments ?? 50);
         setWeightPTS(parsed.pts ?? 20);
         setWeightASAS(parsed.asas ?? 20);
+        if (parsed.kktp !== undefined && parsed.kktp !== null && parsed.kktp !== '') {
+          setKktpValue(Number(parsed.kktp));
+          setIsKktpLocked(true);
+        }
       } catch (e) {
         console.error('Error parsing local weights:', e);
       }
@@ -396,6 +409,15 @@ export default function StudentGradesView({
         setWeightAssignments(data.assignments ?? 50);
         setWeightPTS(data.pts ?? 20);
         setWeightASAS(data.asas ?? 20);
+        if (
+          data.kktp !== undefined &&
+          data.kktp !== null &&
+          data.kktp !== '' &&
+          !isEditingKktpRef.current
+        ) {
+          setKktpValue(Number(data.kktp));
+          setIsKktpLocked(true);
+        }
         safeSetLocalStorage(storageKey, JSON.stringify(data));
       }
     }, (err) => {
@@ -477,6 +499,7 @@ export default function StudentGradesView({
       assignments: Number(weightAssignments || 0),
       pts: Number(weightPTS || 0),
       asas: Number(weightASAS || 0),
+      kktp: effectiveKktp,
       userId: uid,
       updatedAt: new Date().toISOString()
     };
@@ -503,6 +526,77 @@ export default function StudentGradesView({
       showToast?.('Gagal menyimpan bobot penilaian ke cloud, tersimpan lokal.', 'error');
     } finally {
       setIsSavingWeight(false);
+    }
+  };
+
+  // Helper: Enable KKTP/KKM editing
+  const handleEditKktp = () => {
+    isEditingKktpRef.current = true;
+    setIsKktpLocked(false);
+  };
+
+  // Helper: Save KKTP/KKM threshold
+  const handleSaveKktp = async () => {
+    if (kktpValue === '' || isNaN(Number(kktpValue))) {
+      showToast?.('Mohon isi Nilai KKTP / KKM terlebih dahulu.', 'error');
+      return;
+    }
+    const numericKktp = Number(kktpValue);
+    if (numericKktp < 0 || numericKktp > 100) {
+      showToast?.('Nilai KKTP / KKM harus di antara 0 sampai 100.', 'error');
+      return;
+    }
+
+    setIsSavingKktp(true);
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    const storageKey = `kaguci_grade_weights_${uid}`;
+
+    let existingLocal: Record<string, unknown> = {};
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) existingLocal = JSON.parse(raw);
+    } catch {
+      existingLocal = {};
+    }
+
+    const updatedPayload = {
+      ...existingLocal,
+      attendance: Number(weightAttendance || 0),
+      assignments: Number(weightAssignments || 0),
+      pts: Number(weightPTS || 0),
+      asas: Number(weightASAS || 0),
+      kktp: numericKktp,
+      userId: uid,
+      updatedAt: new Date().toISOString()
+    };
+
+    try {
+      safeSetLocalStorage(storageKey, JSON.stringify(updatedPayload));
+      isEditingKktpRef.current = false;
+      setIsKktpLocked(true);
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          setDoc(
+            doc(activeDb, 'gradeWeights', uid),
+            { kktp: numericKktp, userId: uid, updatedAt: updatedPayload.updatedAt },
+            { merge: true }
+          ),
+          OperationType.WRITE,
+          'gradeWeights'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.(`Nilai KKTP / KKM (${numericKktp}) disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+          return;
+        }
+      }
+      showToast?.(`Nilai KKTP / KKM (${numericKktp}) berhasil disimpan!`, 'success');
+    } catch (err) {
+      console.error('Error saving KKTP:', err);
+      showToast?.('Nilai KKTP / KKM tersimpan lokal, gagal sinkronisasi ke cloud.', 'error');
+    } finally {
+      setIsSavingKktp(false);
     }
   };
 
@@ -586,6 +680,7 @@ export default function StudentGradesView({
       loadedContextKeyRef.current = '';
       if (!hasUnsavedChangesRef.current) {
         setScoresInput({});
+        setIsScoresLocked(false);
       }
       return;
     }
@@ -617,6 +712,13 @@ export default function StudentGradesView({
       if (isContextChanged) {
         hasUnsavedChangesRef.current = false;
         setHasUnsavedChanges(false);
+        const hasSavedScores = Boolean(
+          found.scores &&
+            Object.values(found.scores).some(
+              (v) => v !== undefined && v !== null && String(v).trim() !== ''
+            )
+        );
+        setIsScoresLocked(hasSavedScores);
       }
     } else {
       const isPtsOrAsas = selectedAssignmentObj?.title === 'PTS' || selectedAssignmentObj?.title === 'ASAS';
@@ -629,6 +731,7 @@ export default function StudentGradesView({
       if (isContextChanged) {
         hasUnsavedChangesRef.current = false;
         setHasUnsavedChanges(false);
+        setIsScoresLocked(false);
       }
     }
   }, [selectedAssignmentId, selectedClassInput, assignments, studentsInInputClass, selectedAssignmentObj]);
@@ -744,6 +847,7 @@ export default function StudentGradesView({
       }
       loadedContextKeyRef.current = `${newId}__${selectedClassInput}__${studentsInInputClass.map((s) => s.id).join(',')}`;
       setSelectedAssignmentId(newId);
+      setIsScoresLocked(false);
       setNewAssignmentTitle('');
 
       if (activeDb && activeAuth?.currentUser) {
@@ -835,6 +939,7 @@ export default function StudentGradesView({
       loadedContextKeyRef.current = `${activeAssignId}__${selectedClassInput}__${studentsInInputClass.map((s) => s.id).join(',')}`;
       hasUnsavedChangesRef.current = false;
       setHasUnsavedChanges(false);
+      setIsScoresLocked(true);
 
       if (activeDb && activeAuth?.currentUser) {
         trackOp?.('write', 1);
@@ -1053,6 +1158,7 @@ export default function StudentGradesView({
 
         hasUnsavedChangesRef.current = true;
         setHasUnsavedChanges(true);
+        setIsScoresLocked(false);
         setScoresInput(newScoresInput);
         showToast?.(`Berhasil mengimpor nilai untuk ${matchedCount} siswa dari Excel! Klik "Simpan Nilai" untuk menyimpan ke database.`, 'success');
       } catch (err) {
@@ -1313,7 +1419,8 @@ export default function StudentGradesView({
     const tahun = (effectiveProfile.tahunPelajaran || '').trim();
     const tanggalUpdateStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
 
-    // 1. Table Headers: with optional Status Kelengkapan and "Nilai Rapor"
+    // 1. Table Headers: with optional Status Kelengkapan, "Nilai Rapor", and "Ketuntasan (KKM)"
+    const ketuntasanHeader = `Ketuntasan\n(KKM ${effectiveKktp})`;
     const tableHeaders = ['No', 'Nama Lengkap Siswa', 'Nis', 'Nilai Kehadiran'];
     assignmentList.forEach((assign) => {
       tableHeaders.push(assign.title);
@@ -1323,6 +1430,7 @@ export default function StudentGradesView({
     }
     if (assignmentList.length > 0) {
       tableHeaders.push('Nilai Rapor');
+      tableHeaders.push(ketuntasanHeader);
     }
 
     const numCols = Math.max(tableHeaders.length, 4);
@@ -1361,7 +1469,9 @@ export default function StudentGradesView({
       }
 
       if (assignmentList.length > 0) {
-        rowData.push(calculateRaporScore(student.id, targetClass, raporAssignmentsSource));
+        const raporScore = calculateRaporScore(student.id, targetClass, raporAssignmentsSource);
+        rowData.push(raporScore);
+        rowData.push(raporScore >= effectiveKktp ? 'Tuntas' : 'Belum Tuntas');
       }
 
       return rowData;
@@ -1521,6 +1631,7 @@ export default function StudentGradesView({
       if (header === 'Nilai Kehadiran') return { wch: 16 };
       if (header === 'Status Kelengkapan') return { wch: 28 };
       if (header === 'Nilai Rapor') return { wch: 15 };
+      if (header.startsWith('Ketuntasan')) return { wch: 18 };
       if (header === 'Nama Lengkap Siswa' || header === 'Nama Siswa') return { wch: 28 };
       // Seluruh kolom Tugas-Tugas berukuran presisi 15
       return { wch: 15 };
@@ -1653,9 +1764,15 @@ export default function StudentGradesView({
         worksheet[ref] = { t: 's', v: tableHeaders[c] || '' };
       }
       const isRaporCol = tableHeaders[c] === 'Nilai Rapor';
+      const isKetuntasanHeader = tableHeaders[c]?.startsWith('Ketuntasan');
       worksheet[ref].s = {
-        font: { bold: true, color: { rgb: isRaporCol ? '15803D' : '0F172A' }, sz: 11, name: 'Calibri' },
-        fill: { fgColor: { rgb: isRaporCol ? 'DCFCE7' : 'E2E8F0' } },
+        font: {
+          bold: true,
+          color: { rgb: isRaporCol ? '15803D' : isKetuntasanHeader ? '0F172A' : '0F172A' },
+          sz: 11,
+          name: 'Calibri'
+        },
+        fill: { fgColor: { rgb: isRaporCol ? 'DCFCE7' : isKetuntasanHeader ? 'E2E8F0' : 'E2E8F0' } },
         alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
         border: tableBorder
       };
@@ -1663,6 +1780,13 @@ export default function StudentGradesView({
 
     // Rows 12+: Data Rows dengan border lengkap di setiap sel
     for (let r = startDataRow; r <= endDataRow; r++) {
+      const studentForRow = studentList[r - startDataRow];
+      const rowRaporScore =
+        assignmentList.length > 0 && studentForRow
+          ? calculateRaporScore(studentForRow.id, targetClass, raporAssignmentsSource)
+          : 0;
+      const isRowTuntas = rowRaporScore >= effectiveKktp;
+
       for (let c = 0; c < numCols; c++) {
         const ref = XLSX.utils.encode_cell({ r, c });
         if (!worksheet[ref]) {
@@ -1672,13 +1796,18 @@ export default function StudentGradesView({
         const headerTitle = tableHeaders[c];
         const isNameCol = headerTitle === 'Nama Lengkap Siswa' || headerTitle === 'Nama Siswa';
         const isRaporCol = headerTitle === 'Nilai Rapor';
+        const isKetuntasanCol = Boolean(headerTitle && headerTitle.startsWith('Ketuntasan'));
         const isStatusCol = headerTitle === 'Status Kelengkapan';
 
         let cellValue = worksheet[ref].v;
         if (isRaporCol) {
-          cellValue = calculateRaporScore(studentList[r - startDataRow].id, targetClass, raporAssignmentsSource);
+          cellValue = rowRaporScore;
           worksheet[ref].v = cellValue;
           worksheet[ref].t = 'n';
+        } else if (isKetuntasanCol) {
+          cellValue = isRowTuntas ? 'Tuntas' : 'Belum Tuntas';
+          worksheet[ref].v = cellValue;
+          worksheet[ref].t = 's';
         }
 
         const statusStr = isStatusCol ? String(cellValue || '') : '';
@@ -1687,10 +1816,16 @@ export default function StudentGradesView({
 
         worksheet[ref].s = {
           font: {
-            bold: isRaporCol || isStatusCol,
+            bold: isRaporCol || isKetuntasanCol || isStatusCol,
             color: {
               rgb: isRaporCol
-                ? '15803D'
+                ? isRowTuntas
+                  ? '15803D'
+                  : 'DC2626'
+                : isKetuntasanCol
+                ? isRowTuntas
+                  ? '15803D'
+                  : 'DC2626'
                 : isCompleteStatus
                 ? '15803D'
                 : isIncompleteStatus
@@ -1703,7 +1838,9 @@ export default function StudentGradesView({
           alignment: { horizontal: isNameCol || isIncompleteStatus ? 'left' : 'center', vertical: 'center', wrapText: true },
           border: tableBorder,
           ...(isRaporCol
-            ? { fill: { fgColor: { rgb: 'F0FDF4' } } }
+            ? { fill: { fgColor: { rgb: isRowTuntas ? 'F0FDF4' : 'FEF2F2' } } }
+            : isKetuntasanCol
+            ? { fill: { fgColor: { rgb: isRowTuntas ? 'DCFCE7' : 'FEE2E2' } } }
             : isCompleteStatus
             ? { fill: { fgColor: { rgb: 'DCFCE7' } } }
             : isIncompleteStatus
@@ -1807,7 +1944,7 @@ export default function StudentGradesView({
     const tahun = (effectiveProfile.tahunPelajaran || '').trim();
     const tanggalUpdateStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
 
-    const numCols = assignmentList.length + 4 + (assignmentList.length > 0 ? 1 : 0);
+    const numCols = assignmentList.length + 4 + (assignmentList.length > 0 ? 2 : 0);
     const orientation = forcedOrientation && forcedOrientation !== 'auto'
       ? forcedOrientation
       : (assignmentList.length > 3 || numCols > 7 ? 'landscape' : 'portrait');
@@ -1857,6 +1994,7 @@ export default function StudentGradesView({
     });
     if (assignmentList.length > 0) {
       tableHeaders.push('Nilai Rapor');
+      tableHeaders.push(`Ketuntasan (KKM ${effectiveKktp})`);
     }
 
     const tableBody = studentList.map((student, idx) => {
@@ -1882,7 +2020,9 @@ export default function StudentGradesView({
       });
 
       if (assignmentList.length > 0) {
-        row.push(calculateRaporScore(student.id, targetClass, assignmentList));
+        const raporScore = calculateRaporScore(student.id, targetClass, assignmentList);
+        row.push(raporScore);
+        row.push(raporScore >= effectiveKktp ? 'Tuntas' : 'Belum Tuntas');
       }
 
       return row;
@@ -1904,11 +2044,16 @@ export default function StudentGradesView({
     }
 
     if (assignmentList.length > 0) {
+      columnStyles[tableHeaders.length - 2] = {
+        halign: 'center',
+        valign: 'middle',
+        fontStyle: 'bold'
+      };
       columnStyles[tableHeaders.length - 1] = {
         halign: 'center',
         valign: 'middle',
         fontStyle: 'bold',
-        fillColor: [240, 253, 244]
+        cellWidth: 24
       };
     }
 
@@ -1935,7 +2080,23 @@ export default function StudentGradesView({
         textColor: [30, 41, 59],
         valign: 'middle'
       },
-      columnStyles
+      columnStyles,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      didParseCell: (data: any) => {
+        if (assignmentList.length > 0 && data.section === 'body') {
+          const raporColIdx = tableHeaders.length - 2;
+          const ketuntasanColIdx = tableHeaders.length - 1;
+          const rowScore = Number(data.row.raw?.[raporColIdx] ?? 0);
+          const isTuntas = rowScore >= effectiveKktp;
+          if (data.column.index === raporColIdx) {
+            data.cell.styles.fillColor = isTuntas ? [240, 253, 244] : [254, 242, 242];
+            data.cell.styles.textColor = isTuntas ? [21, 128, 61] : [220, 38, 38];
+          } else if (data.column.index === ketuntasanColIdx) {
+            data.cell.styles.fillColor = isTuntas ? [220, 252, 231] : [254, 226, 226];
+            data.cell.styles.textColor = isTuntas ? [21, 128, 61] : [220, 38, 38];
+          }
+        }
+      }
     };
 
     if (typeof autoTable === 'function') {
@@ -2352,6 +2513,60 @@ export default function StudentGradesView({
                   <div className={`text-[10px] font-bold text-center py-1 rounded-lg ${Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) === 100 ? 'text-emerald-700 bg-emerald-50' : 'text-rose-600 bg-rose-50'}`}>
                     Total Bobot: {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0)}% {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) !== 100 && '(Idealnya 100%)'}
                   </div>
+
+                  {/* KKTP / KKM Configuration */}
+                  <div className="mt-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                    <div className="space-y-1.5 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                          Nilai KKTP / KKM (0–100)
+                        </label>
+                        {isKktpLocked && (
+                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-extrabold rounded-md border border-emerald-200">
+                            Tersimpan ({effectiveKktp})
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 font-medium">
+                        Jika Nilai Rapor &ge; <b>{effectiveKktp}</b> maka <span className="text-emerald-700 font-bold">Tuntas</span>, jika di bawah <b>{effectiveKktp}</b> maka <span className="text-rose-600 font-bold">Belum Tuntas</span>.
+                      </p>
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        placeholder="Contoh: 75"
+                        disabled={isSavingKktp || isKktpLocked}
+                        value={kktpValue}
+                        onChange={(e) => setKktpValue(e.target.value === '' ? '' : Number(e.target.value))}
+                        className="w-full sm:w-44 p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isSavingKktp || isKktpLocked}
+                        onClick={handleSaveKktp}
+                        className="px-4 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
+                      >
+                        {isSavingKktp ? (
+                          <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isSavingKktp ? 'Menyimpan...' : 'Simpan KKTP/KKM'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingKktp || !isKktpLocked}
+                        onClick={handleEditKktp}
+                        className="px-4 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2401,10 +2616,28 @@ export default function StudentGradesView({
                     </span>
                   )}
 
+                  {selectedAssignmentId && isScoresLocked && (
+                    <>
+                      <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 text-[11px] font-extrabold rounded-xl border border-emerald-200 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Nilai Tersimpan</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsScoresLocked(false)}
+                        disabled={isSaving || studentsInInputClass.length === 0}
+                        className="px-5 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center gap-2 cursor-pointer"
+                      >
+                        <Edit3 className="w-4 h-4" />
+                        <span>Edit Nilai</span>
+                      </button>
+                    </>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleSaveScores}
-                    disabled={isSaving || studentsInInputClass.length === 0}
+                    disabled={isSaving || studentsInInputClass.length === 0 || (Boolean(selectedAssignmentId) && isScoresLocked)}
                     className="px-6 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center gap-2 cursor-pointer"
                   >
                     <Save className="w-4 h-4" />
@@ -2462,7 +2695,7 @@ export default function StudentGradesView({
                                   min="0"
                                   max="100"
                                   placeholder="0-100"
-                                  disabled={isSaving}
+                                  disabled={isSaving || isScoresLocked}
                                   value={currentVal}
                                   onChange={(e) => {
                                     const val = e.target.value;
@@ -2493,10 +2726,28 @@ export default function StudentGradesView({
                     </span>
                   )}
 
+                  {selectedAssignmentId && isScoresLocked && (
+                    <>
+                      <span className="text-xs font-extrabold text-emerald-700 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Nilai sudah disimpan (klik Edit Nilai untuk mengubah).</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsScoresLocked(false)}
+                        disabled={isSaving}
+                        className="w-full sm:w-auto px-6 py-3.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Edit3 className="w-5 h-5" />
+                        <span>Edit Nilai</span>
+                      </button>
+                    </>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleSaveScores}
-                    disabled={isSaving}
+                    disabled={isSaving || (Boolean(selectedAssignmentId) && isScoresLocked)}
                     className="w-full sm:w-auto px-8 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <CheckCircle2 className="w-5 h-5" />
@@ -2748,15 +2999,28 @@ export default function StudentGradesView({
                           </th>
 
                           {activeAssignmentsColumns.length > 0 && (
-                            <th className="p-3 sm:p-3.5 font-black text-[#5a8c20] text-center w-28 bg-[#8dc63f]/20 border border-slate-300">
-                              Nilai Rapor
-                            </th>
+                            <>
+                              <th className="p-3 sm:p-3.5 font-black text-[#5a8c20] text-center w-28 bg-[#8dc63f]/20 border border-slate-300">
+                                Nilai Rapor
+                              </th>
+                              <th className="p-3 sm:p-3.5 font-black text-slate-800 text-center w-36 bg-slate-100 border border-slate-300">
+                                <div className="flex flex-col items-center">
+                                  <span>Ketuntasan</span>
+                                  <span className="text-[10px] font-bold text-slate-500">KKTP / KKM: {effectiveKktp}</span>
+                                </div>
+                              </th>
+                            </>
                           )}
                         </tr>
                       </thead>
                       <tbody className="bg-white">
                         {filteredPreviewStudents.map((student, idx) => {
                           const comp = studentCompletenessMap[student.id];
+                          const raporScore =
+                            classAssignmentsPreview.length > 0
+                              ? calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)
+                              : 0;
+                          const isTuntas = raporScore >= effectiveKktp;
                           return (
                             <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
                               <td className="p-3 sm:p-3.5 text-center font-bold text-slate-600 border border-slate-300">{idx + 1}</td>
@@ -2815,11 +3079,28 @@ export default function StudentGradesView({
                                 )}
                               </td>
 
-                              {/* Nilai Rapor Column */}
-                              {classAssignmentsPreview.length > 0 && (
-                                <td className="p-3 sm:p-3.5 text-center font-black text-[#5a8c20] bg-[#8dc63f]/10 text-xs sm:text-sm border border-slate-300">
-                                  {calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)}
-                                </td>
+                              {/* Nilai Rapor & Ketuntasan Columns */}
+                              {activeAssignmentsColumns.length > 0 && (
+                                <>
+                                  <td
+                                    className={`p-3 sm:p-3.5 text-center font-black text-xs sm:text-sm border border-slate-300 ${
+                                      isTuntas
+                                        ? 'text-[#15803D] bg-[#F0FDF4]'
+                                        : 'text-rose-600 bg-rose-50'
+                                    }`}
+                                  >
+                                    {raporScore}
+                                  </td>
+                                  <td
+                                    className={`p-3 sm:p-3.5 text-center font-black text-xs border border-slate-300 ${
+                                      isTuntas
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-rose-100 text-rose-700'
+                                    }`}
+                                  >
+                                    {isTuntas ? 'Tuntas' : 'Belum Tuntas'}
+                                  </td>
+                                </>
                               )}
                             </tr>
                           );
@@ -3571,15 +3852,25 @@ export default function StudentGradesView({
                                   </th>
                                 )}
                                 {activeAssignmentsColumns.length > 0 && (
-                                  <th className="border border-slate-900 px-2 py-2 w-24 bg-[#DCFCE7] text-[#15803D]">
-                                    Nilai Rapor
-                                  </th>
+                                  <>
+                                    <th className="border border-slate-900 px-2 py-2 w-24 bg-[#DCFCE7] text-[#15803D]">
+                                      Nilai Rapor
+                                    </th>
+                                    <th className="border border-slate-900 px-2 py-2 w-28 bg-slate-200 text-slate-900">
+                                      Ketuntasan (KKM {effectiveKktp})
+                                    </th>
+                                  </>
                                 )}
                               </tr>
                             </thead>
                             <tbody>
                               {excelPreviewStudents.map((student, idx) => {
                                 const comp = studentCompletenessMap[student.id];
+                                const raporScore =
+                                  activeAssignmentsColumns.length > 0
+                                    ? calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)
+                                    : 0;
+                                const isTuntas = raporScore >= effectiveKktp;
                                 return (
                                   <tr key={student.id} className="hover:bg-slate-50">
                                     <td className="border border-slate-900 px-2 py-1.5 text-center font-semibold">
@@ -3638,9 +3929,26 @@ export default function StudentGradesView({
                                     )}
 
                                     {activeAssignmentsColumns.length > 0 && (
-                                      <td className="border border-slate-900 px-2 py-1.5 text-center font-black text-[#15803D] bg-[#F0FDF4]">
-                                        {calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)}
-                                      </td>
+                                      <>
+                                        <td
+                                          className={`border border-slate-900 px-2 py-1.5 text-center font-black ${
+                                            isTuntas
+                                              ? 'text-[#15803D] bg-[#F0FDF4]'
+                                              : 'text-[#DC2626] bg-[#FEF2F2]'
+                                          }`}
+                                        >
+                                          {raporScore}
+                                        </td>
+                                        <td
+                                          className={`border border-slate-900 px-2 py-1.5 text-center font-black ${
+                                            isTuntas
+                                              ? 'bg-[#DCFCE7] text-[#15803D]'
+                                              : 'bg-[#FEE2E2] text-[#DC2626]'
+                                          }`}
+                                        >
+                                          {isTuntas ? 'Tuntas' : 'Belum Tuntas'}
+                                        </td>
+                                      </>
                                     )}
                                   </tr>
                                 );
@@ -3702,9 +4010,19 @@ export default function StudentGradesView({
 
               {/* Modal Footer */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-slate-200 shrink-0">
-                <div className="text-[11px] text-slate-500 font-semibold flex items-center gap-2">
-                  <span className="inline-block w-3 h-3 rounded-xs bg-amber-100 border border-amber-400"></span>
-                  <span>Sel berwarna kuning menandakan nilai masih kosong (-) atau 0.</span>
+                <div className="text-[11px] text-slate-500 font-semibold flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block w-3 h-3 rounded-xs bg-amber-100 border border-amber-400"></span>
+                    <span>Kosong / 0</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block w-3 h-3 rounded-xs bg-[#DCFCE7] border border-[#15803D]"></span>
+                    <span>Tuntas (&ge; KKM {effectiveKktp})</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block w-3 h-3 rounded-xs bg-[#FEE2E2] border border-[#DC2626]"></span>
+                    <span>Belum Tuntas (&lt; KKM {effectiveKktp})</span>
+                  </span>
                 </div>
 
                 <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
