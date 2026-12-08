@@ -3,12 +3,12 @@ import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { 
   initializeFirestore, 
   getFirestore, 
-  persistentLocalCache, 
-  persistentMultipleTabManager,
   memoryLocalCache,
   Firestore,
   doc,
-  getDocFromServer
+  getDocFromServer,
+  disableNetwork,
+  enableNetwork
 } from 'firebase/firestore';
 import * as firebaseConfigRaw from '../firebase-applet-config.json';
 
@@ -21,19 +21,10 @@ let firestoreDb: Firestore;
 try {
   firestoreDb = initializeFirestore(app, {
     experimentalForceLongPolling: true,
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager()
-    })
+    localCache: memoryLocalCache()
   }, firebaseConfig.firestoreDatabaseId);
 } catch {
-  try {
-    firestoreDb = initializeFirestore(app, {
-      experimentalForceLongPolling: true,
-      localCache: memoryLocalCache()
-    }, firebaseConfig.firestoreDatabaseId);
-  } catch {
-    firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
+  firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 
 export const db = firestoreDb;
@@ -41,12 +32,106 @@ export const dbDefault = firestoreDb;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
+const QUOTA_BLOCK_STORAGE_KEY = 'kaguci_firestore_quota_blocked_pacific_date';
+
+function getPacificDateKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+let quotaBlockedInSession = (() => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(QUOTA_BLOCK_STORAGE_KEY) === getPacificDateKey();
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return false;
+})();
+
+export function isFirestoreQuotaBlocked(): boolean {
+  if (quotaBlockedInSession) return true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = window.localStorage.getItem(QUOTA_BLOCK_STORAGE_KEY);
+      if (stored === getPacificDateKey()) {
+        quotaBlockedInSession = true;
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function markFirestoreQuotaBlocked(abortPendingStreams: boolean = false): void {
+  quotaBlockedInSession = true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(QUOTA_BLOCK_STORAGE_KEY, getPacificDateKey());
+    }
+  } catch {
+    // ignore
+  }
+  if (abortPendingStreams) {
+    // Stop SDK WriteStream exponential backoff retries immediately when live write hits quota
+    disableNetwork(firestoreDb).catch(() => {});
+  }
+}
+
+export async function clearFirestoreQuotaBlock(): Promise<void> {
+  quotaBlockedInSession = false;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(QUOTA_BLOCK_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  await enableNetwork(firestoreDb).catch(() => {});
+}
+
+export function isQuotaError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return msg.includes('quota') || msg.includes('resource-exhausted');
+}
+
+export const QUOTA_EXCEEDED_SAVE_MESSAGE =
+  'Gangguan penyimpanan cloud: kuota harian database habis. Data tersimpan sementara di perangkat ini (jangan hapus cache browser) dan akan normal kembali setelah kuota di-reset otomatis (±14.00–15.00 WIB).';
+
+export function notifyQuotaExceeded(detail?: unknown): void {
+  const obj = (detail && typeof detail === 'object') ? (detail as Record<string, unknown>) : {};
+  const reason = obj.reason ? String(obj.reason) : '';
+  const fromUserAction = obj.fromUserAction !== undefined ? Boolean(obj.fromUserAction) : true;
+  const shouldAbortStreams = reason !== 'check';
+  markFirestoreQuotaBlocked(shouldAbortStreams);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('firestore-quota-exceeded', {
+      detail: { ...obj, reason: reason || 'quota', fromUserAction }
+    }));
+  }
+}
+
 export async function testConnection() {
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (msg.includes('the client is offline')) {
       console.error("Please check your Firebase configuration.");
+    } else if (isQuotaError(error)) {
+      // Mark blocked silently during startup check without popping alerts on login/dashboard
+      markFirestoreQuotaBlocked(false);
     }
   }
 }
@@ -113,7 +198,15 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
   // Detect quota exhausted
   if (errorMessage.toLowerCase().includes('quota') || errorMessage.toLowerCase().includes('resource-exhausted')) {
-    window.dispatchEvent(new CustomEvent('firestore-quota-exceeded', { detail: errInfo }));
+    const isWriteOp =
+      operationType === OperationType.WRITE ||
+      operationType === OperationType.CREATE ||
+      operationType === OperationType.UPDATE ||
+      operationType === OperationType.DELETE;
+    markFirestoreQuotaBlocked(isWriteOp);
+    window.dispatchEvent(new CustomEvent('firestore-quota-exceeded', {
+      detail: { ...errInfo, fromUserAction: isWriteOp }
+    }));
   }
   
   if (errorMessage.toLowerCase().includes('permission') || errorMessage.toLowerCase().includes('missing or insufficient')) {

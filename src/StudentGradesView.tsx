@@ -1,7 +1,6 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-  Pencil, 
   Plus, 
   Save, 
   Download, 
@@ -33,7 +32,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
-import { handleFirestoreError, OperationType } from './firebase';
+import { handleFirestoreError, OperationType, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
 
 export type SignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
 
@@ -166,7 +165,6 @@ export default function StudentGradesView({
   const [weightAssignments, setWeightAssignments] = useState<number | ''>(50);
   const [weightPTS, setWeightPTS] = useState<number | ''>(20);
   const [weightASAS, setWeightASAS] = useState<number | ''>(20);
-  const [isWeightEditing, setIsWeightEditing] = useState<boolean>(false);
   const [isSavingWeight, setIsSavingWeight] = useState<boolean>(false);
 
   // Firestore Assignments state
@@ -185,7 +183,70 @@ export default function StudentGradesView({
   const [newAssignmentTitle, setNewAssignmentTitle] = useState('');
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>('');
   const [scoresInput, setScoresInput] = useState<Record<string, string>>({});
-  const [isScoresDisabled, setIsScoresDisabled] = useState<boolean>(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const hasUnsavedChangesRef = useRef<boolean>(false);
+  const loadedContextKeyRef = useRef<string>('');
+  const assignmentsLoadedRef = useRef<boolean>(false);
+  const seededClassesRef = useRef<Set<string>>(new Set());
+  const isQuotaLimitedRef = useRef<boolean>(isFirestoreQuotaBlocked());
+  const [isQuotaLimited, setIsQuotaLimited] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = (event: Event) => {
+      isQuotaLimitedRef.current = true;
+      const customEvent = event as CustomEvent<{ fromUserAction?: boolean }>;
+      if (customEvent.detail?.fromUserAction) {
+        setIsQuotaLimited(true);
+      }
+    };
+    const onQuotaCleared = () => {
+      isQuotaLimitedRef.current = false;
+      setIsQuotaLimited(false);
+    };
+    window.addEventListener('firestore-quota-exceeded', onQuotaExceeded);
+    window.addEventListener('firestore-quota-cleared', onQuotaCleared);
+    return () => {
+      window.removeEventListener('firestore-quota-exceeded', onQuotaExceeded);
+      window.removeEventListener('firestore-quota-cleared', onQuotaCleared);
+    };
+  }, []);
+
+  // Helper: Execute Firestore write with timeout & quota fallback so UI never freezes during SDK backoff
+  const writeToFirestoreSafely = async (
+    writePromise: Promise<void>,
+    operationType: OperationType,
+    path: string
+  ): Promise<'ok' | 'quota' | 'timeout' | 'error'> => {
+    if (isQuotaLimitedRef.current || isFirestoreQuotaBlocked()) {
+      setIsQuotaLimited(true);
+      notifyQuotaExceeded({ path, operationType, fromUserAction: true });
+      return 'quota';
+    }
+    try {
+      const timeoutPromise = new Promise<'timeout'>((resolve) =>
+        setTimeout(() => resolve('timeout'), 4000)
+      );
+      const result = await Promise.race([
+        writePromise.then(() => 'ok' as const),
+        timeoutPromise
+      ]);
+      if (result === 'timeout') {
+        setIsQuotaLimited(true);
+        notifyQuotaExceeded({ path, operationType, reason: 'timeout', fromUserAction: true });
+      }
+      return result;
+    } catch (err) {
+      if (isQuotaError(err)) {
+        isQuotaLimitedRef.current = true;
+        setIsQuotaLimited(true);
+        markFirestoreQuotaBlocked(true);
+        handleFirestoreError(err, operationType, path);
+        return 'quota';
+      }
+      handleFirestoreError(err, operationType, path);
+      return 'error';
+    }
+  };
 
   // Preview Nilai Filter States
   const [selectedClassPreview, setSelectedClassPreview] = useState<string>(() => {
@@ -359,8 +420,12 @@ export default function StudentGradesView({
       }
     }
 
-    if (!activeDb || !activeAuth?.currentUser) return;
+    if (!activeDb || !activeAuth?.currentUser) {
+      assignmentsLoadedRef.current = true;
+      return;
+    }
 
+    assignmentsLoadedRef.current = false;
     // 2. Realtime Firestore listener
     const q = query(
       collection(activeDb, 'gradeAssignments'),
@@ -374,10 +439,16 @@ export default function StudentGradesView({
         snapshot.forEach((docSnap) => {
           list.push({ id: docSnap.id, ...docSnap.data() } as StudentAssignment);
         });
+        assignmentsLoadedRef.current = true;
         setAssignments(list);
         safeSetLocalStorage(storageKey, JSON.stringify(list));
       },
       (err) => {
+        assignmentsLoadedRef.current = true;
+        if (isQuotaError(err)) {
+          isQuotaLimitedRef.current = true;
+          markFirestoreQuotaBlocked(false);
+        }
         console.warn('Firestore assignments snapshot error (operating offline):', err);
       }
     );
@@ -411,57 +482,72 @@ export default function StudentGradesView({
     };
 
     try {
-      if (activeDb && activeAuth?.currentUser) {
-        await setDoc(doc(activeDb, 'gradeWeights', uid), data, { merge: true });
-        trackOp?.('write', 1);
-      }
       const storageKey = `kaguci_grade_weights_${uid}`;
       safeSetLocalStorage(storageKey, JSON.stringify(data));
-      setIsWeightEditing(false);
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          setDoc(doc(activeDb, 'gradeWeights', uid), data, { merge: true }),
+          OperationType.WRITE,
+          'gradeWeights'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.('Bobot disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
+          return;
+        }
+      }
       showToast?.('Bobot penilaian berhasil disimpan!', 'success');
     } catch (err) {
       console.error('Error saving weights:', err);
-      showToast?.('Gagal menyimpan bobot penilaian.', 'error');
+      showToast?.('Gagal menyimpan bobot penilaian ke cloud, tersimpan lokal.', 'error');
     } finally {
       setIsSavingWeight(false);
     }
   };
 
-  // Logic: Ensure PTS and ASAS exist for every class
+  // Logic: Ensure PTS and ASAS templates exist locally for every class (zero automatic Firestore writes on mount)
   useEffect(() => {
-    if (!activeDb || !activeAuth?.currentUser || classList.length === 0) return;
+    if (!activeAuth?.currentUser || classList.length === 0) return;
+    if (!assignmentsLoadedRef.current) return;
 
     const uid = activeAuth.currentUser.uid;
-    const ensureDefaultAssignments = async () => {
-      for (const className of classList) {
-        const defaults = ['PTS', 'ASAS'];
-        for (const title of defaults) {
-          const exists = assignments.some(a => a.className === className && a.title === title);
-          if (!exists) {
-            const id = `${uid}_${className.replace(/\s+/g, '_')}_${title}`;
-            const docRef = doc(activeDb, 'gradeAssignments', id);
-            await setDoc(docRef, {
-              id,
-              title,
-              className,
-              date: format(new Date(), 'yyyy-MM-dd'),
-              scores: {},
-              userId: uid,
-              createdAt: new Date().toISOString()
-            }, { merge: true });
-            trackOp?.('write', 1);
-          }
+    const missingDocs: StudentAssignment[] = [];
+    for (const className of classList) {
+      const classSeedKey = `${uid}__${className}`;
+      if (seededClassesRef.current.has(classSeedKey)) continue;
+
+      const defaults = ['PTS', 'ASAS'];
+      for (const title of defaults) {
+        const exists = assignments.some(a => a.className === className && a.title === title);
+        if (!exists) {
+          const id = `${uid}_${className.replace(/\s+/g, '_')}_${title}`;
+          missingDocs.push({
+            id,
+            title,
+            className,
+            date: format(new Date(), 'yyyy-MM-dd'),
+            scores: {},
+            userId: uid,
+            createdAt: new Date().toISOString()
+          });
         }
       }
-    };
+      seededClassesRef.current.add(classSeedKey);
+    }
 
-    // Delay a bit to wait for initial assignments load
-    const timer = setTimeout(() => {
-      ensureDefaultAssignments();
-    }, 2000);
+    if (missingDocs.length === 0) return;
 
-    return () => clearTimeout(timer);
-  }, [classList, assignments, activeDb, activeAuth, trackOp]);
+    // Keep defaults in local state & localStorage; they persist to Firestore when the user saves scores
+    setAssignments(prev => {
+      const existingIds = new Set(prev.map(a => a.id));
+      const toAdd = missingDocs.filter(d => !existingIds.has(d.id));
+      if (toAdd.length === 0) return prev;
+      const merged = [...prev, ...toAdd];
+      safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(merged));
+      return merged;
+    });
+  }, [classList, assignments, activeAuth]);
 
   // Filtered assignments for currently selected class in Input mode
   const currentClassAssignmentsInput = useMemo(() => {
@@ -494,21 +580,31 @@ export default function StudentGradesView({
     return classSt.slice().sort(compareStudentsByClass);
   }, [students, selectedClassInput]);
 
-  // Load scores when selected assignment changes
+  // Load scores when selected assignment or class changes (without overwriting active unsaved edits)
   useEffect(() => {
     if (!selectedAssignmentId) {
-      setScoresInput({});
-      setIsScoresDisabled(false);
+      loadedContextKeyRef.current = '';
+      if (!hasUnsavedChangesRef.current) {
+        setScoresInput({});
+      }
       return;
     }
+
+    const contextKey = `${selectedAssignmentId}__${selectedClassInput}__${studentsInInputClass.map((s) => s.id).join(',')}`;
+    const isContextChanged = loadedContextKeyRef.current !== contextKey;
+
+    // Never overwrite unsaved edits if background Firestore onSnapshot refreshes assignments
+    if (!isContextChanged && hasUnsavedChangesRef.current) {
+      return;
+    }
+
     const found = assignments.find((a) => a.id === selectedAssignmentId);
     if (found) {
       const strScores: Record<string, string> = {};
-      const hasScores = Object.keys(found.scores || {}).length > 0;
       const isPtsOrAsas = found.title === 'PTS' || found.title === 'ASAS';
-      
+
       studentsInInputClass.forEach((st) => {
-        const existingVal = found.scores[st.id];
+        const existingVal = found.scores?.[st.id];
         if (existingVal !== undefined && existingVal !== null && String(existingVal).trim() !== '') {
           strScores[st.id] = String(existingVal);
         } else {
@@ -517,7 +613,11 @@ export default function StudentGradesView({
       });
 
       setScoresInput(strScores);
-      setIsScoresDisabled(hasScores);
+      loadedContextKeyRef.current = contextKey;
+      if (isContextChanged) {
+        hasUnsavedChangesRef.current = false;
+        setHasUnsavedChanges(false);
+      }
     } else {
       const isPtsOrAsas = selectedAssignmentObj?.title === 'PTS' || selectedAssignmentObj?.title === 'ASAS';
       const strScores: Record<string, string> = {};
@@ -525,9 +625,13 @@ export default function StudentGradesView({
         strScores[st.id] = isPtsOrAsas ? '' : '0';
       });
       setScoresInput(strScores);
-      setIsScoresDisabled(false);
+      loadedContextKeyRef.current = contextKey;
+      if (isContextChanged) {
+        hasUnsavedChangesRef.current = false;
+        setHasUnsavedChanges(false);
+      }
     }
-  }, [selectedAssignmentId, assignments, studentsInInputClass, selectedAssignmentObj]);
+  }, [selectedAssignmentId, selectedClassInput, assignments, studentsInInputClass, selectedAssignmentObj]);
 
   // Edit Assignment Modal States
   const [isEditingAssignmentModal, setIsEditingAssignmentModal] = useState(false);
@@ -569,21 +673,28 @@ export default function StudentGradesView({
     setIsSaving(true);
     const uid = activeAuth?.currentUser?.uid || 'guest';
     try {
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        await setDoc(doc(activeDb, 'gradeAssignments', selectedAssignmentId), updatedDoc, { merge: true });
-      }
-
       const updatedList = assignments.map((a) => (a.id === selectedAssignmentId ? updatedDoc : a));
       setAssignments(updatedList);
       safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updatedList));
-
       setIsEditingAssignmentModal(false);
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          setDoc(doc(activeDb, 'gradeAssignments', selectedAssignmentId), updatedDoc, { merge: true }),
+          OperationType.WRITE,
+          'gradeAssignments'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.(`Tugas "${trimmedTitle}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+          return;
+        }
+      }
+
       showToast?.(`Tugas berhasil diperbarui menjadi "${trimmedTitle}"!`, 'success');
     } catch (err) {
       console.error('Error editing assignment:', err);
-      if (activeDb) handleFirestoreError(err, OperationType.WRITE, 'gradeAssignments');
-      showToast?.('Gagal memperbarui tugas.', 'error');
+      showToast?.('Tugas tersimpan lokal, gagal sinkronisasi ke cloud.', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -608,32 +719,50 @@ export default function StudentGradesView({
       title: titleTrimmed,
       className: selectedClassInput,
       date: inputDate,
-      scores: {}, // Always empty for a new assignment
+      scores: {},
       userId: uid,
       createdAt: new Date().toISOString()
     };
 
     setIsSaving(true);
     try {
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        await setDoc(doc(activeDb, 'gradeAssignments', newId), newDoc);
-      } else {
-        // Local only fallback
-        const updated = [...assignments, newDoc];
-        setAssignments(updated);
-        safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updated));
-      }
+      // Save locally first so UI & Simpan Nilai work immediately even when offline or quota-limited
+      const updated = [...assignments, newDoc];
+      setAssignments(updated);
+      safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updated));
 
-      setScoresInput({});
-      setIsScoresDisabled(false);
+      const hadTypedScoresWithoutTask = !selectedAssignmentId && hasUnsavedChangesRef.current;
+      if (!hadTypedScoresWithoutTask) {
+        const isPtsOrAsas = titleTrimmed === 'PTS' || titleTrimmed === 'ASAS';
+        const initialScores: Record<string, string> = {};
+        studentsInInputClass.forEach((st) => {
+          initialScores[st.id] = isPtsOrAsas ? '' : '0';
+        });
+        setScoresInput(initialScores);
+        hasUnsavedChangesRef.current = false;
+        setHasUnsavedChanges(false);
+      }
+      loadedContextKeyRef.current = `${newId}__${selectedClassInput}__${studentsInInputClass.map((s) => s.id).join(',')}`;
       setSelectedAssignmentId(newId);
       setNewAssignmentTitle('');
-      showToast?.(`Tugas "${titleTrimmed}" berhasil disimpan! Silakan input nilai siswa.`, 'success');
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          setDoc(doc(activeDb, 'gradeAssignments', newId), newDoc),
+          OperationType.WRITE,
+          'gradeAssignments'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.(`Tugas "${titleTrimmed}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+          return;
+        }
+      }
+
+      showToast?.(`Tugas "${titleTrimmed}" berhasil disimpan! Silakan input dan simpan nilai siswa.`, 'success');
     } catch (err) {
       console.error('Error saving assignment:', err);
-      if (activeDb) handleFirestoreError(err, OperationType.WRITE, 'gradeAssignments');
-      showToast?.('Gagal menyimpan tugas baru.', 'error');
+      showToast?.('Tugas disimpan secara lokal (gagal sinkronisasi ke cloud).', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -641,23 +770,48 @@ export default function StudentGradesView({
 
   // Handler: Save Student Scores ("Simpan Nilai")
   const handleSaveScores = async () => {
-    if (!selectedAssignmentId) {
-      showToast?.('Mohon pilih tugas yang akan dinilai.', 'error');
-      return;
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    let targetAssignment = assignments.find((a) => a.id === selectedAssignmentId);
+    let activeAssignId = selectedAssignmentId;
+    let createdNewInSave = false;
+
+    // If no task is selected yet but teacher typed a new title, create & save in one step
+    if (!targetAssignment) {
+      const pendingTitle = newAssignmentTitle.trim();
+      if (!pendingTitle) {
+        showToast?.('Mohon pilih tugas atau isi Judul Tugas Baru terlebih dahulu.', 'error');
+        return;
+      }
+      if (!selectedClassInput) {
+        showToast?.('Mohon pilih kelas terlebih dahulu.', 'error');
+        return;
+      }
+      activeAssignId = `assign_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      targetAssignment = {
+        id: activeAssignId,
+        title: pendingTitle,
+        className: selectedClassInput,
+        date: inputDate,
+        scores: {},
+        userId: uid,
+        createdAt: new Date().toISOString()
+      };
+      createdNewInSave = true;
     }
 
-    const targetAssignment = assignments.find((a) => a.id === selectedAssignmentId);
-    if (!targetAssignment) return;
-
     setIsSaving(true);
-    const uid = activeAuth?.currentUser?.uid || 'guest';
 
-    // Format clean scores object (defaulting to 0 if empty or invalid)
+    const isPtsOrAsas = targetAssignment.title === 'PTS' || targetAssignment.title === 'ASAS';
     const cleanScores: Record<string, number | string> = {};
     studentsInInputClass.forEach((st) => {
-      const val = (scoresInput[st.id] ?? '0').toString().trim();
-      const num = Number(val);
-      cleanScores[st.id] = !isNaN(num) ? num : 0;
+      const rawVal = scoresInput[st.id];
+      const val = (rawVal ?? (isPtsOrAsas ? '' : '0')).toString().trim();
+      if (isPtsOrAsas && val === '') {
+        cleanScores[st.id] = '';
+      } else {
+        const num = Number(val.replace(',', '.'));
+        cleanScores[st.id] = val !== '' && !isNaN(num) ? num : 0;
+      }
     });
 
     const updatedAssignment: StudentAssignment = {
@@ -666,22 +820,39 @@ export default function StudentGradesView({
     };
 
     try {
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        await setDoc(doc(activeDb, 'gradeAssignments', selectedAssignmentId), updatedAssignment, { merge: true });
-      }
-
-      // Update local state and storage
-      const updatedList = assignments.map((a) => (a.id === selectedAssignmentId ? updatedAssignment : a));
+      // Persist to local state & localStorage first so data is never lost during Firestore quota limit
+      const updatedList = createdNewInSave
+        ? [...assignments, updatedAssignment]
+        : assignments.map((a) => (a.id === activeAssignId ? updatedAssignment : a));
       setAssignments(updatedList);
       safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updatedList));
 
-      setIsScoresDisabled(true);
-      showToast?.(`Nilai siswa untuk "${targetAssignment.title}" berhasil disimpan!`, 'success');
+      if (createdNewInSave) {
+        setSelectedAssignmentId(activeAssignId);
+        setNewAssignmentTitle('');
+      }
+
+      loadedContextKeyRef.current = `${activeAssignId}__${selectedClassInput}__${studentsInInputClass.map((s) => s.id).join(',')}`;
+      hasUnsavedChangesRef.current = false;
+      setHasUnsavedChanges(false);
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          setDoc(doc(activeDb, 'gradeAssignments', activeAssignId), updatedAssignment, { merge: true }),
+          OperationType.WRITE,
+          'gradeAssignments'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.(`Nilai "${updatedAssignment.title}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
+          return;
+        }
+      }
+
+      showToast?.(`Nilai siswa untuk "${updatedAssignment.title}" berhasil disimpan!`, 'success');
     } catch (err) {
       console.error('Error saving scores:', err);
-      if (activeDb) handleFirestoreError(err, OperationType.WRITE, 'gradeAssignments');
-      showToast?.('Gagal menyimpan nilai siswa.', 'error');
+      showToast?.('Nilai tersimpan lokal di perangkat ini (sinkronisasi cloud tertunda).', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -880,8 +1051,9 @@ export default function StudentGradesView({
           }
         }
 
+        hasUnsavedChangesRef.current = true;
+        setHasUnsavedChanges(true);
         setScoresInput(newScoresInput);
-        setIsScoresDisabled(false);
         showToast?.(`Berhasil mengimpor nilai untuk ${matchedCount} siswa dari Excel! Klik "Simpan Nilai" untuk menyimpan ke database.`, 'success');
       } catch (err) {
         console.error('Error parsing excel grades:', err);
@@ -911,10 +1083,6 @@ export default function StudentGradesView({
     setIsDeleting(true);
 
     try {
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        await deleteDoc(doc(activeDb, 'gradeAssignments', target.id));
-      }
       const updatedList = assignments.filter((a) => a.id !== target.id);
       setAssignments(updatedList);
       safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updatedList));
@@ -922,12 +1090,25 @@ export default function StudentGradesView({
       if (selectedAssignmentId === target.id) {
         setSelectedAssignmentId('');
       }
-      showToast?.(`Tugas "${target.title}" telah berhasil dihapus.`, 'info');
       setDeleteConfirmAssignment(null);
+
+      if (activeDb && activeAuth?.currentUser) {
+        trackOp?.('write', 1);
+        const status = await writeToFirestoreSafely(
+          deleteDoc(doc(activeDb, 'gradeAssignments', target.id)),
+          OperationType.DELETE,
+          'gradeAssignments'
+        );
+        if (status === 'quota' || status === 'timeout') {
+          showToast?.(`Tugas "${target.title}" dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+          return;
+        }
+      }
+
+      showToast?.(`Tugas "${target.title}" telah berhasil dihapus.`, 'info');
     } catch (err) {
       console.error('Error deleting assignment:', err);
-      if (activeDb) handleFirestoreError(err, OperationType.DELETE, 'gradeAssignments');
-      showToast?.('Gagal menghapus tugas.', 'error');
+      showToast?.('Gagal menghapus tugas dari cloud.', 'error');
     } finally {
       setIsDeleting(false);
     }
@@ -1931,6 +2112,17 @@ export default function StudentGradesView({
 
   return (
     <div className="space-y-6">
+      {isQuotaLimited && (
+        <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 flex items-start gap-3 shadow-sm">
+          <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-900 space-y-1 leading-relaxed">
+            <p className="font-black">Gangguan Penyimpanan Cloud — Kuota Harian Database Habis</p>
+            <p className="font-medium">
+              Perubahan nilai, tugas, dan bobot tetap <strong>tersimpan aman di perangkat ini</strong>, namun belum dapat dikirim ke server cloud karena kuota harian telah mencapai batas. Mohon <strong>jangan hapus cache browser</strong> hingga kuota di-reset otomatis (±14.00–15.00 WIB).
+            </p>
+          </div>
+        </div>
+      )}
       {/* Main Content Area based on activeSubTab */}
       <AnimatePresence mode="wait">
         {activeSubTab === 'input' ? (
@@ -2026,11 +2218,11 @@ export default function StudentGradesView({
                     <button
                       type="button"
                       onClick={handleSaveNewAssignment}
-                      disabled={isSaving || !newAssignmentTitle.trim()}
+                      disabled={isSaving}
                       className="sm:col-span-1 w-full p-3.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white font-black text-xs sm:text-sm rounded-2xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Save className="w-4 h-4" />
-                      <span>Simpan Tugas Baru</span>
+                      <span>{isSaving ? 'Menyimpan...' : 'Simpan Tugas Baru'}</span>
                     </button>
                   </div>
                 </div>
@@ -2087,46 +2279,24 @@ export default function StudentGradesView({
 
                 {/* Row 4: Konfigurasi Bobot Penilaian */}
                 <div className="space-y-3 pt-3 border-t border-slate-100">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-black text-slate-700 flex items-center gap-1.5 uppercase tracking-wider">
                       <Sliders className="w-3.5 h-3.5 text-[#8dc63f]" />
                       Konfigurasi Bobot Penilaian Rapor (%)
                     </label>
-                    <div className="flex items-center gap-2">
-                      {!isWeightEditing ? (
-                        <button
-                          type="button"
-                          onClick={() => setIsWeightEditing(true)}
-                          className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold rounded-lg transition-all flex items-center gap-1.5"
-                        >
-                          <Pencil className="w-3 h-3" />
-                          Edit Bobot
-                        </button>
+                    <button
+                      type="button"
+                      disabled={isSavingWeight}
+                      onClick={handleSaveWeights}
+                      className="px-3.5 py-1.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white text-[11px] font-black rounded-lg transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
+                    >
+                      {isSavingWeight ? (
+                        <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
                       ) : (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setIsWeightEditing(false)}
-                            className="px-3 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-500 text-[10px] font-bold rounded-lg transition-all"
-                          >
-                            Batal
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isSavingWeight}
-                            onClick={handleSaveWeights}
-                            className="px-3 py-1.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white text-[10px] font-black rounded-lg transition-all shadow-sm flex items-center gap-1.5"
-                          >
-                            {isSavingWeight ? (
-                              <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                            ) : (
-                              <Save className="w-3 h-3" />
-                            )}
-                            Simpan Bobot
-                          </button>
-                        </div>
+                        <Save className="w-3 h-3" />
                       )}
-                    </div>
+                      <span>{isSavingWeight ? 'Menyimpan...' : 'Simpan Bobot'}</span>
+                    </button>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -2136,7 +2306,7 @@ export default function StudentGradesView({
                         type="number"
                         min="0"
                         max="100"
-                        disabled={!isWeightEditing}
+                        disabled={isSavingWeight}
                         value={weightAttendance}
                         onChange={(e) => setWeightAttendance(e.target.value === '' ? '' : Number(e.target.value))}
                         className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
@@ -2148,7 +2318,7 @@ export default function StudentGradesView({
                         type="number"
                         min="0"
                         max="100"
-                        disabled={!isWeightEditing}
+                        disabled={isSavingWeight}
                         value={weightAssignments}
                         onChange={(e) => setWeightAssignments(e.target.value === '' ? '' : Number(e.target.value))}
                         className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
@@ -2160,7 +2330,7 @@ export default function StudentGradesView({
                         type="number"
                         min="0"
                         max="100"
-                        disabled={!isWeightEditing}
+                        disabled={isSavingWeight}
                         value={weightPTS}
                         onChange={(e) => setWeightPTS(e.target.value === '' ? '' : Number(e.target.value))}
                         className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
@@ -2172,18 +2342,16 @@ export default function StudentGradesView({
                         type="number"
                         min="0"
                         max="100"
-                        disabled={!isWeightEditing}
+                        disabled={isSavingWeight}
                         value={weightASAS}
                         onChange={(e) => setWeightASAS(e.target.value === '' ? '' : Number(e.target.value))}
                         className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
                       />
                     </div>
                   </div>
-                  {isWeightEditing && (
-                    <div className={`text-[10px] font-bold text-center py-1 rounded-lg ${Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) === 100 ? 'text-emerald-600 bg-emerald-50' : 'text-rose-600 bg-rose-50'}`}>
-                      Total Bobot: {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0)}% {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) !== 100 && '(Idealnya 100%)'}
-                    </div>
-                  )}
+                  <div className={`text-[10px] font-bold text-center py-1 rounded-lg ${Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) === 100 ? 'text-emerald-700 bg-emerald-50' : 'text-rose-600 bg-rose-50'}`}>
+                    Total Bobot: {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0)}% {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) !== 100 && '(Idealnya 100%)'}
+                  </div>
                 </div>
               </div>
             </div>
@@ -2227,28 +2395,20 @@ export default function StudentGradesView({
                     />
                   </label>
 
-                  {isScoresDisabled && selectedAssignmentId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsScoresDisabled(false);
-                        showToast?.('Mode edit nilai diaktifkan.', 'info');
-                      }}
-                      className="px-4 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md active:scale-[0.98]"
-                    >
-                      <Pencil className="w-4 h-4 text-white" />
-                      <span>Edit Nilai</span>
-                    </button>
+                  {hasUnsavedChanges && (
+                    <span className="px-3 py-1.5 bg-amber-100 text-amber-800 text-[11px] font-extrabold rounded-xl border border-amber-200">
+                      Ada perubahan belum disimpan
+                    </span>
                   )}
 
                   <button
                     type="button"
                     onClick={handleSaveScores}
-                    disabled={isSaving || isScoresDisabled}
+                    disabled={isSaving || studentsInInputClass.length === 0}
                     className="px-6 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center gap-2 cursor-pointer"
                   >
                     <Save className="w-4 h-4" />
-                    <span>{isSaving ? 'Menyimpan...' : isScoresDisabled ? 'Nilai Tersimpan' : 'Simpan Nilai'}</span>
+                    <span>{isSaving ? 'Menyimpan...' : 'Simpan Nilai'}</span>
                   </button>
                 </div>
               </div>
@@ -2264,7 +2424,7 @@ export default function StudentGradesView({
                     <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl flex items-center gap-2 text-xs font-bold text-amber-800">
                       <Sparkles className="w-4 h-4 text-amber-600 shrink-0" />
                       <span>
-                        Siswa kelas <b>{selectedClassInput}</b> siap dinilai. Ketik judul tugas baru di atas dan klik <b>Simpan Tugas Baru</b>, atau pilih tugas yang sudah ada.
+                        Siswa kelas <b>{selectedClassInput}</b> siap dinilai. Ketik judul tugas baru di atas lalu klik <b>Simpan Tugas Baru</b> (atau langsung isi nilai lalu klik <b>Simpan Nilai</b>).
                       </span>
                     </div>
                   )}
@@ -2302,10 +2462,12 @@ export default function StudentGradesView({
                                   min="0"
                                   max="100"
                                   placeholder="0-100"
-                                  disabled={isScoresDisabled}
+                                  disabled={isSaving}
                                   value={currentVal}
                                   onChange={(e) => {
                                     const val = e.target.value;
+                                    hasUnsavedChangesRef.current = true;
+                                    setHasUnsavedChanges(true);
                                     setScoresInput((prev) => ({
                                       ...prev,
                                       [student.id]: val
@@ -2325,28 +2487,20 @@ export default function StudentGradesView({
 
               {studentsInInputClass.length > 0 && (
                 <div className="flex flex-col sm:flex-row justify-end items-center gap-3 pt-2">
-                  {isScoresDisabled && selectedAssignmentId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsScoresDisabled(false);
-                        showToast?.('Mode edit nilai diaktifkan.', 'info');
-                      }}
-                      className="w-full sm:w-auto px-6 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95 shadow-md"
-                    >
-                      <Pencil className="w-4 h-4 text-white" />
-                      <span>Edit Nilai</span>
-                    </button>
+                  {hasUnsavedChanges && (
+                    <span className="text-xs font-extrabold text-amber-700">
+                      Ada perubahan nilai yang belum disimpan.
+                    </span>
                   )}
 
                   <button
                     type="button"
                     onClick={handleSaveScores}
-                    disabled={isSaving || isScoresDisabled}
+                    disabled={isSaving}
                     className="w-full sm:w-auto px-8 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <CheckCircle2 className="w-5 h-5" />
-                    <span>{isSaving ? 'Menyimpan...' : isScoresDisabled ? 'Nilai Tersimpan' : 'Simpan Nilai Siswa'}</span>
+                    <span>{isSaving ? 'Menyimpan...' : 'Simpan Nilai Siswa'}</span>
                   </button>
                 </div>
               )}

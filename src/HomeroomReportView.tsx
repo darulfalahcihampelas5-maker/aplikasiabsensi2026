@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { collection, query, where, getDocs, doc, setDoc, deleteDoc, serverTimestamp, Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
-import { handleFirestoreError, OperationType } from './firebase';
+import { handleFirestoreError, OperationType, isFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
@@ -924,8 +924,23 @@ export default function HomeroomReportView({
         updatedAt: serverTimestamp()
       };
 
-      await setDoc(docRef, payload, { merge: true });
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path: 'student_followups' });
+        showToast?.('Gagal menyimpan ke server cloud karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+        return;
+      }
+
+      const writeRes = await Promise.race([
+        setDoc(docRef, payload, { merge: true }).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+      ]);
       trackOp?.('write', 1);
+
+      if (writeRes === 'timeout') {
+        notifyQuotaExceeded({ path: 'student_followups', reason: 'timeout' });
+        showToast?.('Penyimpanan laporan ke server cloud tertunda karena kuota harian database habis atau koneksi sibuk.', 'info');
+        return;
+      }
       
       setExistingDocId(docId);
       setIsEditing(false);
@@ -933,7 +948,13 @@ export default function HomeroomReportView({
       loadSavedReports();
     } catch (error) {
       console.error("Error saving report:", error);
-      showToast?.('Gagal menyimpan laporan', 'error');
+      if (isQuotaError(error)) {
+        notifyQuotaExceeded({ path: 'student_followups' });
+        showToast?.('Gagal menyimpan laporan ke server cloud karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+      } else {
+        showToast?.('Gagal menyimpan laporan', 'error');
+      }
+      handleFirestoreError(error, OperationType.WRITE, 'student_followups');
     } finally {
       setIsSaving(false);
     }
@@ -942,8 +963,21 @@ export default function HomeroomReportView({
   const handleDelete = async (reportId: string) => {
     if (!activeDb) return;
     try {
-      await deleteDoc(doc(activeDb, 'student_followups', reportId));
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path: 'student_followups' });
+        showToast?.('Gagal menghapus laporan di server cloud karena kuota harian database habis.', 'error');
+        return;
+      }
+      const res = await Promise.race([
+        deleteDoc(doc(activeDb, 'student_followups', reportId)).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+      ]);
       trackOp?.('write', 1);
+      if (res === 'timeout') {
+        notifyQuotaExceeded({ path: 'student_followups', reason: 'timeout' });
+        showToast?.('Penghapusan di server cloud tertunda karena kuota harian database habis.', 'info');
+        return;
+      }
       showToast?.('Laporan berhasil dihapus', 'success');
       setDeleteConfirmId(null);
       loadSavedReports();
@@ -954,7 +988,13 @@ export default function HomeroomReportView({
       }
     } catch (error) {
       console.error("Error deleting report:", error);
-      showToast?.('Gagal menghapus laporan', 'error');
+      if (isQuotaError(error)) {
+        notifyQuotaExceeded({ path: 'student_followups' });
+        showToast?.('Gagal menghapus laporan di server cloud karena kuota harian database habis.', 'error');
+      } else {
+        showToast?.('Gagal menghapus laporan', 'error');
+      }
+      handleFirestoreError(error, OperationType.DELETE, 'student_followups');
     }
   };
 
@@ -1002,20 +1042,42 @@ export default function HomeroomReportView({
         return updated;
       });
 
-      // Save to Firestore if available
+      // Save to Firestore if available and quota not blocked
       if (activeAuth?.currentUser && activeDb) {
-        await setDoc(doc(activeDb, 'homeroom_monthly_recaps', id), {
-          ...recapItem,
-          serverUpdatedAt: serverTimestamp()
-        }, { merge: true });
+        if (isFirestoreQuotaBlocked()) {
+          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
+          showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
+          resetRecapForm();
+          return;
+        }
         trackOp?.('write', 1);
+        const res = await Promise.race([
+          setDoc(doc(activeDb, 'homeroom_monthly_recaps', id), {
+            ...recapItem,
+            serverUpdatedAt: serverTimestamp()
+          }, { merge: true }).then(() => 'ok' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+        ]);
+        if (res === 'timeout') {
+          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps', reason: 'timeout' });
+          showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
+          resetRecapForm();
+          return;
+        }
       }
 
       showToast?.(recapEditId ? 'Rekap tindak lanjut berhasil diperbarui!' : 'Rekap tindak lanjut berhasil disimpan!', 'success');
       resetRecapForm();
     } catch (err) {
       console.error("Error saving recap:", err);
-      showToast?.('Gagal menyimpan rekap tindak lanjut', 'error');
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
+        showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+        resetRecapForm();
+      } else {
+        showToast?.('Rekap tersimpan di perangkat ini, namun gagal sinkronisasi ke cloud.', 'error');
+      }
+      handleFirestoreError(err, OperationType.WRITE, 'homeroom_monthly_recaps');
     } finally {
       setIsSavingRecap(false);
     }
@@ -1048,8 +1110,25 @@ export default function HomeroomReportView({
       });
 
       if (activeAuth?.currentUser && activeDb) {
-        await deleteDoc(doc(activeDb, 'homeroom_monthly_recaps', recapId));
+        if (isFirestoreQuotaBlocked()) {
+          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
+          showToast?.('Rekap dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+          setDeleteRecapConfirmId(null);
+          if (recapEditId === recapId) resetRecapForm();
+          return;
+        }
         trackOp?.('write', 1);
+        const res = await Promise.race([
+          deleteDoc(doc(activeDb, 'homeroom_monthly_recaps', recapId)).then(() => 'ok' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+        ]);
+        if (res === 'timeout') {
+          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps', reason: 'timeout' });
+          showToast?.('Rekap dihapus di perangkat ini. Penghapusan di cloud terganggu karena kuota harian database habis.', 'info');
+          setDeleteRecapConfirmId(null);
+          if (recapEditId === recapId) resetRecapForm();
+          return;
+        }
       }
 
       showToast?.('Rekap tindak lanjut berhasil dihapus', 'success');
@@ -1059,7 +1138,13 @@ export default function HomeroomReportView({
       }
     } catch (err) {
       console.error("Error deleting recap:", err);
-      showToast?.('Gagal menghapus rekap', 'error');
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
+        showToast?.('Rekap dihapus di perangkat ini. Penghapusan di cloud terganggu karena kuota harian database habis.', 'info');
+      } else {
+        showToast?.('Gagal menghapus rekap di cloud.', 'error');
+      }
+      handleFirestoreError(err, OperationType.DELETE, 'homeroom_monthly_recaps');
     }
   };
 

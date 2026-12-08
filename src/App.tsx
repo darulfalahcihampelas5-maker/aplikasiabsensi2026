@@ -83,7 +83,7 @@ import {
   updateProfile,
   Auth
 } from 'firebase/auth';
-import { dbDefault, auth, OperationType, handleFirestoreError } from './firebase';
+import { dbDefault, auth, OperationType, handleFirestoreError, isFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
 import * as XLSX from 'xlsx';
 import { importExcelHelper } from './importExcelHelper';
 
@@ -216,8 +216,16 @@ function AttendanceView({
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path: 'attendanceSessions' });
+        showToast('Gagal menghapus presensi di server cloud karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+        return;
+      }
       trackOp('write', 1);
-      await deleteDoc(doc(activeDb, 'attendanceSessions', sessionId));
+      await Promise.race([
+        deleteDoc(doc(activeDb, 'attendanceSessions', sessionId)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000))
+      ]);
       showToast('Data presensi berhasil dihapus.', 'info');
       const currentSessionId = existingSession?.id || `${activeAuth.currentUser?.uid}_${date}_${selectedClass}`;
       if (sessionId === currentSessionId) {
@@ -228,8 +236,16 @@ function AttendanceView({
         setCurrentRecords(initial);
       }
     } catch (err) {
-      showToast('Gagal menghapus presensi.', 'error');
-      handleFirestoreError(err, OperationType.DELETE, 'attendanceSessions');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'timeout' || isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'attendanceSessions' });
+        showToast('Penghapusan presensi di server cloud terganggu karena kuota harian database habis.', 'error');
+      } else {
+        showToast('Gagal menghapus presensi.', 'error');
+      }
+      if (msg !== 'timeout') {
+        handleFirestoreError(err, OperationType.DELETE, 'attendanceSessions');
+      }
     }
   };
 
@@ -289,13 +305,35 @@ function AttendanceView({
     };
 
     try {
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path: 'attendanceSessions' });
+        setExistingSession(newSession);
+        setIsEditing(false);
+        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
+        return;
+      }
       trackOp('write', 1);
-      await setDoc(doc(activeDb, 'attendanceSessions', sessionId), newSession);
+      const res = await Promise.race([
+        setDoc(doc(activeDb, 'attendanceSessions', sessionId), newSession).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+      ]);
       setExistingSession(newSession);
       setIsEditing(false);
-      showToast(`Presensi ${selectedClass} tanggal ${format(new Date(date), 'dd/MM/yyyy')} berhasil disimpan.`, 'success');
+      if (res === 'timeout') {
+        notifyQuotaExceeded({ path: 'attendanceSessions', reason: 'timeout' });
+        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis atau koneksi sibuk.`, 'info');
+      } else {
+        showToast(`Presensi ${selectedClass} tanggal ${format(new Date(date), 'dd/MM/yyyy')} berhasil disimpan.`, 'success');
+      }
     } catch (err) {
-      showToast('Gagal menyimpan presensi.', 'error');
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'attendanceSessions' });
+        setExistingSession(newSession);
+        setIsEditing(false);
+        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
+      } else {
+        showToast('Gagal menyimpan presensi.', 'error');
+      }
       handleFirestoreError(err, OperationType.WRITE, 'attendanceSessions');
     }
   };
@@ -972,55 +1010,18 @@ export default function App() {
       setCycleInfo(newInfo);
 
       const savedCycle = localStorage.getItem('kaguci_session_cycle');
-      // If 14:00 WIB has just passed, trigger automatic reset to 0
+      // If 14:00 WIB has just passed, trigger automatic local reset to 0 (avoid burning Firestore write quota)
       if (savedCycle && savedCycle !== newInfo.cycleKey) {
-        console.log("⏰ 14:00 WIB reached! Resetting usage limits (reads & writes) to 0.");
+        console.log("⏰ 14:00 WIB reached! Resetting local usage counters to 0.");
         localStorage.setItem('kaguci_session_cycle', newInfo.cycleKey);
         localStorage.setItem('kaguci_session_date', newInfo.currentDateFormatted);
         setSessionUsage({ reads: 0, writes: 0 });
-
-        // Update Firestore for current custom account immediately
-        if (activeUserCustomData?.username) {
-          const usernameKey = activeUserCustomData.username.toLowerCase().trim();
-          setDoc(doc(dbDefault, 'custom_accounts', usernameKey), {
-            dailyUsageReads: 0,
-            dailyUsageWrites: 0,
-            dailyUsageCycle: newInfo.cycleKey,
-            dailyUsageDate: newInfo.currentDateFormatted,
-            dailyUsageTime: newInfo.currentTimeStr,
-            dailyUsageLastReset: newInfo.currentTimeStr
-          }, { merge: true }).catch(err => console.warn('Reset sync to custom_accounts error:', err));
-        }
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [activeUserCustomData?.username]);
-
-  const lastSyncedUsage = useRef({ reads: 0, writes: 0 });
-  useEffect(() => {
-    if (!activeUserCustomData?.username) return;
-    const interval = setInterval(() => {
-      if (sessionUsage.reads !== lastSyncedUsage.current.reads || sessionUsage.writes !== lastSyncedUsage.current.writes) {
-        lastSyncedUsage.current = { ...sessionUsage };
-        const usernameKey = activeUserCustomData.username.toLowerCase().trim();
-        const current = getWibCycleInfo();
-        setDoc(doc(dbDefault, 'custom_accounts', usernameKey), {
-          dailyUsageReads: sessionUsage.reads || 0,
-          dailyUsageWrites: sessionUsage.writes || 0,
-          dailyUsageCycle: current.cycleKey,
-          dailyUsageDate: current.currentDateFormatted,
-          dailyUsageTime: current.currentTimeStr
-        }, { merge: true }).catch(err => console.warn('Failed syncing usage', err));
-      }
-    }, 15000); // 15s flush
-    return () => clearInterval(interval);
-  }, [sessionUsage, activeUserCustomData?.username]);
-
-  useEffect(() => {
-    const handleQuota = () => setShowQuotaModal(true);
-    window.addEventListener('firestore-quota-exceeded', handleQuota);
-    return () => window.removeEventListener('firestore-quota-exceeded', handleQuota);
   }, []);
+
+  const hasShownQuotaModalRef = useRef(false);
 
   const trackOp = useCallback((type: 'read' | 'write', count: number = 1) => {
     const current = getWibCycleInfo();
@@ -1223,33 +1224,51 @@ export default function App() {
       }
 
       // 3. Sync to Firestore (fullname only, NOT namaGuruMapel / profileData)
-      const syncPromises: Promise<unknown>[] = [];
+      let cloudSyncBlocked = isFirestoreQuotaBlocked();
+      if (!cloudSyncBlocked) {
+        let syncFailedQuota = false;
+        const syncPromises: Promise<unknown>[] = [];
 
-      if (activeAuth.currentUser) {
-        syncPromises.push(
-          setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), {
-            fullname: trimmed,
-            displayName: trimmed
-          }, { merge: true }).catch(err => {
-            console.warn('Sync profile to activeDb warning:', err);
-          })
-        );
+        if (activeAuth.currentUser) {
+          syncPromises.push(
+            setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), {
+              fullname: trimmed,
+              displayName: trimmed
+            }, { merge: true }).catch(err => {
+              if (isQuotaError(err)) syncFailedQuota = true;
+              console.warn('Sync profile to activeDb warning:', err);
+            })
+          );
+        }
+
+        if (activeUserCustomData?.username) {
+          syncPromises.push(
+            setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
+              fullname: trimmed
+            }, { merge: true }).catch(err => {
+              if (isQuotaError(err)) syncFailedQuota = true;
+              console.warn('Sync to custom_accounts warning:', err);
+            })
+          );
+        }
+
+        const raceRes = await Promise.race([
+          Promise.all(syncPromises).then(() => 'done' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000))
+        ]);
+        if (syncFailedQuota || raceRes === 'timeout') {
+          cloudSyncBlocked = true;
+          notifyQuotaExceeded({ path: 'profile_name' });
+        }
+      } else {
+        notifyQuotaExceeded({ path: 'profile_name' });
       }
 
-      if (activeUserCustomData?.username) {
-        syncPromises.push(
-          setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
-            fullname: trimmed
-          }, { merge: true }).catch(err => {
-            console.warn('Sync to custom_accounts warning:', err);
-          })
-        );
+      if (cloudSyncBlocked) {
+        showToast('Nama disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+      } else {
+        showToast('Nama di bawah foto profil berhasil disimpan', 'success');
       }
-
-      const timeoutPromise = new Promise<void>((resolve) => setTimeout(() => resolve(), 3000));
-      await Promise.race([Promise.all(syncPromises), timeoutPromise]);
-
-      showToast('Nama di bawah foto profil berhasil disimpan', 'success');
       setIsEditingPhotoName(false);
     } catch (err) {
       console.error('Error saving photo name:', err);
@@ -1303,20 +1322,38 @@ export default function App() {
     setIsSavingUser(true);
     const path = `custom_accounts/${userToEdit.username.toLowerCase().trim()}`;
     try {
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path });
+        showToast('Gagal memperbarui user di cloud karena kuota harian database habis.', 'error');
+        return;
+      }
       trackOp('write', 1);
       const userDocRef = doc(dbDefault, 'custom_accounts', userToEdit.username.toLowerCase().trim());
       const updatedData = {
         fullname: editFullname.trim(),
         password: editPassword.trim()
       };
-      await setDoc(userDocRef, updatedData, { merge: true });
+      const res = await Promise.race([
+        setDoc(userDocRef, updatedData, { merge: true }).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+      ]);
+      if (res === 'timeout') {
+        notifyQuotaExceeded({ path, reason: 'timeout' });
+        showToast('Pembaruan user ke cloud terganggu karena kuota harian database habis.', 'error');
+        return;
+      }
       showToast(`User "${editFullname}" berhasil diperbarui.`, 'success');
       setUserToEdit(null);
       fetchAllUsers();
     } catch (err) {
       console.error('Error saving edited user:', err);
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path });
+        showToast('Gagal memperbarui user di cloud karena kuota harian database habis.', 'error');
+      } else {
+        showToast('Gagal memperbarui user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
+      }
       handleFirestoreError(err, OperationType.WRITE, path);
-      showToast('Gagal memperbarui user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
     } finally {
       setIsSavingUser(false);
     }
@@ -1395,14 +1432,32 @@ export default function App() {
     if (!userToDelete) return;
     setIsDeletingUser(true);
     try {
+      if (isFirestoreQuotaBlocked()) {
+        notifyQuotaExceeded({ path: 'custom_accounts' });
+        showToast('Gagal menghapus user di cloud karena kuota harian database habis.', 'error');
+        return;
+      }
       trackOp('write', 1);
-      await deleteDoc(doc(dbDefault, 'custom_accounts', userToDelete.username.toLowerCase().trim()));
+      const res = await Promise.race([
+        deleteDoc(doc(dbDefault, 'custom_accounts', userToDelete.username.toLowerCase().trim())).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+      ]);
+      if (res === 'timeout') {
+        notifyQuotaExceeded({ path: 'custom_accounts', reason: 'timeout' });
+        showToast('Penghapusan user di cloud terganggu karena kuota harian database habis.', 'error');
+        return;
+      }
       showToast(`User "${userToDelete.fullname}" berhasil dihapus secara permanen.`, 'success');
       setUserToDelete(null);
       fetchAllUsers();
     } catch (err) {
       console.error('Error deleting user:', err);
-      showToast('Gagal menghapus user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'custom_accounts' });
+        showToast('Gagal menghapus user di cloud karena kuota harian database habis.', 'error');
+      } else {
+        showToast('Gagal menghapus user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
+      }
     } finally {
       setIsDeletingUser(false);
     }
@@ -1437,7 +1492,16 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<'active' | 'syncing' | 'error'>('active');
   const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [cloudLastSync, setCloudLastSync] = useState<string | null>(null);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [quotaExceeded, setQuotaExceeded] = useState<boolean>(false);
+  const isLoggedInRef = useRef<boolean>(isLoggedIn);
+  useEffect(() => {
+    isLoggedInRef.current = isLoggedIn;
+    if (!isLoggedIn) {
+      setQuotaExceeded(false);
+      setShowQuotaModal(false);
+      hasShownQuotaModalRef.current = false;
+    }
+  }, [isLoggedIn]);
 
   // Connectivity Listeners
   useEffect(() => {
@@ -1629,22 +1693,7 @@ export default function App() {
   const [isLoadingUsage, setIsLoadingUsage] = useState(false);
   const [selectedUserPhoto, setSelectedUserPhoto] = useState<{ fullname: string; username: string; photoURL: string | null } | null>(null);
 
-  // Auto-register any active logged-in user into central custom_accounts so they always appear in the Rekapitulasi directory with photo
-  useEffect(() => {
-    if (!isLoggedIn || !currentUser) return;
-
-    const uKey = (activeUserCustomData?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
-    const fname = activeUserCustomData?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || uKey;
-    const photo = avatarUrl || currentUser.photoURL || null;
-
-    setDoc(doc(dbDefault, 'custom_accounts', uKey), {
-      username: uKey,
-      fullname: fname,
-      uid: currentUser.uid,
-      email: currentUser.email || '',
-      ...(photo ? { photoURL: photo } : {})
-    }, { merge: true }).catch(err => console.warn('Auto-sync account to custom_accounts failed:', err));
-  }, [isLoggedIn, currentUser, activeUserCustomData, profileData.namaGuruMapel, avatarUrl]);
+  // Background mount-time custom_accounts auto-write removed to avoid unnecessary daily write quota consumption.
 
   useEffect(() => {
     if (activeTab === 'profile' && isLoggedIn) {
@@ -1737,13 +1786,6 @@ export default function App() {
               activeUserCustomData.username.toLowerCase().trim() === docIdKey
             ) && avatarUrl) {
               photoURL = avatarUrl;
-
-              // Auto-sync active user photo to custom_accounts document for persistent global visibility
-              if (!data.photoURL) {
-                setDoc(doc(dbDefault, 'custom_accounts', doc.id.toLowerCase().trim()), {
-                  photoURL: avatarUrl
-                }, { merge: true }).catch(() => null);
-              }
             }
 
             return {
@@ -1950,46 +1992,22 @@ export default function App() {
         setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
         const readCost = snapshot.metadata.fromCache ? 0 : snapshot.docChanges().length;
         if (readCost > 0) trackOp('read', readCost);
-        console.log("Firestore snapshots for students received:", snapshot.size, "Cost:", readCost);
-        if (snapshot.size === 0) {
-            console.warn("No students found. Checking collection...");
-            const queryRef = query(collection(activeDb, 'students'), where('userId', '==', uid));
-            getDocs(queryRef).then(allDocs => {
-                console.log("Total students in DB for user:", allDocs.size);
-                allDocs.docs.forEach(d => console.log("Doc id:", d.id, "data:", d.data()));
-            });
-        }
         const fetchedStudents = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Student));
         fetchedStudents.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID'));
         setStudents(fetchedStudents);
         setStudentsLoaded(true);
 
-        // Auto-merge classList from fetched students cautiously
+        // Auto-merge classList from fetched students without side-effects inside state updater
         const extractedClasses = Array.from(new Set(fetchedStudents.map(s => String(s.class || '').trim()).filter(Boolean)));
         setClassList(prev => {
-           // If we are currently resetting, don't perform auto-merging that could restore deleted classes
-           // Using ref to avoid re-subscribing Effect on every resetting state change
            if (isResettingDataRef.current) return [];
-           
-           // If fetched students is empty, it means either we haven't loaded them or they were deleted.
-           // In this case, we prefer to trust the User Doc specifically.
            if (fetchedStudents.length === 0 && studentsLoaded) {
-             // Let the user doc snapshot handle it if it arrives, 
-             // but if we know students are gone, we don't automatically wipe classes here 
-             // because some might have been manually added.
-             return prev; 
+             return prev;
            }
 
            const merged = Array.from(new Set([...prev, ...extractedClasses]));
            merged.sort(compareClasses);
            if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
-           
-           // Persist newly discovered classes to Cloud if we are not in the middle of a reset
-           if (uid && !isResettingDataRef.current) {
-             setDoc(doc(activeDb, 'users', uid), { classList: merged, updatedAt: new Date().toISOString() }, { merge: true })
-               .catch(err => console.warn("Failed to auto-sync merged classList to cloud:", err));
-           }
-           
            return merged;
          });
       },
@@ -2392,7 +2410,8 @@ export default function App() {
   const showToast = (message: string, type: 'success' | 'info' | 'error') => {
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     setToast({ message, type });
-    toastTimeoutRef.current = setTimeout(() => setToast(null), 3000);
+    const isQuotaNotice = message.toLowerCase().includes('kuota') || message.toLowerCase().includes('terganggu');
+    toastTimeoutRef.current = setTimeout(() => setToast(null), isQuotaNotice ? 6000 : 3500);
   };
 
   useEffect(() => {
@@ -2404,19 +2423,31 @@ export default function App() {
       setIsOnline(false);
       showToast('Koneksi terputus. Menggunakan data lokal (Offline Mode).', 'error');
     };
-    const handleQuota = () => {
+    const handleQuota = (event: Event) => {
+      const detail = (event as CustomEvent<{ fromUserAction?: boolean }>).detail;
+      if (!isLoggedInRef.current || !detail?.fromUserAction) return;
       setQuotaExceeded(true);
-      setShowQuotaModal(true);
+      if (!hasShownQuotaModalRef.current) {
+        hasShownQuotaModalRef.current = true;
+        setShowQuotaModal(true);
+      }
+    };
+
+    const handleQuotaCleared = () => {
+      setQuotaExceeded(false);
+      hasShownQuotaModalRef.current = false;
     };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('firestore-quota-exceeded', handleQuota);
+    window.addEventListener('firestore-quota-cleared', handleQuotaCleared);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('firestore-quota-exceeded', handleQuota);
+      window.removeEventListener('firestore-quota-cleared', handleQuotaCleared);
     };
   }, []);
 
@@ -2545,19 +2576,42 @@ export default function App() {
       setDeletingStudentId(null); // Clear deleting state to avoid visual lag
       
       try {
+        if (isFirestoreQuotaBlocked()) {
+          notifyQuotaExceeded({ path: 'students' });
+          showToast('Penghapusan data siswa di server cloud terganggu karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+          return;
+        }
         trackOp('write', 1);
-        // Perform deletion in background
-        await deleteDoc(doc(activeDb, 'students', studentToDelete.id));
+        // Perform deletion in background with timeout guard
+        const res = await Promise.race([
+          deleteDoc(doc(activeDb, 'students', studentToDelete.id)).then(() => 'ok' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+        ]);
+        if (res === 'timeout') {
+          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
+          showToast('Penghapusan di server cloud tertunda karena kuota harian database habis atau koneksi sibuk.', 'info');
+          return;
+        }
         showToast(`Data ${studentToDelete.name} berhasil dihapus dari cloud.`, 'success');
       } catch (err) {
         console.error("Deletion failed:", err);
-        showToast('Sinkronisasi hapus gagal. Cek koneksi internet Anda.', 'error');
+        if (isQuotaError(err)) {
+          notifyQuotaExceeded({ path: 'students' });
+          showToast('Gagal menghapus data siswa di server cloud karena kuota harian database habis.', 'error');
+        } else {
+          showToast('Sinkronisasi hapus gagal. Cek koneksi internet Anda.', 'error');
+        }
       }
     }
   };
 
   const handleResetData = async (type: 'new_semester' | 'new_year' | 'everything' | 'clear_all_students') => {
     if (!currentUser || !activeDb) return;
+    if (isFirestoreQuotaBlocked()) {
+      notifyQuotaExceeded({ path: 'reset_data' });
+      showToast('Reset data ke server cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+      return;
+    }
     setIsResettingData(true);
     setResetProgress(0);
     
@@ -2793,26 +2847,64 @@ export default function App() {
     try {
       if (editingStudentId) {
         const studentData = { ...newStudent, class: studentClass, id: editingStudentId, userId: activeAuth.currentUser.uid };
+        if (isFirestoreQuotaBlocked()) {
+          notifyQuotaExceeded({ path: 'students' });
+          setStudents(prev => prev.map(s => s.id === editingStudentId ? studentData : s));
+          setEditingStudentId(null);
+          setNewStudent({ name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' });
+          showToast('Data siswa diperbarui di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+          return;
+        }
         // Reset form immediately for fast feel
         setEditingStudentId(null);
         setNewStudent({ name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' });
-        setStudentSuccessModal('edited');
         
-        await setDoc(doc(activeDb, 'students', editingStudentId), studentData);
+        const res = await Promise.race([
+          setDoc(doc(activeDb, 'students', editingStudentId), studentData).then(() => 'ok' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+        ]);
+        if (res === 'timeout') {
+          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
+          setStudents(prev => prev.map(s => s.id === editingStudentId ? studentData : s));
+          showToast('Data siswa diperbarui di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+          return;
+        }
+        setStudentSuccessModal('edited');
         showToast('Data siswa berhasil diperbarui.', 'success');
       } else {
         const newId = Date.now().toString();
         const studentData = { ...newStudent, class: studentClass, id: newId, userId: activeAuth.currentUser.uid };
+        if (isFirestoreQuotaBlocked()) {
+          notifyQuotaExceeded({ path: 'students' });
+          setStudents(prev => [...prev, studentData].sort(compareStudentsByClass));
+          setNewStudent(prev => ({ ...prev, name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' }));
+          showToast('Siswa disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+          return;
+        }
         // Reset form immediately
         setNewStudent(prev => ({ ...prev, name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' }));
-        setStudentSuccessModal('added');
         
-        await setDoc(doc(activeDb, 'students', newId), studentData);
+        const res = await Promise.race([
+          setDoc(doc(activeDb, 'students', newId), studentData).then(() => 'ok' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
+        ]);
+        if (res === 'timeout') {
+          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
+          setStudents(prev => [...prev, studentData].sort(compareStudentsByClass));
+          showToast('Siswa disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+          return;
+        }
+        setStudentSuccessModal('added');
         showToast('Siswa Berhasil Ditambahkan', 'success');
       }
     } catch (err) {
       const errorObj = err as Error;
-      showToast('Gagal menyimpan: ' + (errorObj.message || 'Server error'), 'error');
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: 'students' });
+        showToast('Penyimpanan siswa ke cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+      } else {
+        showToast('Gagal menyimpan: ' + (errorObj.message || 'Server error'), 'error');
+      }
       handleFirestoreError(err, OperationType.WRITE, 'students');
     }
   };
@@ -3321,7 +3413,7 @@ export default function App() {
                             </td>
                             <td className="py-4 px-6 text-center">
                               {student.alpa > 0 ? (
-                                <span className="bg-rose-50 text-rose-600 px-2 py-1 rounded-md text-xs font-extrabold border border-rose-100 animate-pulse">
+                                <span className="bg-rose-50 text-rose-600 px-2 py-1 rounded-md text-xs font-extrabold border border-rose-100">
                                   {student.alpa} kali
                                 </span>
                               ) : (
@@ -3439,7 +3531,7 @@ export default function App() {
                                     {stu.alpa > 0 && (
                                       <div className="flex flex-col items-start bg-rose-50 px-3.5 py-2 rounded-2xl border border-rose-100 shadow-sm shadow-rose-100/50">
                                         <span className="text-rose-600 text-xs font-black flex items-center gap-1.5">
-                                          <span className="w-2 h-2 bg-rose-500 rounded-full animate-pulse"></span>
+                                          <span className="w-2 h-2 bg-rose-500 rounded-full"></span>
                                           {stu.alpa} Alpa
                                         </span>
                                         <span className="text-[9px] text-rose-600/70 mt-1 font-semibold leading-tight max-w-[120px]">
@@ -3567,8 +3659,19 @@ export default function App() {
                             
                             // Explicit cloud save
                             if (currentUser) {
-                              setDoc(doc(activeDb, 'users', currentUser.uid), { classList: arr }, { merge: true })
-                                .catch(e => console.error("Error saving new class:", e));
+                              if (isFirestoreQuotaBlocked()) {
+                                notifyQuotaExceeded({ path: 'users.classList' });
+                                showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                              } else {
+                                setDoc(doc(activeDb, 'users', currentUser.uid), { classList: arr }, { merge: true })
+                                  .catch(e => {
+                                    console.error("Error saving new class:", e);
+                                    if (isQuotaError(e)) {
+                                      notifyQuotaExceeded({ path: 'users.classList' });
+                                      showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                    }
+                                  });
+                              }
                             }
                             
                             e.currentTarget.value = ''; 
@@ -3589,8 +3692,19 @@ export default function App() {
                           
                           // Explicit cloud save
                           if (currentUser) {
-                            setDoc(doc(activeDb, 'users', currentUser.uid), { classList: newList }, { merge: true })
-                              .catch(e => console.error("Error saving new class:", e));
+                            if (isFirestoreQuotaBlocked()) {
+                              notifyQuotaExceeded({ path: 'users.classList' });
+                              showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                            } else {
+                              setDoc(doc(activeDb, 'users', currentUser.uid), { classList: newList }, { merge: true })
+                                .catch(e => {
+                                  console.error("Error saving new class:", e);
+                                  if (isQuotaError(e)) {
+                                    notifyQuotaExceeded({ path: 'users.classList' });
+                                    showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                  }
+                                });
+                            }
                           }
                           
                           input.value = ''; 
@@ -3631,6 +3745,11 @@ export default function App() {
                                   setAttendanceSessions(updatedSessions);
 
                                   if (currentUser) {
+                                    if (isFirestoreQuotaBlocked()) {
+                                      notifyQuotaExceeded({ path: 'users.classList' });
+                                      showToast(`Kelas diubah di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+                                      return;
+                                    }
                                     const batch = writeBatch(activeDb);
                                     batch.set(doc(activeDb, 'users', currentUser.uid), { classList: updatedList }, { merge: true });
                                     
@@ -3648,7 +3767,13 @@ export default function App() {
 
                                     batch.commit().then(() => {
                                       showToast(`Kelas ${c} berhasil diubah menjadi ${trimmed}`, 'success');
-                                    }).catch(e => console.error(e));
+                                    }).catch(e => {
+                                      console.error(e);
+                                      if (isQuotaError(e)) {
+                                        notifyQuotaExceeded({ path: 'users.classList' });
+                                        showToast(`Kelas diubah di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+                                      }
+                                    });
                                   }
                                 }
                               }}
@@ -3666,6 +3791,11 @@ export default function App() {
                                   setStudents(updatedStudents);
 
                                   if (currentUser) {
+                                    if (isFirestoreQuotaBlocked()) {
+                                      notifyQuotaExceeded({ path: 'users.classList' });
+                                      showToast(`Kelas dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+                                      return;
+                                    }
                                     const batch = writeBatch(activeDb);
                                     batch.set(doc(activeDb, 'users', currentUser.uid), { classList: updatedList }, { merge: true });
                                     
@@ -3677,7 +3807,13 @@ export default function App() {
 
                                     batch.commit()
                                       .then(() => showToast(`Kelas ${c} berhasil dihapus`, 'success'))
-                                      .catch(e => console.error(e));
+                                      .catch(e => {
+                                        console.error(e);
+                                        if (isQuotaError(e)) {
+                                          notifyQuotaExceeded({ path: 'users.classList' });
+                                          showToast(`Kelas dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+                                        }
+                                      });
                                   }
                                 }
                               }}
@@ -4020,38 +4156,70 @@ export default function App() {
                              // Update local state and cache immediately
                              setAvatarUrl(compressedBase64);
                              setIsUploadingPhoto(false);
-                             showToast('Poto Profil Berhasil di simpan', 'success');
-                             
-                             // Background cloud save tasks
-                             updateProfile(currentUser, { photoURL: compressedBase64 })
-                               .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
-                             
-                             if (activeUserCustomData?.username) {
-                               setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
-                                 photoURL: compressedBase64
-                               }, { merge: true }).catch(err => console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err));
+
+                             if (isFirestoreQuotaBlocked()) {
+                               notifyQuotaExceeded({ path: 'photoURL' });
+                               showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                             } else {
+                               showToast('Poto Profil Berhasil di simpan', 'success');
+                               updateProfile(currentUser, { photoURL: compressedBase64 })
+                                 .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
+                               
+                               if (activeUserCustomData?.username) {
+                                 setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
+                                   photoURL: compressedBase64
+                                 }, { merge: true }).catch(err => {
+                                   if (isQuotaError(err)) {
+                                     notifyQuotaExceeded({ path: 'custom_accounts.photoURL' });
+                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                   }
+                                   console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err);
+                                 });
+                               }
+                               
+                               setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: compressedBase64 }, { merge: true })
+                                 .catch(err => {
+                                   if (isQuotaError(err)) {
+                                     notifyQuotaExceeded({ path: 'users.photoURL' });
+                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                   }
+                                   console.warn('Mencadangkan foto profil ke database mandiri gagal:', err);
+                                 });
                              }
-                             
-                             // Save to private database (does not block or freeze if user Rules are custom/failing)
-                             setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: compressedBase64 }, { merge: true })
-                               .catch(err => console.warn('Mencadangkan foto profil ke database mandiri gagal:', err));
                            } else {
                              // Fallback if canvas context extraction fails
                              setAvatarUrl(rawBase64);
                              setIsUploadingPhoto(false);
-                             showToast('Poto Profil Berhasil di simpan', 'success');
-                             
-                             updateProfile(currentUser, { photoURL: rawBase64 })
-                               .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
-                             
-                             if (activeUserCustomData?.username) {
-                               setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
-                                 photoURL: rawBase64
-                               }, { merge: true }).catch(err => console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err));
+
+                             if (isFirestoreQuotaBlocked()) {
+                               notifyQuotaExceeded({ path: 'photoURL' });
+                               showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                             } else {
+                               showToast('Poto Profil Berhasil di simpan', 'success');
+                               updateProfile(currentUser, { photoURL: rawBase64 })
+                                 .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
+                               
+                               if (activeUserCustomData?.username) {
+                                 setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
+                                   photoURL: rawBase64
+                                 }, { merge: true }).catch(err => {
+                                   if (isQuotaError(err)) {
+                                     notifyQuotaExceeded({ path: 'custom_accounts.photoURL' });
+                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                   }
+                                   console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err);
+                                 });
+                               }
+                               
+                               setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: rawBase64 }, { merge: true })
+                                 .catch(err => {
+                                   if (isQuotaError(err)) {
+                                     notifyQuotaExceeded({ path: 'users.photoURL' });
+                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+                                   }
+                                   console.warn('Mencadangkan foto profil ke database mandiri gagal:', err);
+                                 });
                              }
-                             
-                             setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: rawBase64 }, { merge: true })
-                               .catch(err => console.warn('Mencadangkan foto profil ke database mandiri gagal:', err));
                            }
                          } catch (err) {
                            console.error('Error compressing image:', err);
@@ -4714,42 +4882,66 @@ export default function App() {
                             ...cleanProfileData
                           };
                           
-                          // 3. Sync to Firestore in activeDb and central custom_accounts if available
-                          const syncPromises: Promise<unknown>[] = [];
+                          // 3. Sync to Firestore in activeDb and central custom_accounts if available and quota not blocked
+                          let profileQuotaBlocked = isFirestoreQuotaBlocked();
+                          if (!profileQuotaBlocked) {
+                            let syncQuotaErr = false;
+                            const syncPromises: Promise<unknown>[] = [];
 
-                          if (activeAuth.currentUser) {
-                            syncPromises.push(
-                              setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), savePayload, { merge: true })
-                                .catch(err => {
-                                  console.warn('Sync profile to activeDb users warning:', err);
-                                })
-                            );
-                          }
+                            if (activeAuth.currentUser) {
+                              syncPromises.push(
+                                setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), savePayload, { merge: true })
+                                  .catch(err => {
+                                    if (isQuotaError(err)) syncQuotaErr = true;
+                                    console.warn('Sync profile to activeDb users warning:', err);
+                                  })
+                              );
+                            }
 
-                          if (activeUserCustomData?.username) {
-                            syncPromises.push(
-                              setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
-                                profileData: cleanProfileData,
-                                ...(cleanProfileData.namaGuruMapel ? { fullname: cleanProfileData.namaGuruMapel } : {})
-                              }, { merge: true })
-                                .catch(err => {
-                                  console.warn('Sync profile to central custom_accounts warning:', err);
-                                })
+                            if (activeUserCustomData?.username) {
+                              syncPromises.push(
+                                setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
+                                  profileData: cleanProfileData,
+                                  ...(cleanProfileData.namaGuruMapel ? { fullname: cleanProfileData.namaGuruMapel } : {})
+                                }, { merge: true })
+                                  .catch(err => {
+                                    if (isQuotaError(err)) syncQuotaErr = true;
+                                    console.warn('Sync profile to central custom_accounts warning:', err);
+                                  })
+                              );
+                            }
+                            
+                            const timeoutPromise = new Promise<'timeout'>((resolve) => 
+                              setTimeout(() => resolve('timeout'), 4000)
                             );
+                            
+                            const raceResult = await Promise.race([
+                              Promise.all(syncPromises).then(() => 'done' as const),
+                              timeoutPromise
+                            ]);
+
+                            if (syncQuotaErr || raceResult === 'timeout') {
+                              profileQuotaBlocked = true;
+                              notifyQuotaExceeded({ path: 'profile' });
+                            }
+                          } else {
+                            notifyQuotaExceeded({ path: 'profile' });
                           }
                           
-                          // Race with a generous 4-second timeout; if sync takes longer, it continues in background without failing UI
-                          const timeoutPromise = new Promise<void>((resolve) => 
-                            setTimeout(() => resolve(), 4000)
-                          );
-                          
-                          await Promise.race([Promise.all(syncPromises), timeoutPromise]);
-                          
-                          showToast('Profil Berhasil Disimpan', 'success');
+                          if (profileQuotaBlocked) {
+                            showToast(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+                          } else {
+                            showToast('Profil Berhasil Disimpan', 'success');
+                          }
                           setIsProfileEditing(false);
                         } catch (err) {
                           console.error('Error saving profile:', err);
-                          showToast('Profil Berhasil Disimpan di Perangkat Anda', 'success');
+                          if (isQuotaError(err)) {
+                            notifyQuotaExceeded({ path: 'profile' });
+                            showToast(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+                          } else {
+                            showToast('Profil Berhasil Disimpan di Perangkat Anda', 'info');
+                          }
                           setIsProfileEditing(false);
                         } finally {
                           setIsProfileSaving(false);
@@ -5170,10 +5362,11 @@ export default function App() {
     </AnimatePresence>
   );
 
-  const GlobalConnectivityBanner = () => (
+  const connectivityBannerNode = (
     <AnimatePresence>
-      {(!isOnline || !firebaseConnected || syncStatus === 'error' || quotaExceeded) && (
+      {(!isOnline || !firebaseConnected || syncStatus === 'error' || (isLoggedIn && quotaExceeded)) && (
         <motion.div 
+          key="global-connectivity-banner"
           initial={{ height: 0, opacity: 0 }}
           animate={{ height: 'auto', opacity: 1 }}
           exit={{ height: 0, opacity: 0 }}
@@ -5184,7 +5377,7 @@ export default function App() {
             <div className="bg-rose-600 text-white shadow-lg">
               <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
-                  <div className="p-2 bg-white/20 rounded-xl animate-pulse">
+                  <div className="p-2 bg-white/20 rounded-xl">
                     <Cloud className="w-5 h-5" />
                   </div>
                   <div>
@@ -5211,22 +5404,35 @@ export default function App() {
             </div>
           )}
 
-          {/* Quota Banner */}
-          {quotaExceeded && isOnline && firebaseConnected && syncStatus !== 'error' && (
+          {/* Quota Banner - shown only after login when a save/write action encounters exhausted quota */}
+          {isLoggedIn && quotaExceeded && isOnline && (
             <div className="bg-amber-500 text-white shadow-lg">
                <div className="max-w-7xl mx-auto px-4 py-2.5 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
-                    <Database className="w-4 h-4" />
-                    <p className="text-xs font-bold leading-tight">
-                      Kuota harian database tercapai. Beberapa pembaruan data mungkin tertunda masuk ke Cloud sampai besok.
+                    <Database className="w-4 h-4 shrink-0" />
+                    <p className="text-xs font-bold leading-snug">
+                      Gangguan Penyimpanan Cloud: Kuota harian database habis. Data tetap disimpan sementara di perangkat ini (jangan hapus cache browser) dan akan normal kembali setelah reset kuota (±14.00–15.00 WIB).
                     </p>
                   </div>
-                  <button 
-                    onClick={() => setShowQuotaModal(true)}
-                    className="px-3 py-1.5 bg-white/20 rounded-lg text-[10px] font-bold uppercase transition-colors hover:bg-white/30"
-                  >
-                    Info Lanjut
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button 
+                      onClick={async () => {
+                        await clearFirestoreQuotaBlock();
+                        window.dispatchEvent(new CustomEvent('firestore-quota-cleared'));
+                        setShowQuotaModal(false);
+                        showToast('Status kuota cloud di-reset. Silakan coba simpan data lagi.', 'info');
+                      }}
+                      className="px-3 py-1.5 bg-white text-amber-700 rounded-lg text-[10px] font-black uppercase transition-colors hover:bg-amber-50 shrink-0"
+                    >
+                      Coba Lagi
+                    </button>
+                    <button 
+                      onClick={() => setShowQuotaModal(true)}
+                      className="px-3 py-1.5 bg-white/20 rounded-lg text-[10px] font-bold uppercase transition-colors hover:bg-white/30 shrink-0"
+                    >
+                      Info Lanjut
+                    </button>
+                  </div>
                </div>
             </div>
           )}
@@ -5240,7 +5446,7 @@ export default function App() {
   if (!isLoggedIn) {
     return (
       <div className="h-[100dvh] bg-stone-50 flex flex-col relative overflow-y-auto font-sans pb-8">
-        <GlobalConnectivityBanner />
+        {connectivityBannerNode}
         {splashNode}
         <div className="w-full mx-auto px-6 py-8 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-12 md:gap-8 items-center relative z-10 my-auto max-w-5xl">
           
@@ -6107,7 +6313,7 @@ export default function App() {
 
                   {/* Icon indicator with warnings */}
                   <div className="flex justify-center pt-3">
-                    <div className="w-16 h-16 bg-rose-50 border-2 border-rose-200 rounded-full flex items-center justify-center text-rose-500 shadow-sm animate-pulse">
+                    <div className="w-16 h-16 bg-rose-50 border-2 border-rose-200 rounded-full flex items-center justify-center text-rose-500 shadow-sm">
                       <svg className="w-8 h-8 font-black" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                       </svg>
@@ -6176,7 +6382,7 @@ export default function App() {
 
   return (
     <div className="h-[100dvh] bg-slate-50 flex flex-col overflow-hidden print:h-auto print:overflow-visible selection:bg-[#8dc63f]/20 selection:text-[#7bc025]">
-      <GlobalConnectivityBanner />
+      {connectivityBannerNode}
       {splashNode}
 
       {/* Persistence / Connectivity Banners - OLD REMOVED */}
@@ -6202,7 +6408,7 @@ export default function App() {
           {/* Status Sinkronisasi Real-time Database */}
           <div className={`flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl text-xs font-bold border transition-all ${
             !isOnline || !firebaseConnected || syncStatus === 'error'
-              ? 'bg-rose-50 border-rose-100 text-rose-700 animate-pulse'
+              ? 'bg-rose-50 border-rose-100 text-rose-700'
               : quotaExceeded
                 ? 'bg-amber-50 border-amber-100 text-amber-700'
                 : 'bg-emerald-50 border-emerald-100 text-[#7bc025]'
@@ -7177,7 +7383,7 @@ export default function App() {
 
         {/* Quota Exceeded Professional Popup */}
         <AnimatePresence>
-          {showQuotaModal && (
+          {isLoggedIn && showQuotaModal && (
             <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6">
               <motion.div 
                 initial={{ opacity: 0 }}
@@ -7203,26 +7409,29 @@ export default function App() {
                   </div>
                   
                   <h3 className="text-2xl font-black text-slate-800 mb-4 leading-tight">
-                    Kapasitas Layanan <br/><span className="text-rose-600 uppercase tracking-tighter">Mencapai Batas</span>
+                    Gangguan Penyimpanan Cloud <br/><span className="text-rose-600 uppercase tracking-tighter">Kuota Harian Habis</span>
                   </h3>
                   
-                  <p className="text-slate-600 text-sm leading-relaxed mb-8 font-medium">
-                    Layanan sinkronisasi database (Firestore) telah mencapai batas penggunaan <span className="text-rose-600 font-bold">Free Quota</span> harian. 
-                    <br/><br/>
-                    <div className="bg-rose-50 border border-rose-100 p-4 rounded-2xl text-left mb-4">
-                      <p className="text-xs text-rose-800 font-bold mb-1 underline">Dampak Saat Ini (Mode Offline Caching):</p>
+                  <div className="text-slate-600 text-sm leading-relaxed mb-8 font-medium w-full">
+                    <p>
+                      Mohon maaf, penyimpanan data ke server database (Firestore) saat ini mengalami gangguan karena kapasitas penggunaan <span className="text-rose-600 font-bold">Kuota Gratis Harian</span> telah habis.
+                    </p>
+                    <div className="bg-rose-50 border border-rose-100 p-4 rounded-2xl text-left my-4">
+                      <p className="text-xs text-rose-800 font-bold mb-1 underline">Dampak Bagi Pengguna Saat Ini:</p>
                       <ul className="text-xs text-rose-700 space-y-1 list-disc pl-4 mb-3">
-                        <li>Fungsi <strong>Reset Database</strong> tidak akan tersimpan di cloud.</li>
-                        <li>Update data (Absensi, Siswa, Profil) tidak akan sinkron ke perangkat lain.</li>
-                        <li>Aplikasi berjalan sepenuhnya dari penyimpanan sementara (Cache / IndexedDB).</li>
+                        <li>Penyimpanan perubahan baru (Nilai, Presensi, Data Siswa, Laporan, Profil) tidak dapat dikirim ke server cloud untuk sementara waktu.</li>
+                        <li>Data yang Anda input tetap disimpan sementara di perangkat ini agar pekerjaan Anda tidak hilang.</li>
+                        <li>Layanan reset database dan sinkronisasi antar-perangkat sementara dijeda hingga kuota pulih.</li>
                       </ul>
-                      <div className="p-2 border-l-4 border-amber-500 bg-amber-50 rounded text-amber-800 text-[11px] font-bold">
+                      <div className="p-2.5 border-l-4 border-amber-500 bg-amber-50 rounded text-amber-800 text-[11px] font-bold">
                         ⚠️ PERINGATAN PENTING:<br/>
-                        Selama kuota habis, MOHON JANGAN membersihkan histori browser (Clear Data / Clear Cache). Jika cache dihapus, maka data yang belum terkirim ke server akan HILANG permanen.
+                        Selama kuota harian habis, MOHON JANGAN membersihkan histori/data browser (Clear Cache / Clear Data) agar data yang tersimpan di perangkat ini tidak terhapus.
                       </div>
                     </div>
-                    Jangan khawatir! Data baru Anda tetap <span className="font-bold text-slate-800">tersimpan sementara di memori perangkat ini</span>, dan akan dilanjutkan besok pagi saat kuota diatur ulang otomatis oleh Google.
-                  </p>
+                    <p>
+                      Layanan penyimpanan cloud akan kembali normal secara otomatis setelah Google me-reset kuota harian (sekitar pukul <span className="font-bold text-slate-800">14.00–15.00 WIB</span>).
+                    </p>
+                  </div>
                   
                   <div className="w-full flex flex-col gap-3">
                     <button 
@@ -7230,6 +7439,17 @@ export default function App() {
                       className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-4 rounded-2xl transition-all shadow-lg hover:shadow-xl active:scale-95"
                     >
                       Saya Mengerti
+                    </button>
+                    <button 
+                      onClick={async () => {
+                        await clearFirestoreQuotaBlock();
+                        window.dispatchEvent(new CustomEvent('firestore-quota-cleared'));
+                        setShowQuotaModal(false);
+                        showToast('Status kuota cloud di-reset. Silakan coba simpan kembali.', 'info');
+                      }}
+                      className="w-full bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-bold py-3 rounded-2xl transition-all text-xs"
+                    >
+                      Coba Hubungkan Ulang ke Cloud
                     </button>
                     <p className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">
                       Infrastruktur didukung oleh Google Firebase Free Tier

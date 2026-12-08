@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import { Firestore, writeBatch, doc, setDoc } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import { compareClasses } from './classSortUtils';
+import { isFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
 
 export interface Student {
   id: string;
@@ -38,6 +39,25 @@ export const importExcelHelper = async (
   return new Promise((resolve) => {
     if (!activeAuth.currentUser) {
       showToast('Sesi berakhir. Silakan masuk kembali.', 'error');
+      if (excelInputRef.current) excelInputRef.current.value = '';
+      resolve();
+      return;
+    }
+
+    if (isFirestoreQuotaBlocked()) {
+      notifyQuotaExceeded({ path: 'students' });
+      const msg = 'Penyimpanan data siswa hasil import ke server cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah kuota di-reset otomatis (±14.00–15.00 WIB).';
+      setImportResult({
+        isOpen: true,
+        successCount: 0,
+        skipCount: 0,
+        failCount: 0,
+        emptyCount: 0,
+        totalParsed: 0,
+        error: true,
+        errorMessage: msg
+      });
+      showToast(msg, 'error');
       if (excelInputRef.current) excelInputRef.current.value = '';
       resolve();
       return;
@@ -289,7 +309,8 @@ export const importExcelHelper = async (
             ]);
           } catch (e) {
             if (e instanceof Error && e.message === 'timeout') {
-              console.warn("Import commit timed out. Updates applied locally and sync in background.");
+              notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
+              throw new Error('Penyimpanan ke server cloud tertunda/gagal karena kuota harian database habis atau koneksi sibuk.');
             } else {
               throw e;
             }
@@ -356,7 +377,10 @@ export const importExcelHelper = async (
         const errMsg = (err as Error).message || '';
         
         let friendlyError = 'Terjadi kesalahan sistem saat membaca file Excel: ' + errMsg;
-        if (errMsg.toLowerCase().includes('permission') || errMsg.toLowerCase().includes('missing or insufficient')) {
+        if (isQuotaError(err) || errMsg.toLowerCase().includes('kuota')) {
+            notifyQuotaExceeded({ path: 'students' });
+            friendlyError = 'Penyimpanan data siswa ke server cloud terganggu karena kuota harian database sudah habis. Silakan coba lagi setelah kuota di-reset otomatis (±14.00–15.00 WIB).';
+        } else if (errMsg.toLowerCase().includes('permission') || errMsg.toLowerCase().includes('missing or insufficient')) {
             friendlyError = 'Sistem menolak menyimpan data (Missing Permissions). Hal ini biasanya terjadi jika Anda menggunakan Database Firebase mandiri namun belum memperbarui "Firestore Rules" menjadi allow read, write: if request.auth != null;';
         }
 
@@ -370,7 +394,7 @@ export const importExcelHelper = async (
           error: true,
           errorMessage: friendlyError
         });
-        showToast('Gagal memproses file Excel (Tertolak atau error format).', 'error');
+        showToast(isQuotaError(err) || errMsg.toLowerCase().includes('kuota') ? friendlyError : 'Gagal memproses file Excel (Tertolak atau error format).', 'error');
         resolve();
       }
     };
