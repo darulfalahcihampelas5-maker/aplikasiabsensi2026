@@ -43,7 +43,8 @@ import {
   Send,
   Sparkles,
   Clock,
-  Timer
+  Timer,
+  Award
 } from 'lucide-react';
 import { 
   format, 
@@ -83,11 +84,12 @@ import {
   updateProfile,
   Auth
 } from 'firebase/auth';
-import { dbDefault, auth, OperationType, handleFirestoreError, isFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
+import { dbDefault, auth, OperationType, handleFirestoreError, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
 import * as XLSX from 'xlsx';
 import { importExcelHelper } from './importExcelHelper';
 
 import ReportsView from './ReportsView';
+import IkiBulananView from './IkiBulananView';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
@@ -121,6 +123,7 @@ function AttendanceView({
   classList,
   students,
   attendanceSessions,
+  onSessionsChange,
   showToast,
   activeDb,
   activeAuth,
@@ -129,6 +132,7 @@ function AttendanceView({
   classList: string[];
   students: Student[];
   attendanceSessions: AttendanceSession[];
+  onSessionsChange?: React.Dispatch<React.SetStateAction<AttendanceSession[]>>;
   showToast: (message: string, type: 'success' | 'info' | 'error') => void;
   activeDb: Firestore;
   activeAuth: Auth;
@@ -304,9 +308,17 @@ function AttendanceView({
       userId: activeAuth.currentUser.uid
     };
 
+    const upsertLocalSession = (session: AttendanceSession) => {
+      onSessionsChange?.(prev => {
+        const exists = prev.some(s => s.id === session.id);
+        return exists ? prev.map(s => s.id === session.id ? session : s) : [...prev, session];
+      });
+    };
+
     try {
       if (isFirestoreQuotaBlocked()) {
         notifyQuotaExceeded({ path: 'attendanceSessions' });
+        upsertLocalSession(newSession);
         setExistingSession(newSession);
         setIsEditing(false);
         showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
@@ -317,6 +329,7 @@ function AttendanceView({
         setDoc(doc(activeDb, 'attendanceSessions', sessionId), newSession).then(() => 'ok' as const),
         new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
       ]);
+      upsertLocalSession(newSession);
       setExistingSession(newSession);
       setIsEditing(false);
       if (res === 'timeout') {
@@ -328,6 +341,7 @@ function AttendanceView({
     } catch (err) {
       if (isQuotaError(err)) {
         notifyQuotaExceeded({ path: 'attendanceSessions' });
+        upsertLocalSession(newSession);
         setExistingSession(newSession);
         setIsEditing(false);
         showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
@@ -868,7 +882,7 @@ export default function App() {
   });
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'profile'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'iki_bulanan' | 'profile'>('dashboard');
 
   // Live WIB Cycle Information & 14:00 WIB Clock
   const [cycleInfo, setCycleInfo] = useState<WibCycleInfo>(() => getWibCycleInfo());
@@ -1292,6 +1306,7 @@ export default function App() {
       fullname.includes('parta') ||
       fullname.includes('s.kom') ||
       username === 'admin' ||
+      email === 'admin@kaguci.com' ||
       email === 'agan.parta@gmail.com';
 
     return isMatch;
@@ -1362,6 +1377,22 @@ export default function App() {
   const fetchAllUsers = useCallback(async () => {
     if (!isAdmin) return;
     setIsLoadingUsers(true);
+    const activeName = activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.';
+    const activeUn = activeUserCustomData?.username || 'agan.parta';
+    const fallbackUserList: CustomUser[] = [{
+      id: activeUn.toLowerCase().trim(),
+      fullname: activeName,
+      username: activeUn,
+      password: '••••••••',
+      createdAt: new Date().toISOString()
+    }];
+
+    if (isFirestoreQuotaBlocked()) {
+      setAllUsers(fallbackUserList);
+      setIsLoadingUsers(false);
+      return;
+    }
+
     try {
       trackOp('read', 1);
       const qSnapshot = await getDocs(collection(dbDefault, 'custom_accounts'));
@@ -1377,33 +1408,21 @@ export default function App() {
         });
       });
 
-      // Ensure active user is included in the list
-      const activeName = activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.';
-      const activeUn = activeUserCustomData?.username || 'agan.parta';
       const exists = list.some(u => u.username.toLowerCase().trim() === activeUn.toLowerCase().trim());
       if (!exists) {
-        list.unshift({
-          id: activeUn.toLowerCase().trim(),
-          fullname: activeName,
-          username: activeUn,
-          password: '••••••••',
-          createdAt: new Date().toISOString()
-        });
+        list.unshift(fallbackUserList[0]);
       }
 
       list.sort((a, b) => (a.fullname || '').localeCompare(b.fullname || ''));
       setAllUsers(list);
     } catch (err) {
-      console.error('Error fetching users:', err);
-      const activeName = activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.';
-      const activeUn = activeUserCustomData?.username || 'agan.parta';
-      setAllUsers([{
-        id: activeUn.toLowerCase().trim(),
-        fullname: activeName,
-        username: activeUn,
-        password: '••••••••',
-        createdAt: new Date().toISOString()
-      }]);
+      if (isQuotaError(err)) {
+        markFirestoreQuotaBlocked(true);
+        console.warn('Firestore quota exhausted while fetching users (using local fallback).');
+      } else {
+        console.error('Error fetching users:', err);
+      }
+      setAllUsers(fallbackUserList);
     } finally {
       setIsLoadingUsers(false);
     }
@@ -1566,6 +1585,13 @@ export default function App() {
     restoreSession();
   }, []);
 
+  const activeUserCustomDataRef = useRef(activeUserCustomData);
+  activeUserCustomDataRef.current = activeUserCustomData;
+  const avatarUrlRef = useRef(avatarUrl);
+  avatarUrlRef.current = avatarUrl;
+  const trackOpRef = useRef(trackOp);
+  trackOpRef.current = trackOp;
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(activeAuth, (user) => {
       if (user) {
@@ -1577,17 +1603,27 @@ export default function App() {
         if (user.photoURL) {
           setAvatarUrl(user.photoURL);
         }
+
+        if (isFirestoreQuotaBlocked()) {
+          setClassListLoaded(true);
+          setIsAuthLoading(false);
+          return;
+        }
         
         // Fetch central account mapping for metadata lookup (configText, fullname)
-        if (activeUserCustomData?.username) {
-          getDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim())).then(centralDoc => {
+        const currentCustomUsername = activeUserCustomDataRef.current?.username;
+        if (currentCustomUsername) {
+          getDoc(doc(dbDefault, 'custom_accounts', currentCustomUsername.toLowerCase().trim())).then(centralDoc => {
             if (centralDoc.exists()) {
               const centralData = centralDoc.data();
-              if (centralData.photoURL && !avatarUrl) {
+              if (centralData.photoURL && !avatarUrlRef.current) {
                 setAvatarUrl(centralData.photoURL);
               }
             }
-          }).catch(err => console.warn('Gagal membaca sinkronisasi metadata dari portal pusat:', err));
+          }).catch(err => {
+            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            else console.warn('Gagal membaca sinkronisasi metadata dari portal pusat:', err);
+          });
         }
 
         // Async fetch avatar and classList from Firestore without blocking auth state resolution
@@ -1641,7 +1677,8 @@ export default function App() {
           }
           setClassListLoaded(true);
         }).catch(error => {
-          console.warn('Failed to fetch user document or profile on auth state change:', error);
+          if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
+          else console.warn('Failed to fetch user document or profile on auth state change:', error);
           setClassListLoaded(true);
         });
         setIsAuthLoading(false);
@@ -1659,7 +1696,7 @@ export default function App() {
       }
     });
     return () => unsubscribe();
-  }, [activeAuth, activeDb, activeUserCustomData, avatarUrl]);
+  }, [activeAuth, activeDb]);
 
   const lastSavedClassListRef = useRef<string | null>(null);
 
@@ -1697,6 +1734,24 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'profile' && isLoggedIn) {
+      if (isFirestoreQuotaBlocked()) {
+        if (currentUser) {
+          const activeKey = (activeUserCustomDataRef.current?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
+          setAllUsersUsage([{
+            username: activeKey,
+            fullname: activeUserCustomDataRef.current?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
+            reads: dailyUsageReads || 0,
+            writes: dailyUsageWrites || 0,
+            date: 'Mode Offline (Kuota Habis)',
+            time: '',
+            isCurrentCycle: true,
+            photoURL: avatarUrlRef.current || currentUser.photoURL || null
+          }]);
+        }
+        setIsLoadingUsage(false);
+        return;
+      }
+
       setIsLoadingUsage(true);
       const currentCycle = getWibCycleInfo().cycleKey;
       
@@ -1884,17 +1939,25 @@ export default function App() {
           filteredUsages.sort((a, b) => b.reads - a.reads);
           setAllUsersUsage(filteredUsages);
         })
-        .catch(err => console.warn("Failed caching usage", err))
+        .catch(err => {
+          if (isQuotaError(err)) {
+            markFirestoreQuotaBlocked(true);
+          } else {
+            console.warn("Failed caching usage", err);
+          }
+        })
         .finally(() => setIsLoadingUsage(false));
     }
-  }, [activeTab, isLoggedIn, cycleInfo.cycleKey, trackOp, avatarUrl, activeUserCustomData, activeDb, activeAuth.currentUser, currentUser, profileData.namaGuruMapel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, isLoggedIn, cycleInfo.cycleKey, activeDb, currentUser?.uid]);
 
   // Monitor account deletion for custom generated accounts only
   useEffect(() => {
-    if (!isLoggedIn || isAuthLoading) return;
+    if (!isLoggedIn || isAuthLoading || isFirestoreQuotaBlocked()) return;
     
     // Only monitor if this is specifically a custom local account created through the system
-    let usernameKey = activeUserCustomData?.username;
+    const customUserData = activeUserCustomDataRef.current;
+    let usernameKey = customUserData?.username;
     const isCustomSystemEmail = currentUser?.email && currentUser.email.endsWith('@kaguci.admin.system.local');
     
     if (!usernameKey && isCustomSystemEmail) {
@@ -1902,7 +1965,7 @@ export default function App() {
     }
     
     // If not a custom system account, do not attach custom_accounts snapshot
-    if (!usernameKey || (!activeUserCustomData && !isCustomSystemEmail)) return;
+    if (!usernameKey || (!customUserData && !isCustomSystemEmail)) return;
     
     usernameKey = usernameKey.toLowerCase().trim();
     const centralRef = doc(dbDefault, 'custom_accounts', usernameKey);
@@ -1910,7 +1973,7 @@ export default function App() {
     // Listen for changes to the user's account document
     const unsubscribe = onSnapshot(centralRef, (docSnap) => {
       if (!docSnap.metadata.fromCache) {
-         trackOp('read', 1);
+         trackOpRef.current('read', 1);
       }
       
       if (!docSnap.exists()) {
@@ -1936,11 +1999,12 @@ export default function App() {
          setAccountDeletedAlert(true);
       }
     }, (error) => {
+      if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
       console.warn("Account monitor snapshot warning:", error);
     });
 
     return () => unsubscribe();
-  }, [isLoggedIn, isAuthLoading, activeUserCustomData, currentUser, activeAuth, trackOp]);
+  }, [isLoggedIn, isAuthLoading, activeUserCustomData?.username, currentUser?.email, activeAuth]);
 
   const [students, setStudents] = useState<Student[]>([]);
   const [studentsLoaded, setStudentsLoaded] = useState(false);
@@ -1959,13 +2023,33 @@ export default function App() {
     if (!currentUser) {
       console.log("Not logged in, skipping student fetch");
       setStudents([]);
-      // Do not set loaded to true here, wait for actual user to be set
       return;
     }
 
     if (!activeDb) return;
     
     const uid = currentUser.uid;
+
+    // 1. Restore cached students, classList, and attendanceSessions from LocalStorage immediately
+    try {
+      const cachedStudents = localStorage.getItem(`kaguci_students_${uid}`);
+      if (cachedStudents) {
+        const parsed = JSON.parse(cachedStudents);
+        if (Array.isArray(parsed)) setStudents(parsed);
+      }
+      const cachedClasses = localStorage.getItem(`kaguci_classList_${uid}`);
+      if (cachedClasses) {
+        const parsed = JSON.parse(cachedClasses);
+        if (Array.isArray(parsed)) setClassList(parsed);
+      }
+      const cachedSessions = localStorage.getItem(`kaguci_sessions_${uid}`);
+      if (cachedSessions) {
+        const parsed = JSON.parse(cachedSessions);
+        if (Array.isArray(parsed)) setAttendanceSessions(parsed);
+      }
+    } catch {
+      // ignore cache parse errors
+    }
 
     if (!activeAuth.currentUser) {
       console.log("No authenticated Firebase user, skipping firestore subscriptions");
@@ -1975,12 +2059,23 @@ export default function App() {
       setClassListLoaded(true);
       return () => {};
     }
+
+    // 2. Skip Firestore live subscriptions if daily quota is exhausted (prevent retry storms & console.error spam)
+    if (isFirestoreQuotaBlocked()) {
+      setStudentsLoaded(true);
+      setClassListLoaded(true);
+      setFirebaseConnected(false);
+      setSyncStatus('error');
+      setLastSyncError('Kuota harian database cloud habis. Data ditampilkan dari cache perangkat.');
+      return () => {};
+    }
+
     const activeProjId = activeDb?.app?.options?.projectId;
     const defaultProjId = dbDefault?.app?.options?.projectId;
     const isDefaultDb = (activeDb === dbDefault) || 
       (!!activeProjId && !!defaultProjId && activeProjId === defaultProjId) ||
-      (!activeUserCustomData || !activeUserCustomData.configText);
-    console.log("Fetching students. isDefaultDb:", isDefaultDb, "userId:", uid, "activeDb Instance:", activeDb);
+      (!activeUserCustomDataRef.current || !activeUserCustomDataRef.current.configText);
+    console.log("Fetching students. isDefaultDb:", isDefaultDb, "userId:", uid);
 
     const qStudents = query(collection(activeDb, 'students'), where('userId', '==', uid));
     
@@ -1991,11 +2086,12 @@ export default function App() {
         setSyncStatus('active');
         setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
         const readCost = snapshot.metadata.fromCache ? 0 : snapshot.docChanges().length;
-        if (readCost > 0) trackOp('read', readCost);
+        if (readCost > 0) trackOpRef.current('read', readCost);
         const fetchedStudents = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Student));
         fetchedStudents.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID'));
         setStudents(fetchedStudents);
         setStudentsLoaded(true);
+        safeSetLocalStorage(`kaguci_students_${uid}`, JSON.stringify(fetchedStudents));
 
         // Auto-merge classList from fetched students without side-effects inside state updater
         const extractedClasses = Array.from(new Set(fetchedStudents.map(s => String(s.class || '').trim()).filter(Boolean)));
@@ -2008,14 +2104,23 @@ export default function App() {
            const merged = Array.from(new Set([...prev, ...extractedClasses]));
            merged.sort(compareClasses);
            if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+           safeSetLocalStorage(`kaguci_classList_${uid}`, JSON.stringify(merged));
            return merged;
          });
       },
       (error) => {
-        console.error("Error fetching students:", error);
         setStudentsLoaded(true);
         setFirebaseConnected(false);
         setSyncStatus('error');
+
+        if (isQuotaError(error)) {
+          console.warn("Quota exceeded while fetching students (operating with local cache).");
+          setLastSyncError('Kuota harian database cloud habis. Data ditampilkan dari cache perangkat.');
+          markFirestoreQuotaBlocked(true);
+          return;
+        }
+
+        console.error("Error fetching students:", error);
         setLastSyncError(`Gagal menarik data siswa: ${error.message}`);
         
         if (currentUser) {
@@ -2036,7 +2141,7 @@ export default function App() {
       setSyncStatus('active');
       setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
       const readCost = docSnapshot.metadata.fromCache ? 0 : 1;
-      if (readCost > 0) trackOp('read', readCost);
+      if (readCost > 0) trackOpRef.current('read', readCost);
       console.log("Real-time update received for user:", uid, "Cost:", readCost);
       if (docSnapshot.exists()) {
         const data = docSnapshot.data();
@@ -2084,6 +2189,7 @@ export default function App() {
           const newListStr = JSON.stringify(data.classList);
           setClassList(prev => {
             if (JSON.stringify(prev) === newListStr) return prev;
+            safeSetLocalStorage(`kaguci_classList_${uid}`, newListStr);
             return data.classList;
           });
         }
@@ -2091,10 +2197,20 @@ export default function App() {
         setAvatarUrl(null);
         localStorage.removeItem(`kaguci_avatar_${uid}`);
       }
+      setClassListLoaded(true);
     }, (error) => {
-      console.error("Error fetching user doc:", error);
+      setClassListLoaded(true);
       setFirebaseConnected(false);
       setSyncStatus('error');
+
+      if (isQuotaError(error)) {
+        console.warn("Quota exceeded while fetching user doc (operating with local cache).");
+        setLastSyncError('Kuota harian database cloud habis. Profil ditampilkan dari cache perangkat.');
+        markFirestoreQuotaBlocked(true);
+        return;
+      }
+
+      console.error("Error fetching user doc:", error);
       setLastSyncError(`Gagal sinkronisasi profil: ${error.message}`);
     });
 
@@ -2106,15 +2222,24 @@ export default function App() {
         setSyncStatus('active');
         setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
         const readCost = snapshot.metadata.fromCache ? 0 : snapshot.docChanges().length;
-        if (readCost > 0) trackOp('read', readCost);
+        if (readCost > 0) trackOpRef.current('read', readCost);
         console.log("Real-time update received for sessions:", snapshot.size, "docs. Cost:", readCost);
         const fetchedSessions = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceSession));
         setAttendanceSessions(fetchedSessions);
+        safeSetLocalStorage(`kaguci_sessions_${uid}`, JSON.stringify(fetchedSessions));
       },
       (error) => {
-        console.error("Error fetching sessions:", error);
         setFirebaseConnected(false);
         setSyncStatus('error');
+
+        if (isQuotaError(error)) {
+          console.warn("Quota exceeded while fetching sessions (operating with local cache).");
+          setLastSyncError('Kuota harian database cloud habis. Presensi ditampilkan dari cache perangkat.');
+          markFirestoreQuotaBlocked(true);
+          return;
+        }
+
+        console.error("Error fetching sessions:", error);
         setLastSyncError(`Gagal menarik data absensi: ${error.message}`);
         
         if (currentUser) {
@@ -2136,7 +2261,25 @@ export default function App() {
       unsubscribeSessions();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoggedIn, currentUser, activeDb, isAuthLoading, activeUserCustomData, activeAuth]);
+  }, [isLoggedIn, currentUser?.uid, activeDb, isAuthLoading, activeAuth]);
+
+  // Keep LocalStorage cache synchronized whenever students, classList, or sessions are modified locally
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.uid || !studentsLoaded) return;
+    safeSetLocalStorage(`kaguci_students_${currentUser.uid}`, JSON.stringify(students));
+  }, [isLoggedIn, currentUser?.uid, studentsLoaded, students]);
+
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.uid || !classListLoaded) return;
+    safeSetLocalStorage(`kaguci_classList_${currentUser.uid}`, JSON.stringify(classList));
+  }, [isLoggedIn, currentUser?.uid, classListLoaded, classList]);
+
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.uid) return;
+    if (attendanceSessions.length > 0 || isFirestoreQuotaBlocked()) {
+      safeSetLocalStorage(`kaguci_sessions_${currentUser.uid}`, JSON.stringify(attendanceSessions));
+    }
+  }, [isLoggedIn, currentUser?.uid, attendanceSessions]);
 
   const [newStudent, setNewStudent] = useState({ name: '', nisn: '', class: '' });
   const [editingStudentId, setEditingStudentId] = useState<string | null>(null);
@@ -3102,7 +3245,22 @@ export default function App() {
       hoverBg: 'hover:bg-rose-50/40',
       inactiveBg: 'bg-rose-50/50',
       inactiveColor: 'text-rose-500'
-    }
+    },
+    ...(!isWaliKelas
+      ? [
+          {
+            id: 'iki_bulanan',
+            label: 'IKI Bulanan',
+            icon: Award,
+            color: 'text-blue-900',
+            activeBg: 'bg-blue-50/90 text-blue-900 ring-1 ring-blue-200/70',
+            iconBg: 'bg-[#0F2942] text-amber-400',
+            hoverBg: 'hover:bg-blue-50/40',
+            inactiveBg: 'bg-blue-50/60',
+            inactiveColor: 'text-[#1E3A8A]'
+          }
+        ]
+      : [])
   ];
 
   const renderContent = () => {
@@ -3161,7 +3319,7 @@ export default function App() {
                   </h2>
                   <p className="text-emerald-50 text-base sm:text-lg font-medium opacity-90">Pantau kehadiran, kelola data nilai siswa, dan akses laporan wali kelas terkini dalam satu tempat.</p>
                 </div>
-                <div className="relative z-10 mt-8 grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 max-w-2xl">
+                <div className={`relative z-10 mt-8 grid grid-cols-1 gap-3 sm:gap-4 ${!isWaliKelas ? 'sm:grid-cols-2 lg:grid-cols-4 max-w-3xl' : 'sm:grid-cols-3 max-w-2xl'}`}>
                   <button 
                     onClick={() => setActiveTab('attendance')} 
                     className="bg-white text-lime-800 hover:bg-lime-50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
@@ -3176,6 +3334,15 @@ export default function App() {
                     <ClipboardList className="w-5 h-5 shrink-0 text-amber-600" /> 
                     <span>{profileData?.role === 'Wali Kelas' ? 'Laporan Wali Kelas' : 'Input Nilai Siswa'}</span>
                   </button>
+                  {!isWaliKelas && (
+                    <button 
+                      onClick={() => setActiveTab('iki_bulanan')} 
+                      className="bg-[#0F2942] text-white hover:bg-[#1E3A8A] border border-amber-400/50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Award className="w-5 h-5 shrink-0 text-amber-400" /> 
+                      <span>IKI Bulanan</span>
+                    </button>
+                  )}
                   <button 
                     onClick={() => window.location.reload()} 
                     className="bg-white text-lime-800 hover:bg-lime-50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
@@ -3601,10 +3768,31 @@ export default function App() {
                      >
                         <div className="flex items-center gap-4">
                            <ClipboardList className="w-6 h-6 transition-colors text-amber-500 group-hover:text-amber-600" />
-                           <span className="font-bold transition-colors text-slate-600 group-hover:text-amber-800">Laporan Bulanan Wali Kelas</span>
+                           <span className="font-bold transition-colors text-slate-600 group-hover:text-amber-800">
+                             {profileData?.role === 'Wali Kelas' ? 'Laporan Bulanan Wali Kelas' : 'Input Nilai & Rapor Siswa'}
+                           </span>
                         </div>
                         <ArrowRight className="w-5 h-5 transition-all text-slate-300 group-hover:text-amber-600 group-hover:translate-x-1" />
                      </button>
+                     {!isWaliKelas && (
+                       <button 
+                         onClick={() => setActiveTab('iki_bulanan')}
+                         className="w-full p-4 sm:p-5 rounded-2xl border border-blue-200 bg-blue-50/40 hover:border-[#1E3A8A] hover:bg-blue-50 transition-colors flex items-center justify-between group cursor-pointer"
+                       >
+                          <div className="flex items-center gap-4">
+                             <Award className="w-6 h-6 transition-colors text-[#1E3A8A] group-hover:text-[#0F2942]" />
+                             <div className="text-left">
+                               <span className="block font-extrabold transition-colors text-[#0F2942]">
+                                 IKI Bulanan (ASN Jawa Barat)
+                               </span>
+                               <span className="block text-[11px] font-medium text-slate-500">
+                                 Generator Laporan Kinerja Bulanan Siap Cetak A4
+                               </span>
+                             </div>
+                          </div>
+                          <ArrowRight className="w-5 h-5 transition-all text-[#1E3A8A] group-hover:translate-x-1" />
+                       </button>
+                     )}
                   </div>
                </div>
 
@@ -3947,6 +4135,7 @@ export default function App() {
             classList={effectiveClassList}
             students={effectiveStudents}
             attendanceSessions={attendanceSessions}
+            onSessionsChange={setAttendanceSessions}
             showToast={showToast}
             activeDb={activeDb}
             activeAuth={activeAuth}
@@ -3980,6 +4169,20 @@ export default function App() {
             showToast={showToast}
             initialFrame="wali_kelas"
             onNavigateToProfile={() => setActiveTab('profile')}
+          />
+        );
+      case 'iki_bulanan':
+        return (
+          <IkiBulananView
+            profileData={profileData}
+            activeUserFullname={activeUserCustomData?.fullname}
+            classList={effectiveClassList}
+            students={effectiveStudents}
+            attendanceSessions={attendanceSessions}
+            activeDb={activeDb}
+            activeAuth={activeAuth}
+            showToast={showToast}
+            onBack={() => setActiveTab('dashboard')}
           />
         );
       case 'profile':
@@ -5370,7 +5573,7 @@ export default function App() {
           initial={{ height: 0, opacity: 0 }}
           animate={{ height: 'auto', opacity: 1 }}
           exit={{ height: 0, opacity: 0 }}
-          className="overflow-hidden z-[100] sticky top-0 shrink-0"
+          className="overflow-hidden z-[100] sticky top-0 shrink-0 print:hidden"
         >
           {/* Main Sync Error / Offline Banner */}
           {(!isOnline || !firebaseConnected || syncStatus === 'error') && (
@@ -5692,78 +5895,105 @@ export default function App() {
 
 
                     try {
-                      const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', authEmail.toLowerCase().trim()));
-                      
-                      if (!lookupDoc.exists()) {
-                        // Check if they are in the auth database
+                      let accData: { fullname?: string; username?: string; configText?: string } | null = null;
+                      let lookupSkippedOrOffline = isFirestoreQuotaBlocked();
+
+                      if (!lookupSkippedOrOffline) {
                         try {
-                          await signInWithEmailAndPassword(auth, toAuthEmail(authEmail), authPassword);
-                          // If successful but there is no custom_accounts doc, it means they were DELETED
-                          // Do NOT let them log in
-                          await signOut(auth);
-                          
-                          setLoginError({
-                            title: 'Akun Telah Dihapus!',
-                            message: `Akun "${authEmail}" telah dihapus oleh Administrator. Anda tidak dapat masuk menggunakan akun ini lagi.`,
-                            recommendations: [
-                              'Hubungi Administrator jika Anda merasa ini adalah kesalahan.',
-                              'Data absensi/sekolah Anda sudah tidak dapat diakses dan dihentikan.',
-                              'Silakan buat akun baru jika ingin mendaftar ulang menggunakan token valid.'
-                            ],
-                            username: authEmail
-                          });
-                          setIsAuthLoading(false);
-                          return;
-                        } catch (errFallback) {
-                          const fallbackErr = errFallback as Error;
-                          const isWrongPass = fallbackErr.message.includes('wrong-password') || fallbackErr.message.includes('invalid-credential') || fallbackErr.message.includes('invalid-email');
-                          
-                          if (isWrongPass) {
-                            // Either password is wrong, OR we just show a generic 'not registered' to prevent brute force 
-                            setLoginError({
-                              title: 'Akun Tidak Ditemukan!',
-                              message: `Username atau Email "${authEmail}" tidak ditemukan atau kata sandi tidak cocok.`,
-                              recommendations: [
-                                'Periksa kembali penulisan nama pengguna / email Anda.',
-                                'Pastikan huruf besar/kecil dan ejaan sudah benar.',
-                                'Jika Anda belum memiliki akun, klik "Tambah Akun Baru" di pojok kanan bawah.'
-                              ],
-                              username: authEmail
-                            });
+                          const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', authEmail.toLowerCase().trim()));
+                          if (lookupDoc.exists()) {
+                            const d = lookupDoc.data();
+                            accData = {
+                              fullname: d.fullname,
+                              username: d.username,
+                              configText: d.configText || ''
+                            };
                           } else {
-                            // Any other error
-                            setLoginError({
-                              title: 'Akun Belum Terdaftar!',
-                              message: `Username atau Email "${authEmail}" tidak terdaftar di sistem.`,
-                              recommendations: [
-                                'Periksa kembali penulisan nama pengguna / email Anda (pastikan tidak ada salah ketik).',
-                                'Jika Anda admin atau perwakilan sekolah, silakan daftar database sekolah Anda terlebih dahulu.',
-                                'Klik tombol "Tambah Akun Baru" di bagian pojok kanan bawah halaman login ini untuk memulai registrasi baru.',
-                                'Kombinasi akun ini belum pernah terdaftar di server kaguci.'
-                              ],
-                              username: authEmail
-                            });
+                            // Confirmed absent in reachable Firestore: check if deleted
+                            try {
+                              await signInWithEmailAndPassword(auth, toAuthEmail(authEmail), authPassword);
+                              await signOut(auth);
+                              setLoginError({
+                                title: 'Akun Telah Dihapus!',
+                                message: `Akun "${authEmail}" telah dihapus oleh Administrator. Anda tidak dapat masuk menggunakan akun ini lagi.`,
+                                recommendations: [
+                                  'Hubungi Administrator jika Anda merasa ini adalah kesalahan.',
+                                  'Data absensi/sekolah Anda sudah tidak dapat diakses dan dihentikan.',
+                                  'Silakan buat akun baru jika ingin mendaftar ulang menggunakan token valid.'
+                                ],
+                                username: authEmail
+                              });
+                              setIsAuthLoading(false);
+                              return;
+                            } catch (errFallback) {
+                              const fallbackErr = errFallback as Error;
+                              const isWrongPass = fallbackErr.message.includes('wrong-password') || fallbackErr.message.includes('invalid-credential') || fallbackErr.message.includes('invalid-email');
+                              if (isWrongPass) {
+                                setLoginError({
+                                  title: 'Akun Tidak Ditemukan!',
+                                  message: `Username atau Email "${authEmail}" tidak ditemukan atau kata sandi tidak cocok.`,
+                                  recommendations: [
+                                    'Periksa kembali penulisan nama pengguna / email Anda.',
+                                    'Pastikan huruf besar/kecil dan ejaan sudah benar.',
+                                    'Jika Anda belum memiliki akun, klik "Tambah Akun Baru" di pojok kanan bawah.'
+                                  ],
+                                  username: authEmail
+                                });
+                              } else {
+                                setLoginError({
+                                  title: 'Akun Belum Terdaftar!',
+                                  message: `Username atau Email "${authEmail}" tidak terdaftar di sistem.`,
+                                  recommendations: [
+                                    'Periksa kembali penulisan nama pengguna / email Anda (pastikan tidak ada salah ketik).',
+                                    'Jika Anda admin atau perwakilan sekolah, silakan daftar database sekolah Anda terlebih dahulu.',
+                                    'Klik tombol "Tambah Akun Baru" di bagian pojok kanan bawah halaman login ini untuk memulai registrasi baru.',
+                                    'Kombinasi akun ini belum pernah terdaftar di server kaguci.'
+                                  ],
+                                  username: authEmail
+                                });
+                              }
+                              setIsAuthLoading(false);
+                              return;
+                            }
                           }
-                          setIsAuthLoading(false);
-                          return;
+                        } catch (lookupErr) {
+                          const msg = (lookupErr instanceof Error ? lookupErr.message : String(lookupErr)).toLowerCase();
+                          if (isQuotaError(lookupErr) || msg.includes('offline') || msg.includes('unavailable')) {
+                            if (isQuotaError(lookupErr)) markFirestoreQuotaBlocked(true);
+                            lookupSkippedOrOffline = true;
+                          } else {
+                            throw lookupErr;
+                          }
                         }
                       }
 
-                      const accData = lookupDoc.data();
+                      if (!accData) {
+                        const fallbackUsername = authEmail.includes('@') ? authEmail.split('@')[0].trim() : authEmail.trim();
+                        accData = {
+                          fullname: fallbackUsername,
+                          username: fallbackUsername,
+                          configText: ''
+                        };
+                      }
 
                       setActiveUserCustomData({
-                        fullname: accData.fullname,
-                        username: accData.username,
+                        fullname: accData.fullname || authEmail,
+                        username: accData.username || authEmail,
                         configText: accData.configText || ''
                       });
                       localStorage.setItem('kaguci_active_custom_user', JSON.stringify({
-                        fullname: accData.fullname,
-                        username: accData.username,
+                        fullname: accData.fullname || authEmail,
+                        username: accData.username || authEmail,
                         configText: accData.configText || ''
                       }));
 
                       await signInWithEmailAndPassword(auth, toAuthEmail(authEmail), authPassword);
-                      showToast('Selamat Datang Kembali! Login berhasil.', 'success');
+                      showToast(
+                        lookupSkippedOrOffline
+                          ? 'Login berhasil (mode lokal sementara karena kuota cloud habis).'
+                          : 'Selamat Datang Kembali! Login berhasil.',
+                        lookupSkippedOrOffline ? 'info' : 'success'
+                      );
                       localStorage.setItem('kaguci_has_logged_in', 'true');
                       localStorage.setItem('kaguci_saved_credentials', JSON.stringify({
                         email: authEmail,
@@ -7498,7 +7728,7 @@ export default function App() {
 
 
       {/* Bottom Nav */}
-      <footer className="bg-white border-t-2 border-slate-300 px-2 py-3 grid grid-cols-4 gap-1.5 z-40 shadow-[0_-4px_22px_rgba(148,163,184,0.06)] shrink-0 print:hidden">
+      <footer className={`bg-white border-t-2 border-slate-300 px-2 py-3 grid ${menuItems.length === 5 ? 'grid-cols-5' : 'grid-cols-4'} gap-1.5 z-40 shadow-[0_-4px_22px_rgba(148,163,184,0.06)] shrink-0 print:hidden`}>
         {menuItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -7506,7 +7736,7 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => {
-                  setActiveTab(item.id as 'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'profile');
+                  setActiveTab(item.id as 'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'iki_bulanan' | 'profile');
               }}
               className={`flex flex-col items-center justify-center gap-1.5 py-1.5 px-0.5 rounded-2xl text-xs font-bold transition-all duration-300 transform active:scale-95 group relative ${
                 isActive 

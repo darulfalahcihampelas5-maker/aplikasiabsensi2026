@@ -734,8 +734,8 @@ export default function HomeroomReportView({
         }
       }
 
-      // 2. Fetch from Firestore if user is authenticated
-      if (activeAuth?.currentUser && activeDb) {
+      // 2. Fetch from Firestore if user is authenticated and quota is available
+      if (activeAuth?.currentUser && activeDb && !isFirestoreQuotaBlocked()) {
         const q = query(
           collection(activeDb, 'student_followups'),
           where('className', '==', selectedClass),
@@ -761,8 +761,13 @@ export default function HomeroomReportView({
         localStorage.setItem(localKey, JSON.stringify(reports));
       }
     } catch (error) {
-      console.error("Error loading saved reports:", error);
-      handleFirestoreError(error, OperationType.GET, 'student_followups');
+      if (isQuotaError(error)) {
+        console.warn("Quota exceeded while loading follow-up reports (using local cache).");
+        handleFirestoreError(error, OperationType.GET, 'student_followups');
+      } else {
+        console.error("Error loading saved reports:", error);
+        handleFirestoreError(error, OperationType.GET, 'student_followups');
+      }
     } finally {
       setIsLoadingReports(false);
     }
@@ -791,8 +796,8 @@ export default function HomeroomReportView({
         }
       }
 
-      // 2. Fetch from Firestore if available
-      if (activeAuth?.currentUser && activeDb) {
+      // 2. Fetch from Firestore if available and quota is not blocked
+      if (activeAuth?.currentUser && activeDb && !isFirestoreQuotaBlocked()) {
         const q = query(
           collection(activeDb, 'homeroom_monthly_recaps'),
           where('className', '==', selectedClass),
@@ -815,8 +820,13 @@ export default function HomeroomReportView({
         }
       }
     } catch (err) {
-      console.error("Error loading monthly recaps:", err);
-      handleFirestoreError(err, OperationType.GET, 'homeroom_monthly_recaps');
+      if (isQuotaError(err)) {
+        console.warn("Quota exceeded while loading monthly recaps (using local cache).");
+        handleFirestoreError(err, OperationType.GET, 'homeroom_monthly_recaps');
+      } else {
+        console.error("Error loading monthly recaps:", err);
+        handleFirestoreError(err, OperationType.GET, 'homeroom_monthly_recaps');
+      }
     } finally {
       setIsLoadingRecaps(false);
     }
@@ -837,7 +847,7 @@ export default function HomeroomReportView({
   // Load existing individual report data when student is selected
   useEffect(() => {
     async function loadStudentReport() {
-      if (!selectedStudentId || !activeAuth?.currentUser || !activeDb) {
+      if (!selectedStudentId || !activeAuth?.currentUser || !activeDb || isFirestoreQuotaBlocked()) {
         resetForm();
         return;
       }
@@ -867,7 +877,12 @@ export default function HomeroomReportView({
           resetForm();
         }
       } catch (error) {
-        console.error("Error loading report:", error);
+        if (isQuotaError(error)) {
+          console.warn("Quota exceeded while loading student report.");
+          handleFirestoreError(error, OperationType.GET, 'student_followups');
+        } else {
+          console.error("Error loading report:", error);
+        }
       }
     }
     loadStudentReport();

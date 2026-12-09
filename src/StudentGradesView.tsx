@@ -399,7 +399,7 @@ export default function StudentGradesView({
       }
     }
 
-    if (!activeDb || !activeAuth?.currentUser) return;
+    if (!activeDb || !activeAuth?.currentUser || isFirestoreQuotaBlocked()) return;
 
     const docRef = doc(activeDb, 'gradeWeights', uid);
     const unsubscribe = onSnapshot(docRef, (docSnap) => {
@@ -421,6 +421,9 @@ export default function StudentGradesView({
         safeSetLocalStorage(storageKey, JSON.stringify(data));
       }
     }, (err) => {
+      if (isQuotaError(err)) {
+        markFirestoreQuotaBlocked(true);
+      }
       console.warn('Firestore gradeWeights snapshot warning:', err);
     });
 
@@ -442,7 +445,7 @@ export default function StudentGradesView({
       }
     }
 
-    if (!activeDb || !activeAuth?.currentUser) {
+    if (!activeDb || !activeAuth?.currentUser || isFirestoreQuotaBlocked()) {
       assignmentsLoadedRef.current = true;
       return;
     }
@@ -469,9 +472,9 @@ export default function StudentGradesView({
         assignmentsLoadedRef.current = true;
         if (isQuotaError(err)) {
           isQuotaLimitedRef.current = true;
-          markFirestoreQuotaBlocked(false);
+          markFirestoreQuotaBlocked(true);
         }
-        console.warn('Firestore assignments snapshot error (operating offline):', err);
+        console.warn('Firestore assignments snapshot warning (operating offline):', err);
       }
     );
 

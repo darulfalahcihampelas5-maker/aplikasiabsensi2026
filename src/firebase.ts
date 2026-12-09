@@ -58,6 +58,10 @@ let quotaBlockedInSession = (() => {
   return false;
 })();
 
+if (quotaBlockedInSession) {
+  disableNetwork(firestoreDb).catch(() => {});
+}
+
 export function isFirestoreQuotaBlocked(): boolean {
   if (quotaBlockedInSession) return true;
   try {
@@ -123,6 +127,7 @@ export function notifyQuotaExceeded(detail?: unknown): void {
 }
 
 export async function testConnection() {
+  if (isFirestoreQuotaBlocked()) return;
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
   } catch (error) {
@@ -130,8 +135,8 @@ export async function testConnection() {
     if (msg.includes('the client is offline')) {
       console.error("Please check your Firebase configuration.");
     } else if (isQuotaError(error)) {
-      // Mark blocked silently during startup check without popping alerts on login/dashboard
-      markFirestoreQuotaBlocked(false);
+      // Mark blocked silently during startup check without popping alerts or retrying streams
+      markFirestoreQuotaBlocked(true);
     }
   }
 }
@@ -193,21 +198,25 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   };
-  
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
 
-  // Detect quota exhausted
-  if (errorMessage.toLowerCase().includes('quota') || errorMessage.toLowerCase().includes('resource-exhausted')) {
+  // Detect quota exhausted: pause Firestore network retries and avoid console.error spam
+  if (isQuotaError(error)) {
     const isWriteOp =
       operationType === OperationType.WRITE ||
       operationType === OperationType.CREATE ||
       operationType === OperationType.UPDATE ||
       operationType === OperationType.DELETE;
-    markFirestoreQuotaBlocked(isWriteOp);
-    window.dispatchEvent(new CustomEvent('firestore-quota-exceeded', {
-      detail: { ...errInfo, fromUserAction: isWriteOp }
-    }));
+    console.warn('Firestore Quota Exhausted Notice:', JSON.stringify(errInfo));
+    markFirestoreQuotaBlocked(true);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('firestore-quota-exceeded', {
+        detail: { ...errInfo, fromUserAction: isWriteOp }
+      }));
+    }
+    return;
   }
+
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   
   if (errorMessage.toLowerCase().includes('permission') || errorMessage.toLowerCase().includes('missing or insufficient')) {
     throw new Error(JSON.stringify(errInfo));
