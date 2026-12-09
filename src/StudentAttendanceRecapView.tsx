@@ -20,6 +20,12 @@ import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses } from './classSortUtils';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  drawKepalaSignatureAndStampPdf,
+  drawPegawaiSignaturePdf
+} from './signatureUtils';
 
 export interface StudentRecapItem {
   id: string;
@@ -70,7 +76,9 @@ interface StudentAttendanceRecapViewProps {
     mataPelajaran: string;
     role?: string;
     waliKelasClass?: string;
+    pegawaiSignatureUrl?: string;
   };
+  officialSignatures?: OfficialSignaturesData;
   defaultClass?: string;
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
   onBackToClassReport?: () => void;
@@ -80,10 +88,13 @@ export default function StudentAttendanceRecapView({
   students,
   attendanceSessions,
   profileData,
+  officialSignatures,
   defaultClass,
   showToast,
   onBackToClassReport
 }: StudentAttendanceRecapViewProps) {
+  const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
+  const pegawaiSigUrl = profileData?.pegawaiSignatureUrl || '';
   const isWaliKelas = profileData?.role === 'Wali Kelas';
   const rawHomeroom = (profileData?.waliKelasClass || defaultClass || '').trim();
   const homeroomClass = rawHomeroom === 'rekap_siswa' ? '' : rawHomeroom;
@@ -376,7 +387,7 @@ export default function StudentAttendanceRecapView({
   }, [profileData?.nipGuruMapel, profileData?.nipGuruWali]);
 
   // Generate jsPDF Document
-  const generateStudentPDF = (): { doc: jsPDF; fileName: string } => {
+  const generateStudentPDF = async (): Promise<{ doc: jsPDF; fileName: string }> => {
     if (!selectedStudent) {
       throw new Error('Siswa belum dipilih');
     }
@@ -696,6 +707,7 @@ export default function StudentAttendanceRecapView({
     const leftSigner = getSignerDetails(leftSignerRole);
     const midSigner = getSignerDetails(midSignerRole);
     const is3Signers = midSigner.enabled && midSignerRole !== 'none';
+    const sigImageY = sigY + 7;
 
     doc.setFontSize(9.5);
     doc.setFont('helvetica', 'normal');
@@ -705,6 +717,14 @@ export default function StudentAttendanceRecapView({
       const leftX = 14;
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSigner.title, leftX, sigY + 5);
+      if (leftSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: leftX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
       doc.text(leftSigner.name, leftX, sigY + 28);
       doc.setFont('helvetica', 'normal');
@@ -718,6 +738,14 @@ export default function StudentAttendanceRecapView({
       const midX = (pageWidth / 2) - 20;
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSigner.title, midX, sigY + 5);
+      if (midSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: midX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
       doc.text(midSigner.name, midX, sigY + 28);
       doc.setFont('helvetica', 'normal');
@@ -731,6 +759,11 @@ export default function StudentAttendanceRecapView({
     const dateFormattedNow = format(new Date(), 'dd MMMM yyyy', { locale: id });
     doc.text(`Cililin, ${dateFormattedNow}`, rightX, sigY);
     doc.text(rightSignerTitle, rightX, sigY + 5);
+    await drawPegawaiSignaturePdf(doc, {
+      x: rightX,
+      sigImageY,
+      pegawaiSignatureUrl: pegawaiSigUrl
+    });
     doc.setFont('helvetica', 'bold');
     doc.text(teacherName, rightX, sigY + 28);
     doc.setFont('helvetica', 'normal');
@@ -745,10 +778,10 @@ export default function StudentAttendanceRecapView({
   };
 
   // Export to PDF directly
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     try {
       setIsExporting(true);
-      const { doc, fileName } = generateStudentPDF();
+      const { doc, fileName } = await generateStudentPDF();
       doc.save(fileName);
       showToast?.(`Dokumen ${fileName} berhasil diunduh.`, 'success');
     } catch (e) {
@@ -1429,10 +1462,25 @@ export default function StudentAttendanceRecapView({
                 <div className="pt-5 sm:pt-6 flex justify-between items-start text-xs sm:text-sm gap-6">
                   {/* Left Signer */}
                   {leftSigner.enabled ? (
-                    <div className="space-y-1 text-center min-w-[200px]">
+                    <div className="space-y-1 text-center min-w-[210px]">
                       <p className="text-black">Mengetahui,</p>
                       <p className="font-medium text-black">{leftSigner.title}</p>
-                      <div className="h-16"></div>
+                      <div className="h-20 relative flex items-center justify-center my-1">
+                        {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                          <img
+                            src={effectiveOfficialSig.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                          />
+                        )}
+                        {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
+                          <img
+                            src={effectiveOfficialSig.kepalaSignatureUrl}
+                            alt="Tanda Tangan Kepala Sekolah"
+                            className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                          />
+                        )}
+                      </div>
                       <p className="font-bold underline text-black">{leftSigner.name}</p>
                       {leftSigner.nip && <p className="text-[11px] text-slate-700">{leftSigner.nip}</p>}
                     </div>
@@ -1440,10 +1488,25 @@ export default function StudentAttendanceRecapView({
 
                   {/* Mid Signer (if enabled) */}
                   {is3Signers ? (
-                    <div className="space-y-1 text-center min-w-[200px]">
+                    <div className="space-y-1 text-center min-w-[210px]">
                       <p className="text-black">Mengetahui,</p>
                       <p className="font-medium text-black">{midSigner.title}</p>
-                      <div className="h-16"></div>
+                      <div className="h-20 relative flex items-center justify-center my-1">
+                        {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                          <img
+                            src={effectiveOfficialSig.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                          />
+                        )}
+                        {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
+                          <img
+                            src={effectiveOfficialSig.kepalaSignatureUrl}
+                            alt="Tanda Tangan Kepala Sekolah"
+                            className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                          />
+                        )}
+                      </div>
                       <p className="font-bold underline text-black">{midSigner.name}</p>
                       {midSigner.nip && <p className="text-[11px] text-slate-700">{midSigner.nip}</p>}
                     </div>
@@ -1453,7 +1516,15 @@ export default function StudentAttendanceRecapView({
                   <div className="space-y-1 text-center min-w-[220px] ml-auto">
                     <p className="text-black">Cililin, {format(new Date(), 'dd MMMM yyyy', { locale: id })}</p>
                     <p className="font-medium text-black">{rightSignerTitle}</p>
-                    <div className="h-16"></div>
+                    <div className="h-20 relative flex items-center justify-center my-1">
+                      {pegawaiSigUrl && (
+                        <img
+                          src={pegawaiSigUrl}
+                          alt="Tanda Tangan Pegawai"
+                          className="max-h-24 max-w-[150px] object-contain relative z-10"
+                        />
+                      )}
+                    </div>
                     <p className="font-bold underline text-black">
                       {teacherName}
                     </p>

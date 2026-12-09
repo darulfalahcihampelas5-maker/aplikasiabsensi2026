@@ -30,9 +30,24 @@ import {
   ExternalLink,
   Lock,
   Unlock,
-  Loader2
+  Loader2,
+  FolderOpen,
+  Cloud,
+  Calendar
 } from 'lucide-react';
-import { collection, doc, getDoc, onSnapshot, query, setDoc, where, Firestore } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+  Firestore
+} from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -46,6 +61,17 @@ import {
   OperationType,
   QUOTA_EXCEEDED_SAVE_MESSAGE
 } from './firebase';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  loadOfficialSignaturesFromFirestore,
+  saveOfficialSignaturesToFirestore,
+  cachePegawaiSignature,
+  compressImageFile,
+  processSignatureImageFile,
+  getImageDimensions,
+  detectPdfImageFormat
+} from './signatureUtils';
 
 export interface IkiStudent {
   id: string;
@@ -167,6 +193,7 @@ interface IkiBulananViewProps {
     namaKepalaSekolah?: string;
     nipKepalaSekolah?: string;
     jabatanKepalaSekolah?: string;
+    pegawaiSignatureUrl?: string;
   };
   activeUserFullname?: string;
   classList?: string[];
@@ -174,6 +201,10 @@ interface IkiBulananViewProps {
   attendanceSessions?: IkiAttendanceSession[];
   activeDb?: Firestore;
   activeAuth?: Auth;
+  isAdmin?: boolean;
+  officialSignatures?: OfficialSignaturesData;
+  onOfficialSignaturesUpdated?: (updated: OfficialSignaturesData) => void;
+  onPegawaiSignatureUpdated?: (sigUrl: string) => void;
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
   onBack?: () => void;
 }
@@ -204,6 +235,38 @@ const JABATAN_OPTIONS: IkiProfileKop['jabatan'][] = [
 
 const PROFILE_STORAGE_KEY = 'kaguci_iki_profile_kop_v1';
 const DRAFT_STORAGE_KEY = 'kaguci_iki_monthly_draft_v1';
+
+const getDraftDocId = (uid: string, tahun: string, bulan: string): string => {
+  const monthIdx = Math.max(0, MONTHS_ID.indexOf(bulan));
+  const monthNum = String(monthIdx + 1).padStart(2, '0');
+  const cleanYear = /^\d{4}$/.test((tahun || '').trim())
+    ? tahun.trim()
+    : String(new Date().getFullYear());
+  return `${uid}_${cleanYear}_${monthNum}`;
+};
+
+export interface SavedIkiFirebaseDraft extends IkiMonthlyDraft {
+  id: string;
+  userId?: string;
+  updatedAt?: string;
+}
+
+const formatIndoTimestampLabel = (iso?: string): string => {
+  if (!iso) return '-';
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso;
+    return dt.toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return iso;
+  }
+};
 
 const createDefaultChecklist = (): ChecklistItem[] => [
   { id: 'chk_skbm', label: 'SKBM (Surat Keputusan Pembagian Tugas Mengajar)', checked: true, driveUrl: '' },
@@ -274,97 +337,6 @@ const getFormattedTodayIndonesian = () => {
   const month = MONTHS_ID[now.getMonth()];
   const year = now.getFullYear();
   return `${day} ${month} ${year}`;
-};
-
-const compressImageFile = (file: File, maxDimension = 900, quality = 0.78): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
-    reader.onload = () => {
-      const img = new window.Image();
-      img.onerror = () => reject(new Error('Format gambar tidak valid.'));
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let { width, height } = img;
-        if (width > maxDimension || height > maxDimension) {
-          if (width >= height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
-          } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
-          }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(reader.result as string);
-          return;
-        }
-        const isPng = file.type === 'image/png';
-        if (!isPng) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL(isPng ? 'image/png' : 'image/jpeg', quality));
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
-  });
-};
-
-const processSignatureImageFile = (file: File, maxDimension = 500): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Gagal membaca file tanda tangan.'));
-    reader.onload = () => {
-      const img = new window.Image();
-      img.onerror = () => reject(new Error('Format gambar tanda tangan tidak valid.'));
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let { width, height } = img;
-        if (width > maxDimension || height > maxDimension) {
-          if (width >= height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
-          } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
-          }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(reader.result as string);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        try {
-          const imgData = ctx.getImageData(0, 0, width, height);
-          const data = imgData.data;
-          for (let i = 0; i < data.length; i += 4) {
-            const r = data[i];
-            const g = data[i + 1];
-            const b = data[i + 2];
-            // Make light/white background pixels transparent
-            if (r > 215 && g > 215 && b > 215) {
-              data[i + 3] = 0; // alpha = 0 (transparent)
-            }
-          }
-          ctx.putImageData(imgData, 0, 0);
-        } catch {
-          // Fallback if cross-origin or getImageData restricted
-        }
-        resolve(canvas.toDataURL('image/png'));
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
-  });
 };
 
 const getTemplateByJabatan = (
@@ -450,6 +422,10 @@ export default function IkiBulananView({
   attendanceSessions = [],
   activeDb,
   activeAuth,
+  isAdmin = false,
+  officialSignatures,
+  onOfficialSignaturesUpdated,
+  onPegawaiSignatureUpdated,
   showToast,
   onBack
 }: IkiBulananViewProps) {
@@ -462,6 +438,7 @@ export default function IkiBulananView({
   const profileLockStorageKey = `kaguci_iki_profile_locked_${currentUid}`;
 
   const [profileKop, setProfileKop] = useState<IkiProfileKop>(() => {
+    const cachedOfficial = officialSignatures || getCachedOfficialSignatures();
     const base: IkiProfileKop = {
       useCustomKop: false,
       cabangDinas: 'Wilayah VI',
@@ -480,9 +457,9 @@ export default function IkiBulananView({
       jabatanAtasan: profileData?.jabatanKepalaSekolah || 'Kepala Sekolah',
       kotaTtd: 'Cililin',
       tanggalTtd: getFormattedTodayIndonesian(),
-      kepalaSignatureUrl: '',
-      pegawaiSignatureUrl: '',
-      schoolStampUrl: ''
+      kepalaSignatureUrl: cachedOfficial.kepalaSignatureUrl || '',
+      pegawaiSignatureUrl: profileData?.pegawaiSignatureUrl || '',
+      schoolStampUrl: cachedOfficial.schoolStampUrl || ''
     };
 
     try {
@@ -498,7 +475,10 @@ export default function IkiBulananView({
           nipPegawai: parsed.nipPegawai || base.nipPegawai,
           mapelTugasTambahan: parsed.mapelTugasTambahan || base.mapelTugasTambahan,
           namaAtasan: parsed.namaAtasan || base.namaAtasan,
-          nipAtasan: parsed.nipAtasan || base.nipAtasan
+          nipAtasan: parsed.nipAtasan || base.nipAtasan,
+          kepalaSignatureUrl: cachedOfficial.kepalaSignatureUrl || parsed.kepalaSignatureUrl || '',
+          schoolStampUrl: cachedOfficial.schoolStampUrl || parsed.schoolStampUrl || '',
+          pegawaiSignatureUrl: parsed.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || ''
         };
       }
     } catch {
@@ -619,6 +599,31 @@ export default function IkiBulananView({
 
   const [activeEditorTab, setActiveEditorTab] = useState<'profil' | 'laporan' | 'bukti'>('laporan');
   const [viewMode, setViewMode] = useState<'split' | 'editor' | 'preview'>('split');
+  const [previewSubMode, setPreviewSubMode] = useState<'pdf' | 'html'>('pdf');
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewFileName, setPreviewFileName] = useState<string>('Laporan_IKI_Bulanan.pdf');
+  const [previewPageCount, setPreviewPageCount] = useState<number>(1);
+  const [isGeneratingPdfPreview, setIsGeneratingPdfPreview] = useState<boolean>(false);
+  const previewPdfBlobUrlRef = useRef<string | null>(null);
+
+  const [savedFirebaseDrafts, setSavedFirebaseDrafts] = useState<SavedIkiFirebaseDraft[]>(() => {
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    try {
+      const raw = localStorage.getItem(`kaguci_iki_drafts_list_${uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore cache read failure
+    }
+    return [];
+  });
+  const [isLoadingFirebaseDrafts, setIsLoadingFirebaseDrafts] = useState<boolean>(false);
+  const [isSavingDraft, setIsSavingDraft] = useState<boolean>(false);
+  const [showSavedDraftsModal, setShowSavedDraftsModal] = useState<boolean>(false);
+  const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
+
   const [newChecklistLabel, setNewChecklistLabel] = useState('');
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [lastSavedNotice, setLastSavedNotice] = useState<string>('');
@@ -655,6 +660,11 @@ export default function IkiBulananView({
   ) => {
     if (isProfileLocked) {
       e.target.value = '';
+      return;
+    }
+    if ((field === 'kepalaSignatureUrl' || field === 'schoolStampUrl') && !isAdmin) {
+      e.target.value = '';
+      showToast?.('Tanda Tangan Kepala Sekolah dan Stempel hanya dapat diisi oleh Admin.', 'error');
       return;
     }
     const file = e.target.files?.[0];
@@ -993,6 +1003,23 @@ export default function IkiBulananView({
     draft.tahun
   ]);
 
+  // Sync official signatures & pegawai signature from parent props
+  useEffect(() => {
+    if (officialSignatures) {
+      setProfileKop((prev) => ({
+        ...prev,
+        kepalaSignatureUrl: officialSignatures.kepalaSignatureUrl || (isAdmin ? prev.kepalaSignatureUrl : ''),
+        schoolStampUrl: officialSignatures.schoolStampUrl || (isAdmin ? prev.schoolStampUrl : '')
+      }));
+    }
+  }, [officialSignatures, isAdmin]);
+
+  useEffect(() => {
+    if (profileData?.pegawaiSignatureUrl && !profileKop.pegawaiSignatureUrl) {
+      setProfileKop((prev) => ({ ...prev, pegawaiSignatureUrl: profileData.pegawaiSignatureUrl || '' }));
+    }
+  }, [profileData?.pegawaiSignatureUrl, profileKop.pegawaiSignatureUrl]);
+
   // Load Profil & Kop Instansi once from Firebase Firestore (permanent cross-device storage)
   useEffect(() => {
     const uid = activeAuth?.currentUser?.uid;
@@ -1002,10 +1029,20 @@ export default function IkiBulananView({
     const loadProfileFromFirestore = async () => {
       const docPath = `iki_profiles/${uid}`;
       try {
-        const snap = await getDoc(doc(activeDb, 'iki_profiles', uid));
+        const [snap, official] = await Promise.all([
+          getDoc(doc(activeDb, 'iki_profiles', uid)),
+          loadOfficialSignaturesFromFirestore(activeDb)
+        ]);
         if (cancelled) return;
+        if (official) {
+          onOfficialSignaturesUpdated?.(official);
+        }
         if (snap.exists()) {
           const data = snap.data();
+          const effKepala =
+            official?.kepalaSignatureUrl || (isAdmin ? String(data.kepalaSignatureUrl || '') : '');
+          const effStamp =
+            official?.schoolStampUrl || (isAdmin ? String(data.schoolStampUrl || '') : '');
           const hydrated: IkiProfileKop = {
             useCustomKop: Boolean(data.useCustomKop ?? false),
             cabangDinas: String(data.cabangDinas || 'Wilayah VI'),
@@ -1024,11 +1061,15 @@ export default function IkiBulananView({
             jabatanAtasan: String(data.jabatanAtasan || 'Kepala Sekolah'),
             kotaTtd: String(data.kotaTtd || 'Cililin'),
             tanggalTtd: String(data.tanggalTtd || getFormattedTodayIndonesian()),
-            kepalaSignatureUrl: String(data.kepalaSignatureUrl || ''),
-            pegawaiSignatureUrl: String(data.pegawaiSignatureUrl || ''),
-            schoolStampUrl: String(data.schoolStampUrl || '')
+            kepalaSignatureUrl: effKepala,
+            pegawaiSignatureUrl: String(data.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || ''),
+            schoolStampUrl: effStamp
           };
           setProfileKop(hydrated);
+          if (hydrated.pegawaiSignatureUrl) {
+            cachePegawaiSignature(uid, hydrated.pegawaiSignatureUrl);
+            onPegawaiSignatureUpdated?.(hydrated.pegawaiSignatureUrl);
+          }
           const lockedVal = data.isLocked !== undefined ? Boolean(data.isLocked) : true;
           setIsProfileLocked(lockedVal);
           setProfileCloudStatus('Tersinkronisasi dengan Firebase');
@@ -1039,6 +1080,12 @@ export default function IkiBulananView({
           } catch {
             // Ignore local cache quota issues
           }
+        } else if (official) {
+          setProfileKop((prev) => ({
+            ...prev,
+            kepalaSignatureUrl: official.kepalaSignatureUrl || prev.kepalaSignatureUrl || '',
+            schoolStampUrl: official.schoolStampUrl || prev.schoolStampUrl || ''
+          }));
         }
       } catch (err) {
         if (isQuotaError(err)) {
@@ -1057,7 +1104,8 @@ export default function IkiBulananView({
     return () => {
       cancelled = true;
     };
-  }, [activeDb, activeAuth]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDb, activeAuth, isAdmin]);
 
   // Persist Profil & Kop Instansi to LocalStorage cache
   useEffect(() => {
@@ -1077,9 +1125,14 @@ export default function IkiBulananView({
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profileKop));
       localStorage.setItem(profileStorageKey, JSON.stringify(profileKop));
       localStorage.setItem(profileLockStorageKey, 'true');
+      if (uid) {
+        cachePegawaiSignature(uid, profileKop.pegawaiSignatureUrl || '');
+      }
     } catch {
       // Ignore localStorage limits
     }
+
+    onPegawaiSignatureUpdated?.(profileKop.pegawaiSignatureUrl || '');
 
     if (!activeDb || !uid) {
       setIsProfileLocked(true);
@@ -1118,17 +1171,37 @@ export default function IkiBulananView({
       jabatanAtasan: String(profileKop.jabatanAtasan || ''),
       kotaTtd: String(profileKop.kotaTtd || ''),
       tanggalTtd: String(profileKop.tanggalTtd || ''),
-      kepalaSignatureUrl: String(profileKop.kepalaSignatureUrl || ''),
+      kepalaSignatureUrl: isAdmin ? String(profileKop.kepalaSignatureUrl || '') : '',
       pegawaiSignatureUrl: String(profileKop.pegawaiSignatureUrl || ''),
-      schoolStampUrl: String(profileKop.schoolStampUrl || ''),
+      schoolStampUrl: isAdmin ? String(profileKop.schoolStampUrl || '') : '',
       isLocked: true,
       userId: uid,
       updatedAt: new Date().toISOString()
     };
 
     try {
+      const saveTasks: Promise<unknown>[] = [
+        setDoc(doc(activeDb, 'iki_profiles', uid), payload),
+        setDoc(
+          doc(activeDb, 'users', uid),
+          { pegawaiSignatureUrl: payload.pegawaiSignatureUrl },
+          { merge: true }
+        ).catch(() => {})
+      ];
+
+      if (isAdmin) {
+        const officialPayload: OfficialSignaturesData = {
+          kepalaSignatureUrl: String(profileKop.kepalaSignatureUrl || ''),
+          schoolStampUrl: String(profileKop.schoolStampUrl || ''),
+          updatedBy: uid,
+          updatedAt: new Date().toISOString()
+        };
+        onOfficialSignaturesUpdated?.(officialPayload);
+        saveTasks.push(saveOfficialSignaturesToFirestore(activeDb, uid, officialPayload));
+      }
+
       const result = await Promise.race([
-        setDoc(doc(activeDb, 'iki_profiles', uid), payload).then(() => 'ok' as const),
+        Promise.all(saveTasks).then(() => 'ok' as const),
         new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
       ]);
 
@@ -1140,7 +1213,7 @@ export default function IkiBulananView({
       } else {
         setProfileCloudStatus('Tersimpan permanen di Firebase');
         showToast?.(
-          'Profil & Kop Instansi berhasil disimpan secara permanen di Firebase dan dikunci!',
+          'Profil, Kop & Tanda Tangan berhasil disimpan secara permanen di Firebase dan dikunci!',
           'success'
         );
       }
@@ -1173,10 +1246,12 @@ export default function IkiBulananView({
     showToast?.('Mode Edit aktif. Silakan ubah data Profil & Kop lalu klik Simpan.', 'info');
   };
 
-  // Auto-persist monthly draft to LocalStorage
+  // Auto-persist monthly draft to LocalStorage cache
   useEffect(() => {
+    const uid = activeAuth?.currentUser?.uid || 'guest';
     try {
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+      localStorage.setItem(`kaguci_iki_draft_active_${uid}`, JSON.stringify(draft));
       setStorageWarning('');
     } catch (e) {
       console.warn('Gagal menyimpan draft IKI ke LocalStorage:', e);
@@ -1184,7 +1259,98 @@ export default function IkiBulananView({
         'Kapasitas penyimpanan browser hampir penuh. Kurangi ukuran/jumlah file lampiran atau foto agar perubahan tetap tersimpan.'
       );
     }
-  }, [draft]);
+  }, [draft, activeAuth]);
+
+  // Load permanently saved drafts from Firebase Firestore
+  const fetchSavedDraftsFromFirebase = async (autoHydrateIfFresh = false) => {
+    const uid = activeAuth?.currentUser?.uid;
+    if (!activeDb || !uid || isFirestoreQuotaBlocked()) return;
+
+    setIsLoadingFirebaseDrafts(true);
+    try {
+      const q = query(collection(activeDb, 'iki_drafts'), where('userId', '==', uid), limit(50));
+      const snap = await getDocs(q);
+      const list: SavedIkiFirebaseDraft[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as Omit<SavedIkiFirebaseDraft, 'id'>;
+        list.push({
+          id: docSnap.id,
+          userId: data.userId,
+          bulan: data.bulan || MONTHS_ID[new Date().getMonth()],
+          tahun: data.tahun || String(new Date().getFullYear()),
+          gradeScope: data.gradeScope || 'auto',
+          rhkRows: Array.isArray(data.rhkRows) ? data.rhkRows : [],
+          uraianKegiatan: String(data.uraianKegiatan || ''),
+          kendala: String(data.kendala || ''),
+          solusi: String(data.solusi || ''),
+          photos: Array.isArray(data.photos) ? data.photos : [],
+          modulAjarFiles: Array.isArray(data.modulAjarFiles) ? data.modulAjarFiles : [],
+          skbmFiles: Array.isArray(data.skbmFiles) ? data.skbmFiles : [],
+          checklist:
+            Array.isArray(data.checklist) && data.checklist.length > 0
+              ? data.checklist
+              : createDefaultChecklist(),
+          savedAt: data.savedAt || '',
+          updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : ''
+        });
+      });
+
+      list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      setSavedFirebaseDrafts(list);
+      try {
+        localStorage.setItem(`kaguci_iki_drafts_list_${uid}`, JSON.stringify(list));
+      } catch {
+        // Ignore localStorage quota error
+      }
+
+      if (autoHydrateIfFresh && list.length > 0) {
+        setDraft((prev) => {
+          const hasLocalManualEdits =
+            Boolean(prev.savedAt) ||
+            prev.uraianKegiatan.trim() !== '' ||
+            prev.kendala.trim() !== '' ||
+            prev.solusi.trim() !== '' ||
+            prev.rhkRows.some((r) => Boolean(r.driveUrl?.trim()));
+          if (hasLocalManualEdits) return prev;
+
+          const currentPeriodId = getDraftDocId(uid, prev.tahun, prev.bulan);
+          const matched = list.find((d) => d.id === currentPeriodId) || list[0];
+          if (!matched) return prev;
+
+          setLastSavedNotice(
+            `Draft ${matched.bulan} ${matched.tahun} dimuat dari Firebase (${matched.savedAt || formatIndoTimestampLabel(matched.updatedAt)})`
+          );
+          return {
+            bulan: matched.bulan,
+            tahun: matched.tahun,
+            gradeScope: matched.gradeScope,
+            rhkRows: matched.rhkRows,
+            uraianKegiatan: matched.uraianKegiatan,
+            kendala: matched.kendala,
+            solusi: matched.solusi,
+            photos: matched.photos,
+            modulAjarFiles: matched.modulAjarFiles,
+            skbmFiles: matched.skbmFiles,
+            checklist: matched.checklist,
+            savedAt: matched.savedAt
+          };
+        });
+      }
+    } catch (err) {
+      if (isQuotaError(err)) {
+        markFirestoreQuotaBlocked(true);
+      } else {
+        console.warn('Gagal memuat daftar draft IKI dari Firebase:', err);
+      }
+    } finally {
+      setIsLoadingFirebaseDrafts(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchSavedDraftsFromFirebase(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDb, activeAuth?.currentUser?.uid]);
 
   // Manual sync button: restore & update all 4 canonical rows while preserving Drive links & custom rows
   const handleSyncAppDataToMatrix = () => {
@@ -1406,28 +1572,185 @@ export default function IkiBulananView({
     }));
   };
 
-  // Handler: Simpan Draft manually
-  const handleSaveDraft = () => {
-    const timestamp = new Date().toLocaleTimeString('id-ID', {
+  // Handler: Simpan Draft secara permanen ke Firebase Firestore (+ cache lokal)
+  const handleSaveDraft = async () => {
+    const uid = activeAuth?.currentUser?.uid;
+    const nowIso = new Date().toISOString();
+    const savedAtLabel = `${new Date().toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric'
+    })}, ${new Date().toLocaleTimeString('id-ID', {
       hour: '2-digit',
       minute: '2-digit'
-    });
-    const updatedDraft = { ...draft, savedAt: timestamp };
+    })} WIB`;
+    const updatedDraft: IkiMonthlyDraft = { ...draft, savedAt: savedAtLabel };
+
     try {
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profileKop));
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(updatedDraft));
+      if (uid) {
+        localStorage.setItem(`kaguci_iki_draft_active_${uid}`, JSON.stringify(updatedDraft));
+      }
       setDraft(updatedDraft);
-      setLastSavedNotice(`Draft tersimpan pukul ${timestamp} WIB`);
       setStorageWarning('');
+    } catch {
+      setStorageWarning(
+        'Kapasitas penyimpanan lokal penuh. Mengutamakan penyimpanan permanen ke Firebase.'
+      );
+    }
+
+    if (!activeDb || !uid) {
+      setLastSavedNotice(`Draft tersimpan di perangkat (${savedAtLabel})`);
       showToast?.(
-        `Draft Laporan IKI Bulan ${draft.bulan} ${draft.tahun} berhasil disimpan di browser!`,
+        `Draft Laporan IKI Bulan ${draft.bulan} ${draft.tahun} tersimpan di browser.`,
         'success'
       );
-    } catch {
+      return;
+    }
+
+    if (isFirestoreQuotaBlocked()) {
+      setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · kuota cloud penuh`);
+      notifyQuotaExceeded({ path: `iki_drafts/${getDraftDocId(uid, draft.tahun, draft.bulan)}` });
+      showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+      return;
+    }
+
+    const draftDocId = getDraftDocId(uid, draft.tahun, draft.bulan);
+    const cloudPayload = {
+      userId: uid,
+      bulan: MONTHS_ID.includes(draft.bulan) ? draft.bulan : MONTHS_ID[new Date().getMonth()],
+      tahun: /^\d{4}$/.test((draft.tahun || '').trim())
+        ? draft.tahun.trim()
+        : String(new Date().getFullYear()),
+      gradeScope: (['auto', 'month', 'all'] as const).includes(draft.gradeScope)
+        ? draft.gradeScope
+        : 'auto',
+      rhkRows: draft.rhkRows.slice(0, 100),
+      uraianKegiatan: (draft.uraianKegiatan || '').slice(0, 20000),
+      kendala: (draft.kendala || '').slice(0, 20000),
+      solusi: (draft.solusi || '').slice(0, 20000),
+      photos: (draft.photos || []).slice(0, 30),
+      modulAjarFiles: (draft.modulAjarFiles || []).slice(0, 20),
+      skbmFiles: (draft.skbmFiles || []).slice(0, 20),
+      checklist: (draft.checklist || []).slice(0, 50),
+      savedAt: savedAtLabel,
+      updatedAt: nowIso
+    };
+
+    const payloadByteSize = new Blob([JSON.stringify(cloudPayload)]).size;
+    if (payloadByteSize > 940000) {
       showToast?.(
-        'Gagal menyimpan draft karena kapasitas penyimpanan penuh. Kurangi ukuran file atau jumlah foto.',
+        'Ukuran total foto/file lampiran pada draft melebihi batas dokumen cloud (940 KB). Gunakan link Google Drive untuk file besar agar draft tersimpan permanen di Firebase.',
         'error'
       );
+      return;
+    }
+
+    setIsSavingDraft(true);
+    try {
+      const saveResult = await Promise.race([
+        setDoc(doc(activeDb, 'iki_drafts', draftDocId), cloudPayload).then(() => 'ok' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
+      ]);
+
+      if (saveResult === 'timeout') {
+        notifyQuotaExceeded({ path: `iki_drafts/${draftDocId}`, reason: 'timeout' });
+        setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · koneksi cloud lambat`);
+        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+      } else {
+        const nextEntry: SavedIkiFirebaseDraft = {
+          ...cloudPayload,
+          id: draftDocId
+        };
+        setSavedFirebaseDrafts((prev) => {
+          const updatedList = [nextEntry, ...prev.filter((d) => d.id !== draftDocId)].sort(
+            (a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')
+          );
+          try {
+            localStorage.setItem(`kaguci_iki_drafts_list_${uid}`, JSON.stringify(updatedList));
+          } catch {
+            // Ignore local cache quota error
+          }
+          return updatedList;
+        });
+        setLastSavedNotice(`Tersimpan permanen di Firebase (${savedAtLabel})`);
+        showToast?.(
+          `Draft Laporan IKI Bulan ${cloudPayload.bulan} ${cloudPayload.tahun} berhasil disimpan permanen di Firebase!`,
+          'success'
+        );
+      }
+    } catch (err) {
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: `iki_drafts/${draftDocId}` });
+        setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · kuota cloud penuh`);
+        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+      } else {
+        showToast?.('Gagal menyimpan draft ke Firebase. Periksa koneksi atau izin akun.', 'error');
+        handleFirestoreError(err, OperationType.WRITE, `iki_drafts/${draftDocId}`);
+      }
+    } finally {
+      setIsSavingDraft(false);
+    }
+  };
+
+  // Handler: Ambil & Edit Draft Tersimpan dari Firebase
+  const handleLoadDraftFromFirebase = (saved: SavedIkiFirebaseDraft) => {
+    setDraft({
+      bulan: saved.bulan,
+      tahun: saved.tahun,
+      gradeScope: saved.gradeScope || 'auto',
+      rhkRows: Array.isArray(saved.rhkRows) ? saved.rhkRows : [],
+      uraianKegiatan: saved.uraianKegiatan || '',
+      kendala: saved.kendala || '',
+      solusi: saved.solusi || '',
+      photos: Array.isArray(saved.photos) ? saved.photos : [],
+      modulAjarFiles: Array.isArray(saved.modulAjarFiles) ? saved.modulAjarFiles : [],
+      skbmFiles: Array.isArray(saved.skbmFiles) ? saved.skbmFiles : [],
+      checklist:
+        Array.isArray(saved.checklist) && saved.checklist.length > 0
+          ? saved.checklist
+          : createDefaultChecklist(),
+      savedAt: saved.savedAt || ''
+    });
+    setLastSavedNotice(
+      `Draft ${saved.bulan} ${saved.tahun} dibuka dari Firebase (${saved.savedAt || formatIndoTimestampLabel(saved.updatedAt)})`
+    );
+    setShowSavedDraftsModal(false);
+    setActiveEditorTab('laporan');
+    showToast?.(
+      `Draft Laporan IKI Bulan ${saved.bulan} ${saved.tahun} berhasil dimuat. Silakan edit dan simpan kembali kapan saja.`,
+      'success'
+    );
+  };
+
+  // Handler: Hapus Draft dari Firebase
+  const handleDeleteDraftFromFirebase = async (draftId: string, label: string) => {
+    const uid = activeAuth?.currentUser?.uid;
+    if (!activeDb || !uid) return;
+    setDeletingDraftId(draftId);
+    try {
+      await deleteDoc(doc(activeDb, 'iki_drafts', draftId));
+      setSavedFirebaseDrafts((prev) => {
+        const updatedList = prev.filter((d) => d.id !== draftId);
+        try {
+          localStorage.setItem(`kaguci_iki_drafts_list_${uid}`, JSON.stringify(updatedList));
+        } catch {
+          // Ignore
+        }
+        return updatedList;
+      });
+      showToast?.(`Draft ${label} berhasil dihapus dari Firebase.`, 'info');
+    } catch (err) {
+      if (isQuotaError(err)) {
+        notifyQuotaExceeded({ path: `iki_drafts/${draftId}` });
+        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+      } else {
+        showToast?.('Gagal menghapus draft dari Firebase.', 'error');
+        handleFirestoreError(err, OperationType.DELETE, `iki_drafts/${draftId}`);
+      }
+    } finally {
+      setDeletingDraftId(null);
     }
   };
 
@@ -1461,665 +1784,799 @@ export default function IkiBulananView({
     );
   };
 
-  // Helper: Resolve image dimensions so PDF logos & documentation photos keep natural aspect ratio
-  const getImageDimensions = (dataUrl: string): Promise<{ width: number; height: number }> =>
-    new Promise((resolve) => {
-      const img = new window.Image();
-      img.onload = () => {
-        resolve({
-          width: img.naturalWidth || img.width || 100,
-          height: img.naturalHeight || img.height || 100
-        });
-      };
-      img.onerror = () => resolve({ width: 100, height: 100 });
-      img.src = dataUrl;
+  const checkedAttachments = useMemo(
+    () => draft.checklist.filter((c) => c.checked),
+    [draft.checklist]
+  );
+
+  const totalDriveLinksCount = useMemo(() => {
+    const rowCount = draft.rhkRows.reduce((sum, row) => sum + getRowDriveLinks(row).length, 0);
+    const chkCount = draft.checklist.filter((c) => (c.driveUrl || '').trim() !== '').length;
+    return rowCount + chkCount;
+  }, [draft.rhkRows, draft.checklist]);
+
+  // Image attachments (preserved only if legacy uploaded photos exist in older drafts)
+  const imageDocsForAttachmentPage = useMemo(() => {
+    const items: { id: string; dataUrl: string; caption: string }[] = [];
+    draft.photos.forEach((p, idx) => {
+      items.push({
+        id: p.id,
+        dataUrl: p.dataUrl,
+        caption: `Gambar ${idx + 1}. ${p.caption || 'Dokumentasi Kegiatan'}`
+      });
+    });
+    return items;
+  }, [draft.photos]);
+
+  // Helper strict text wrapper so long URLs/tokens never overflow A4 width in jsPDF or autoTable
+  const wrapTextStrictly = (pdfDoc: jsPDF, text: string, maxW: number): string[] => {
+    const rawLines = (text || '').split('\n');
+    const result: string[] = [];
+    rawLines.forEach((raw) => {
+      const firstPass = pdfDoc.splitTextToSize(raw || ' ', maxW) as string[];
+      firstPass.forEach((segment) => {
+        if (pdfDoc.getTextWidth(segment) <= maxW + 0.2) {
+          result.push(segment);
+        } else {
+          let buf = '';
+          for (const ch of segment) {
+            const candidate = buf + ch;
+            if (pdfDoc.getTextWidth(candidate) > maxW && buf.length > 0) {
+              result.push(buf);
+              buf = ch;
+            } else {
+              buf = candidate;
+            }
+          }
+          if (buf) result.push(buf);
+        }
+      });
+    });
+    return result.length > 0 ? result : [''];
+  };
+
+  // Single source of truth: build actual A4 PDF document for live Preview, Print, and Download
+  const buildIkiPdfDocument = async (): Promise<{
+    doc: jsPDF;
+    fileName: string;
+    pageCount: number;
+  }> => {
+    const doc = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: 'a4'
     });
 
-  const detectPdfImageFormat = (dataUrl: string): 'PNG' | 'JPEG' => {
-    if (dataUrl.startsWith('data:image/png')) return 'PNG';
-    return 'JPEG';
+    const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
+    const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
+    const marginX = 16;
+    const marginBottom = 18;
+    const contentWidth = pageWidth - marginX * 2; // 178mm
+    let cursorY = 12;
+
+    const ensurePageSpace = (neededMm: number) => {
+      if (cursorY + neededMm > pageHeight - marginBottom) {
+        doc.addPage();
+        cursorY = 16;
+      }
+    };
+
+    // 1. KOP SURAT
+    if (!profileKop.useCustomKop) {
+      try {
+        const kopHeight = contentWidth * (341 / 1450);
+        doc.addImage(kopSuratBase64, 'PNG', marginX, cursorY, contentWidth, kopHeight);
+        cursorY += kopHeight + 5;
+      } catch {
+        cursorY += 4;
+      }
+    } else {
+      const kopStartY = cursorY;
+      const logoBoxSize = 18;
+      if (profileKop.logoPemprov) {
+        try {
+          const dims = await getImageDimensions(profileKop.logoPemprov);
+          const scale = Math.min(logoBoxSize / dims.width, logoBoxSize / dims.height);
+          const drawW = dims.width * scale;
+          const drawH = dims.height * scale;
+          doc.addImage(
+            profileKop.logoPemprov,
+            detectPdfImageFormat(profileKop.logoPemprov),
+            marginX + (logoBoxSize - drawW) / 2,
+            kopStartY + (logoBoxSize - drawH) / 2,
+            drawW,
+            drawH
+          );
+        } catch {
+          // Skip invalid logo
+        }
+      }
+      if (profileKop.logoSekolah) {
+        try {
+          const dims = await getImageDimensions(profileKop.logoSekolah);
+          const scale = Math.min(logoBoxSize / dims.width, logoBoxSize / dims.height);
+          const drawW = dims.width * scale;
+          const drawH = dims.height * scale;
+          doc.addImage(
+            profileKop.logoSekolah,
+            detectPdfImageFormat(profileKop.logoSekolah),
+            pageWidth - marginX - logoBoxSize + (logoBoxSize - drawW) / 2,
+            kopStartY + (logoBoxSize - drawH) / 2,
+            drawW,
+            drawH
+          );
+        } catch {
+          // Skip invalid logo
+        }
+      }
+
+      const textCenterX = pageWidth / 2;
+      const textMaxW = contentWidth - 42;
+      doc.setFont('times', 'bold');
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(10.5);
+      doc.text('PEMERINTAH DAERAH PROVINSI JAWA BARAT', textCenterX, kopStartY + 3.5, {
+        align: 'center'
+      });
+      doc.text('DINAS PENDIDIKAN', textCenterX, kopStartY + 8, { align: 'center' });
+      const cabangText = `CABANG DINAS PENDIDIKAN ${(profileKop.cabangDinas || 'WILAYAH VI').toUpperCase()}`;
+      const cabangLines = wrapTextStrictly(doc, cabangText, textMaxW);
+      let kopTextY = kopStartY + 12.5;
+      cabangLines.forEach((cl) => {
+        doc.text(cl, textCenterX, kopTextY, { align: 'center' });
+        kopTextY += 4.3;
+      });
+
+      doc.setFontSize(12);
+      const schoolLines = wrapTextStrictly(
+        doc,
+        (profileKop.namaSekolah || 'NAMA UNIT KERJA / SEKOLAH').toUpperCase(),
+        textMaxW
+      );
+      schoolLines.forEach((sl) => {
+        doc.text(sl, textCenterX, kopTextY + 0.5, { align: 'center' });
+        kopTextY += 4.6;
+      });
+
+      doc.setFont('times', 'normal');
+      doc.setFontSize(8.5);
+      const addrLines = wrapTextStrictly(doc, profileKop.alamatSekolah || '-', textMaxW);
+      let addrY = kopTextY + 0.5;
+      addrLines.forEach((line) => {
+        doc.text(line, textCenterX, addrY, { align: 'center' });
+        addrY += 3.6;
+      });
+      if (profileKop.kontakSekolah) {
+        const kontakLines = wrapTextStrictly(doc, profileKop.kontakSekolah, textMaxW);
+        kontakLines.forEach((kl) => {
+          doc.text(kl, textCenterX, addrY, { align: 'center' });
+          addrY += 3.6;
+        });
+      }
+      const lineY = Math.max(kopStartY + 25, addrY + 1);
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.8);
+      doc.line(marginX, lineY, pageWidth - marginX, lineY);
+      doc.setLineWidth(0.25);
+      doc.line(marginX, lineY + 1.2, pageWidth - marginX, lineY + 1.2);
+      cursorY = lineY + 6;
+    }
+
+    // 2. JUDUL LAPORAN
+    doc.setFont('times', 'bold');
+    doc.setTextColor(0, 0, 0);
+    doc.setFontSize(11.5);
+    const reportTitle = 'LAPORAN CAPAIAN INDIKATOR KINERJA INDIVIDU (IKI) BULANAN';
+    doc.text(reportTitle, pageWidth / 2, cursorY, { align: 'center' });
+    const titleWidth = doc.getTextWidth(reportTitle);
+    doc.setLineWidth(0.35);
+    doc.line(
+      pageWidth / 2 - titleWidth / 2,
+      cursorY + 1,
+      pageWidth / 2 + titleWidth / 2,
+      cursorY + 1
+    );
+    cursorY += 5.5;
+    doc.setFontSize(10.5);
+    doc.text(
+      `PERIODE: BULAN ${draft.bulan.toUpperCase()} TAHUN ${draft.tahun}`,
+      pageWidth / 2,
+      cursorY,
+      { align: 'center' }
+    );
+    cursorY += 7;
+
+    // 3. IDENTITAS PEGAWAI ASN
+    doc.setFont('times', 'bold');
+    doc.setFontSize(10);
+    doc.text('I. IDENTITAS PEGAWAI ASN', marginX, cursorY);
+    cursorY += 2.5;
+
+    const identityRows = [
+      [
+        'Nama Lengkap & Gelar',
+        profileKop.namaPegawai || '................................................'
+      ],
+      ['NIP / NI PPPK', profileKop.nipPegawai || '................................................'],
+      ['Pangkat / Golongan', profileKop.pangkatGolongan || '-'],
+      ['Jabatan', profileKop.jabatan],
+      ['Mata Pelajaran / Tugas Tambahan', profileKop.mapelTugasTambahan || '-'],
+      [
+        'Unit Kerja',
+        `${profileKop.namaSekolah || '-'} (Cabang Dinas Pendidikan ${
+          profileKop.cabangDinas || 'Wilayah VI'
+        })`
+      ]
+    ];
+
+    autoTable(doc, {
+      startY: cursorY,
+      margin: { left: marginX, right: marginX },
+      tableWidth: contentWidth,
+      body: identityRows,
+      theme: 'grid',
+      styles: {
+        font: 'times',
+        fontSize: 9.5,
+        cellPadding: { top: 1.8, right: 2.5, bottom: 1.8, left: 2.5 },
+        lineColor: [0, 0, 0],
+        lineWidth: 0.2,
+        textColor: [0, 0, 0],
+        valign: 'middle',
+        overflow: 'linebreak'
+      },
+      columnStyles: {
+        0: { cellWidth: 60, fontStyle: 'bold', fillColor: [248, 250, 252] },
+        1: { cellWidth: contentWidth - 60 }
+      },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      didParseCell: (data: any) => {
+        if (data.row.index === 0 && data.column.index === 1) {
+          data.cell.styles.fontStyle = 'bold';
+        }
+      }
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 35) + 6;
+
+    // 4. MATRIKS CAPAIAN RHK & IKI BULANAN (Strictly constrained to 178mm A4 contentWidth)
+    ensurePageSpace(25);
+    doc.setFont('times', 'bold');
+    doc.setFontSize(10);
+    doc.text('II. MATRIKS CAPAIAN RENCANA HASIL KERJA (RHK) & IKI BULANAN', marginX, cursorY);
+    cursorY += 2.5;
+
+    doc.setFont('times', 'normal');
+    doc.setFontSize(8.8);
+    const rhkTableBody = draft.rhkRows.map((row, idx) => [
+      String(idx + 1),
+      wrapTextStrictly(doc, row.rhk || '-', 45).join('\n'),
+      wrapTextStrictly(doc, row.iki || '-', 51).join('\n'),
+      row.satuan,
+      String(row.target === '' ? 0 : row.target),
+      String(row.realisasi === '' ? 0 : row.realisasi),
+      `${getRowPercentage(row)}%`
+    ]);
+
+    autoTable(doc, {
+      startY: cursorY,
+      margin: { left: marginX, right: marginX },
+      tableWidth: contentWidth,
+      rowPageBreak: 'avoid',
+      head: [
+        [
+          'No',
+          'Rencana Hasil Kerja (RHK)',
+          'Indikator Kinerja Individu (IKI)',
+          'Satuan',
+          'Target',
+          'Realisasi',
+          'Capaian'
+        ]
+      ],
+      body: [
+        ...rhkTableBody,
+        [
+          {
+            content: `Rata-Rata Capaian Kinerja Bulan ${draft.bulan} ${draft.tahun}`,
+            colSpan: 6,
+            styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249] }
+          },
+          {
+            content: `${averageCapaian}%`,
+            styles: { halign: 'center', fontStyle: 'bold', fillColor: [241, 245, 249] }
+          }
+        ]
+      ],
+      theme: 'grid',
+      headStyles: {
+        font: 'times',
+        fontSize: 8.6,
+        fontStyle: 'bold',
+        fillColor: [226, 232, 240],
+        textColor: [0, 0, 0],
+        lineColor: [0, 0, 0],
+        lineWidth: 0.2,
+        halign: 'center',
+        valign: 'middle',
+        cellPadding: 1.8,
+        overflow: 'linebreak'
+      },
+      styles: {
+        font: 'times',
+        fontSize: 8.6,
+        cellPadding: { top: 1.8, right: 1.8, bottom: 1.8, left: 1.8 },
+        lineColor: [0, 0, 0],
+        lineWidth: 0.2,
+        textColor: [0, 0, 0],
+        valign: 'top',
+        overflow: 'linebreak'
+      },
+      columnStyles: {
+        0: { cellWidth: 9, halign: 'center' },
+        1: { cellWidth: 49 },
+        2: { cellWidth: 55 },
+        3: { cellWidth: 18, halign: 'center' },
+        4: { cellWidth: 14, halign: 'center' },
+        5: { cellWidth: 16, halign: 'center' },
+        6: { cellWidth: 17, halign: 'center', fontStyle: 'bold' }
+      }
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 50) + 6;
+
+    // 5. LAPORAN PELAKSANAAN TUGAS
+    ensurePageSpace(20);
+    doc.setFont('times', 'bold');
+    doc.setFontSize(10);
+    doc.text('III. LAPORAN PELAKSANAAN TUGAS', marginX, cursorY);
+    cursorY += 5;
+
+    const narrativeSections = [
+      {
+        heading: 'A. Uraian Pelaksanaan Kegiatan:',
+        body:
+          draft.uraianKegiatan.trim() ||
+          '- Belum ada uraian pelaksanaan kegiatan yang diisi.'
+      },
+      {
+        heading: 'B. Kendala yang Dihadapi:',
+        body:
+          draft.kendala.trim() || '- Tidak ada kendala berarti selama pelaksanaan kegiatan.'
+      },
+      {
+        heading: 'C. Solusi / Tindak Lanjut:',
+        body:
+          draft.solusi.trim() || '- Melanjutkan program kerja dan evaluasi secara berkala.'
+      }
+    ];
+
+    narrativeSections.forEach((sec) => {
+      ensurePageSpace(12);
+      doc.setFont('times', 'bold');
+      doc.setFontSize(9.5);
+      doc.text(sec.heading, marginX + 2, cursorY);
+      cursorY += 4.2;
+
+      doc.setFont('times', 'normal');
+      doc.setFontSize(9.5);
+      const wrappedLines = wrapTextStrictly(doc, sec.body, contentWidth - 4);
+      wrappedLines.forEach((line) => {
+        ensurePageSpace(5);
+        doc.text(line, marginX + 2, cursorY);
+        cursorY += 4.1;
+      });
+      cursorY += 2;
+    });
+
+    // 6. DAFTAR LAMPIRAN BUKTI DUKUNG PER INDIKATOR (Link Google Drive Bisa Diklik di PDF)
+    const drawClickableDriveUrl = (
+      labelText: string,
+      rawUrl: string,
+      startX: number,
+      maxW: number
+    ) => {
+      const cleanUrl = normalizeDriveUrl(rawUrl);
+      if (!cleanUrl) return;
+      const cleanLabel = labelText.trim();
+      if (cleanLabel) {
+        doc.setFont('times', 'normal');
+        doc.setFontSize(8.8);
+        doc.setTextColor(51, 65, 85);
+        const lblLines = wrapTextStrictly(doc, `${cleanLabel}:`, maxW);
+        lblLines.forEach((ll) => {
+          ensurePageSpace(4.5);
+          doc.text(ll, startX, cursorY);
+          cursorY += 3.8;
+        });
+      }
+      doc.setFont('times', 'normal');
+      doc.setFontSize(8.8);
+      doc.setTextColor(29, 78, 216);
+      const urlLines = wrapTextStrictly(doc, cleanUrl, maxW);
+      urlLines.forEach((uLine) => {
+        ensurePageSpace(4.5);
+        doc.textWithLink(uLine, startX, cursorY, { url: cleanUrl });
+        const linkW = Math.min(maxW, doc.getTextWidth(uLine));
+        doc.setDrawColor(29, 78, 216);
+        doc.setLineWidth(0.2);
+        doc.line(startX, cursorY + 0.6, startX + linkW, cursorY + 0.6);
+        cursorY += 4.1;
+      });
+      doc.setTextColor(0, 0, 0);
+      doc.setDrawColor(0, 0, 0);
+    };
+
+    ensurePageSpace(18);
+    cursorY += 1.5;
+    doc.setFont('times', 'bold');
+    doc.setFontSize(10);
+    doc.text('IV. DAFTAR LAMPIRAN BUKTI DUKUNG', marginX, cursorY);
+    cursorY += 5;
+
+    // A. Bukti Lampiran per Indikator (Link Google Drive)
+    doc.setFont('times', 'bold');
+    doc.setFontSize(9.5);
+    doc.text('A. Bukti Lampiran per Indikator (Tautan Google Drive):', marginX + 2, cursorY);
+    cursorY += 4.5;
+
+    draft.rhkRows.forEach((row, idx) => {
+      const indicatorTitle = `${idx + 1}. ${row.rhk || `Indikator #${idx + 1}`}`;
+      doc.setFont('times', 'bold');
+      doc.setFontSize(9.2);
+      doc.setTextColor(0, 0, 0);
+      const titleLines = wrapTextStrictly(doc, indicatorTitle, contentWidth - 6);
+      titleLines.forEach((tl) => {
+        ensurePageSpace(5);
+        doc.text(tl, marginX + 3, cursorY);
+        cursorY += 4;
+      });
+
+      const rowLinks = getRowDriveLinks(row);
+      if (rowLinks.length === 0) {
+        ensurePageSpace(4.5);
+        doc.setFont('times', 'italic');
+        doc.setFontSize(8.8);
+        doc.setTextColor(100, 116, 139);
+        doc.text('- Belum ada link Google Drive yang dilampirkan.', marginX + 7, cursorY);
+        cursorY += 4.2;
+        doc.setTextColor(0, 0, 0);
+      } else {
+        rowLinks.forEach((lnk) => {
+          drawClickableDriveUrl(lnk.label, lnk.url, marginX + 7, contentWidth - 10);
+        });
+      }
+      cursorY += 1;
+    });
+
+    // B. Daftar Checklist Dokumen Pendukung
+    if (checkedAttachments.length > 0) {
+      ensurePageSpace(10);
+      cursorY += 1.5;
+      doc.setFont('times', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(0, 0, 0);
+      doc.text('B. Dokumen Pendukung Terlampir:', marginX + 2, cursorY);
+      cursorY += 4.5;
+
+      checkedAttachments.forEach((item) => {
+        const lower = item.label.toLowerCase();
+        let detailSuffix = '';
+        if (lower.includes('daftar hadir')) {
+          detailSuffix = ` (Data Presensi Aplikasi: ${appMetrics.monthlySessionsCount} sesi, kehadiran ${appMetrics.attendanceRate}%)`;
+        } else if (lower.includes('daftar nilai')) {
+          detailSuffix = ` (Data Input Nilai Aplikasi: ${appMetrics.assignmentsCount} penilaian, rata-rata ${appMetrics.avgGradeScore})`;
+        }
+        const fullText = `•  ${item.label}${detailSuffix}`;
+        doc.setFont('times', 'normal');
+        doc.setFontSize(9.2);
+        doc.setTextColor(0, 0, 0);
+        const lines = wrapTextStrictly(doc, fullText, contentWidth - 6);
+        lines.forEach((line) => {
+          ensurePageSpace(4.5);
+          doc.text(line, marginX + 3, cursorY);
+          cursorY += 4.1;
+        });
+        if (item.driveUrl && item.driveUrl.trim() !== '') {
+          drawClickableDriveUrl('Link Drive', item.driveUrl, marginX + 7, contentWidth - 10);
+        }
+      });
+    }
+
+    // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi di dalam margin A4 kanan-kiri)
+    cursorY += 6;
+    ensurePageSpace(50);
+
+    const sigBoxWidth = 68; // Lebar kotak tanda tangan sama persis kiri & kanan
+    const leftSigX = marginX + 12; // 28mm (menyisakan ruang 12mm agar stempel -6mm tetap di dalam A4)
+    const rightSigX = pageWidth - marginX - sigBoxWidth; // 126mm (persis sejajar margin kanan 194mm)
+
+    doc.setFont('times', 'bold');
+    doc.setFontSize(9.8);
+    const leftTitleLines = wrapTextStrictly(
+      doc,
+      profileKop.jabatanAtasan || 'Kepala Sekolah',
+      sigBoxWidth
+    );
+    const rightTitleLines = wrapTextStrictly(doc, 'Pegawai yang Melaporkan,', sigBoxWidth);
+    const maxTitleLines = Math.max(leftTitleLines.length, rightTitleLines.length, 1);
+
+    doc.setFont('times', 'normal');
+    doc.setFontSize(9.8);
+    const kotaTanggalLines = wrapTextStrictly(
+      doc,
+      `${profileKop.kotaTtd || 'Cililin'}, ${
+        profileKop.tanggalTtd || getFormattedTodayIndonesian()
+      }`,
+      sigBoxWidth
+    );
+    doc.text('Mengetahui,', leftSigX, cursorY);
+    kotaTanggalLines.forEach((line, i) => {
+      doc.text(line, rightSigX, cursorY + i * 4.2);
+    });
+
+    cursorY += Math.max(kotaTanggalLines.length, 1) * 4.2 + 0.5;
+    doc.setFont('times', 'bold');
+    leftTitleLines.forEach((line, i) => {
+      doc.text(line, leftSigX, cursorY + i * 4.2);
+    });
+    rightTitleLines.forEach((line, i) => {
+      doc.text(line, rightSigX, cursorY + i * 4.2);
+    });
+
+    const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
+    if (profileKop.schoolStampUrl) {
+      try {
+        const dims = await getImageDimensions(profileKop.schoolStampUrl);
+        const stampW = 26;
+        const stampH = Math.min(24, (dims.height * stampW) / dims.width);
+        doc.addImage(
+          profileKop.schoolStampUrl,
+          detectPdfImageFormat(profileKop.schoolStampUrl),
+          leftSigX - 6,
+          sigImageY - 2,
+          stampW,
+          stampH
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    if (profileKop.kepalaSignatureUrl) {
+      try {
+        const dims = await getImageDimensions(profileKop.kepalaSignatureUrl);
+        const drawW = 44;
+        const drawH = Math.min(22, (dims.height * drawW) / dims.width);
+        doc.addImage(
+          profileKop.kepalaSignatureUrl,
+          detectPdfImageFormat(profileKop.kepalaSignatureUrl),
+          leftSigX + 19,
+          sigImageY,
+          drawW,
+          drawH
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    if (profileKop.pegawaiSignatureUrl) {
+      try {
+        const dims = await getImageDimensions(profileKop.pegawaiSignatureUrl);
+        const drawW = 44;
+        const drawH = Math.min(22, (dims.height * drawW) / dims.width);
+        doc.addImage(
+          profileKop.pegawaiSignatureUrl,
+          detectPdfImageFormat(profileKop.pegawaiSignatureUrl),
+          rightSigX + 1,
+          sigImageY,
+          drawW,
+          drawH
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    const nameY = sigImageY + 19;
+    const namaAtasanStr = profileKop.namaAtasan || '(__________________________________)';
+    const namaPegawaiStr = profileKop.namaPegawai || '(__________________________________)';
+
+    doc.setFont('times', 'bold');
+    doc.setFontSize(9.5);
+    const atasanNameLines = wrapTextStrictly(doc, namaAtasanStr, sigBoxWidth);
+    const pegawaiNameLines = wrapTextStrictly(doc, namaPegawaiStr, sigBoxWidth);
+
+    doc.setLineWidth(0.3);
+    atasanNameLines.forEach((line, i) => {
+      const yLine = nameY + i * 4.3;
+      doc.text(line, leftSigX, yLine);
+      const lineW = Math.min(sigBoxWidth, doc.getTextWidth(line));
+      doc.line(leftSigX, yLine + 0.8, leftSigX + lineW, yLine + 0.8);
+    });
+
+    pegawaiNameLines.forEach((line, i) => {
+      const yLine = nameY + i * 4.3;
+      doc.text(line, rightSigX, yLine);
+      const lineW = Math.min(sigBoxWidth, doc.getTextWidth(line));
+      doc.line(rightSigX, yLine + 0.8, rightSigX + lineW, yLine + 0.8);
+    });
+
+    const maxNameLines = Math.max(atasanNameLines.length, pegawaiNameLines.length, 1);
+    const nipY = nameY + maxNameLines * 4.3 + 0.5;
+    doc.setFont('times', 'normal');
+    doc.setFontSize(9.2);
+    const nipAtasanLines = wrapTextStrictly(
+      doc,
+      `NIP. ${profileKop.nipAtasan || '__________________________'}`,
+      sigBoxWidth
+    );
+    const nipPegawaiLines = wrapTextStrictly(
+      doc,
+      `NIP. ${profileKop.nipPegawai || '__________________________'}`,
+      sigBoxWidth
+    );
+    nipAtasanLines.forEach((line, i) => {
+      doc.text(line, leftSigX, nipY + i * 4);
+    });
+    nipPegawaiLines.forEach((line, i) => {
+      doc.text(line, rightSigX, nipY + i * 4);
+    });
+
+    // 8. HALAMAN LAMPIRAN FOTO / DOKUMEN GAMBAR (Page 2+)
+    if (imageDocsForAttachmentPage.length > 0) {
+      const cardsPerRow = 2;
+      const cardGap = 6;
+      const cardWidth = (contentWidth - cardGap) / cardsPerRow;
+      const cardImageHeight = 56;
+      const cardHeight = 76;
+
+      const renderAttachmentHeader = () => {
+        doc.addPage();
+        let attY = 16;
+        doc.setFont('times', 'bold');
+        doc.setFontSize(11);
+        doc.text('LAMPIRAN DOKUMENTASI BUKTI DUKUNG KEGIATAN', pageWidth / 2, attY, {
+          align: 'center'
+        });
+        attY += 5;
+        doc.setFontSize(9.5);
+        const subTitle = `LAPORAN IKI BULAN ${draft.bulan.toUpperCase()} TAHUN ${draft.tahun} — ${
+          profileKop.namaSekolah || 'UNIT KERJA'
+        }`;
+        wrapTextStrictly(doc, subTitle, contentWidth).forEach((line) => {
+          doc.text(line, pageWidth / 2, attY, { align: 'center' });
+          attY += 4.3;
+        });
+        doc.setFont('times', 'normal');
+        doc.setFontSize(9);
+        const empTitle = `Pegawai: ${profileKop.namaPegawai || '-'} (NIP. ${
+          profileKop.nipPegawai || '-'
+        })`;
+        wrapTextStrictly(doc, empTitle, contentWidth).forEach((line) => {
+          doc.text(line, pageWidth / 2, attY, { align: 'center' });
+          attY += 4;
+        });
+        attY += 1;
+        doc.setLineWidth(0.5);
+        doc.line(marginX, attY, pageWidth - marginX, attY);
+        return attY + 6;
+      };
+
+      let attCursorY = renderAttachmentHeader();
+
+      for (let i = 0; i < imageDocsForAttachmentPage.length; i += 2) {
+        if (attCursorY + cardHeight > pageHeight - marginBottom) {
+          attCursorY = renderAttachmentHeader();
+        }
+
+        for (let col = 0; col < 2; col++) {
+          const item = imageDocsForAttachmentPage[i + col];
+          if (!item) continue;
+          const cardX = marginX + col * (cardWidth + cardGap);
+          doc.setDrawColor(0, 0, 0);
+          doc.setLineWidth(0.25);
+          doc.rect(cardX, attCursorY, cardWidth, cardHeight);
+
+          try {
+            const dims = await getImageDimensions(item.dataUrl);
+            const innerW = cardWidth - 6;
+            const innerH = cardImageHeight;
+            const scale = Math.min(innerW / dims.width, innerH / dims.height);
+            const drawW = dims.width * scale;
+            const drawH = dims.height * scale;
+            doc.addImage(
+              item.dataUrl,
+              detectPdfImageFormat(item.dataUrl),
+              cardX + 3 + (innerW - drawW) / 2,
+              attCursorY + 3 + (innerH - drawH) / 2,
+              drawW,
+              drawH
+            );
+          } catch {
+            // Skip unreadable image
+          }
+
+          doc.setFont('times', 'bold');
+          doc.setFontSize(8.5);
+          const capLines = wrapTextStrictly(
+            doc,
+            item.caption || 'Dokumentasi Kegiatan',
+            cardWidth - 6
+          ).slice(0, 2);
+          capLines.forEach((cl, lineIdx) => {
+            doc.text(cl, cardX + cardWidth / 2, attCursorY + cardImageHeight + 8 + lineIdx * 4, {
+              align: 'center'
+            });
+          });
+        }
+
+        attCursorY += cardHeight + 6;
+      }
+    }
+
+    const safeNama = (profileKop.namaPegawai || 'Pegawai').replace(/[^a-zA-Z0-9]+/g, '_');
+    const fileName = `Laporan_IKI_Bulanan_${draft.bulan}_${draft.tahun}_${safeNama}.pdf`;
+    const pageCount = doc.getNumberOfPages();
+    return { doc, fileName, pageCount };
   };
+
+  // Refresh live A4 PDF Preview blob URL
+  const refreshPdfPreview = async () => {
+    setIsGeneratingPdfPreview(true);
+    try {
+      const { doc, fileName, pageCount } = await buildIkiPdfDocument();
+      const blob = doc.output('blob');
+      const nextUrl = URL.createObjectURL(blob);
+      if (previewPdfBlobUrlRef.current) {
+        URL.revokeObjectURL(previewPdfBlobUrlRef.current);
+      }
+      previewPdfBlobUrlRef.current = nextUrl;
+      setPreviewPdfUrl(nextUrl);
+      setPreviewFileName(fileName);
+      setPreviewPageCount(pageCount);
+    } catch (err) {
+      console.error('Live A4 PDF preview failed:', err);
+    } finally {
+      setIsGeneratingPdfPreview(false);
+    }
+  };
+
+  // Debounced auto-update of live A4 PDF Preview whenever preview pane is visible
+  useEffect(() => {
+    if (viewMode === 'editor' || previewSubMode !== 'pdf') return;
+    const timer = setTimeout(() => {
+      refreshPdfPreview();
+    }, 450);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    viewMode,
+    previewSubMode,
+    draft,
+    profileKop,
+    averageCapaian,
+    appMetrics,
+    checkedAttachments
+  ]);
+
+  // Revoke blob URL on unmount
+  useEffect(() => {
+    return () => {
+      if (previewPdfBlobUrlRef.current) {
+        URL.revokeObjectURL(previewPdfBlobUrlRef.current);
+        previewPdfBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Handler: Generate real A4 PDF via jsPDF + autoTable for Simpan PDF or Cetak
   const handlePrintOrSavePdf = async (action: 'save' | 'print') => {
     try {
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4'
-      });
-
-      const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
-      const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
-      const marginX = 16;
-      const marginBottom = 18;
-      const contentWidth = pageWidth - marginX * 2; // 178mm
-      let cursorY = 12;
-
-      const ensurePageSpace = (neededMm: number) => {
-        if (cursorY + neededMm > pageHeight - marginBottom) {
-          doc.addPage();
-          cursorY = 16;
-        }
-      };
-
-      // 1. KOP SURAT
-      if (!profileKop.useCustomKop) {
-        try {
-          const kopHeight = contentWidth * (341 / 1450);
-          doc.addImage(kopSuratBase64, 'PNG', marginX, cursorY, contentWidth, kopHeight);
-          cursorY += kopHeight + 5;
-        } catch {
-          cursorY += 4;
-        }
-      } else {
-        const kopStartY = cursorY;
-        const logoBoxSize = 18;
-        if (profileKop.logoPemprov) {
-          try {
-            const dims = await getImageDimensions(profileKop.logoPemprov);
-            const scale = Math.min(logoBoxSize / dims.width, logoBoxSize / dims.height);
-            const drawW = dims.width * scale;
-            const drawH = dims.height * scale;
-            doc.addImage(
-              profileKop.logoPemprov,
-              detectPdfImageFormat(profileKop.logoPemprov),
-              marginX + (logoBoxSize - drawW) / 2,
-              kopStartY + (logoBoxSize - drawH) / 2,
-              drawW,
-              drawH
-            );
-          } catch {
-            // Skip invalid logo
-          }
-        }
-        if (profileKop.logoSekolah) {
-          try {
-            const dims = await getImageDimensions(profileKop.logoSekolah);
-            const scale = Math.min(logoBoxSize / dims.width, logoBoxSize / dims.height);
-            const drawW = dims.width * scale;
-            const drawH = dims.height * scale;
-            doc.addImage(
-              profileKop.logoSekolah,
-              detectPdfImageFormat(profileKop.logoSekolah),
-              pageWidth - marginX - logoBoxSize + (logoBoxSize - drawW) / 2,
-              kopStartY + (logoBoxSize - drawH) / 2,
-              drawW,
-              drawH
-            );
-          } catch {
-            // Skip invalid logo
-          }
-        }
-
-        const textCenterX = pageWidth / 2;
-        const textMaxW = contentWidth - 42;
-        doc.setFont('times', 'bold');
-        doc.setTextColor(15, 23, 42);
-        doc.setFontSize(10.5);
-        doc.text('PEMERINTAH DAERAH PROVINSI JAWA BARAT', textCenterX, kopStartY + 3.5, {
-          align: 'center'
-        });
-        doc.text('DINAS PENDIDIKAN', textCenterX, kopStartY + 8, { align: 'center' });
-        doc.text(
-          `CABANG DINAS PENDIDIKAN ${(profileKop.cabangDinas || 'WILAYAH VI').toUpperCase()}`,
-          textCenterX,
-          kopStartY + 12.5,
-          { align: 'center' }
-        );
-        doc.setFontSize(12.5);
-        doc.text(
-          (profileKop.namaSekolah || 'NAMA UNIT KERJA / SEKOLAH').toUpperCase(),
-          textCenterX,
-          kopStartY + 17.5,
-          { align: 'center', maxWidth: textMaxW }
-        );
-        doc.setFont('times', 'normal');
-        doc.setFontSize(8.5);
-        const addrLines = doc.splitTextToSize(profileKop.alamatSekolah || '-', textMaxW) as string[];
-        let addrY = kopStartY + 22;
-        addrLines.forEach((line) => {
-          doc.text(line, textCenterX, addrY, { align: 'center' });
-          addrY += 3.6;
-        });
-        if (profileKop.kontakSekolah) {
-          doc.text(profileKop.kontakSekolah, textCenterX, addrY, { align: 'center' });
-          addrY += 3.6;
-        }
-        const lineY = Math.max(kopStartY + 25, addrY + 1);
-        doc.setDrawColor(0, 0, 0);
-        doc.setLineWidth(0.8);
-        doc.line(marginX, lineY, pageWidth - marginX, lineY);
-        doc.setLineWidth(0.25);
-        doc.line(marginX, lineY + 1.2, pageWidth - marginX, lineY + 1.2);
-        cursorY = lineY + 6;
-      }
-
-      // 2. JUDUL LAPORAN
-      doc.setFont('times', 'bold');
-      doc.setTextColor(0, 0, 0);
-      doc.setFontSize(11.5);
-      const reportTitle = 'LAPORAN CAPAIAN INDIKATOR KINERJA INDIVIDU (IKI) BULANAN';
-      doc.text(reportTitle, pageWidth / 2, cursorY, { align: 'center' });
-      const titleWidth = doc.getTextWidth(reportTitle);
-      doc.setLineWidth(0.35);
-      doc.line(
-        pageWidth / 2 - titleWidth / 2,
-        cursorY + 1,
-        pageWidth / 2 + titleWidth / 2,
-        cursorY + 1
-      );
-      cursorY += 5.5;
-      doc.setFontSize(10.5);
-      doc.text(
-        `PERIODE: BULAN ${draft.bulan.toUpperCase()} TAHUN ${draft.tahun}`,
-        pageWidth / 2,
-        cursorY,
-        { align: 'center' }
-      );
-      cursorY += 7;
-
-      // 3. IDENTITAS PEGAWAI ASN
-      doc.setFont('times', 'bold');
-      doc.setFontSize(10);
-      doc.text('I. IDENTITAS PEGAWAI ASN', marginX, cursorY);
-      cursorY += 2.5;
-
-      const identityRows = [
-        ['Nama Lengkap & Gelar', profileKop.namaPegawai || '................................................'],
-        ['NIP / NI PPPK', profileKop.nipPegawai || '................................................'],
-        ['Pangkat / Golongan', profileKop.pangkatGolongan || '-'],
-        ['Jabatan', profileKop.jabatan],
-        ['Mata Pelajaran / Tugas Tambahan', profileKop.mapelTugasTambahan || '-'],
-        [
-          'Unit Kerja',
-          `${profileKop.namaSekolah || '-'} (Cabang Dinas Pendidikan ${
-            profileKop.cabangDinas || 'Wilayah VI'
-          })`
-        ]
-      ];
-
-      autoTable(doc, {
-        startY: cursorY,
-        margin: { left: marginX, right: marginX },
-        body: identityRows,
-        theme: 'grid',
-        styles: {
-          font: 'times',
-          fontSize: 9.5,
-          cellPadding: { top: 1.8, right: 2.5, bottom: 1.8, left: 2.5 },
-          lineColor: [0, 0, 0],
-          lineWidth: 0.2,
-          textColor: [0, 0, 0],
-          valign: 'middle'
-        },
-        columnStyles: {
-          0: { cellWidth: 60, fontStyle: 'bold', fillColor: [248, 250, 252] },
-          1: { cellWidth: contentWidth - 60 }
-        },
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        didParseCell: (data: any) => {
-          if (data.row.index === 0 && data.column.index === 1) {
-            data.cell.styles.fontStyle = 'bold';
-          }
-        }
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 35) + 6;
-
-      // 4. MATRIKS CAPAIAN RHK & IKI BULANAN
-      ensurePageSpace(25);
-      doc.setFont('times', 'bold');
-      doc.setFontSize(10);
-      doc.text('II. MATRIKS CAPAIAN RENCANA HASIL KERJA (RHK) & IKI BULANAN', marginX, cursorY);
-      cursorY += 2.5;
-
-      const rhkTableBody = draft.rhkRows.map((row, idx) => [
-        String(idx + 1),
-        row.rhk || '-',
-        row.iki || '-',
-        row.satuan,
-        String(row.target === '' ? 0 : row.target),
-        String(row.realisasi === '' ? 0 : row.realisasi),
-        `${getRowPercentage(row)}%`
-      ]);
-
-      autoTable(doc, {
-        startY: cursorY,
-        margin: { left: marginX, right: marginX },
-        head: [
-          [
-            'No',
-            'Rencana Hasil Kerja (RHK)',
-            'Indikator Kinerja Individu (IKI)',
-            'Satuan',
-            'Target',
-            'Realisasi',
-            'Capaian'
-          ]
-        ],
-        body: [
-          ...rhkTableBody,
-          [
-            {
-              content: `Rata-Rata Capaian Kinerja Bulan ${draft.bulan} ${draft.tahun}`,
-              colSpan: 6,
-              styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249] }
-            },
-            {
-              content: `${averageCapaian}%`,
-              styles: { halign: 'center', fontStyle: 'bold', fillColor: [241, 245, 249] }
-            }
-          ]
-        ],
-        theme: 'grid',
-        headStyles: {
-          font: 'times',
-          fontSize: 9,
-          fontStyle: 'bold',
-          fillColor: [226, 232, 240],
-          textColor: [0, 0, 0],
-          lineColor: [0, 0, 0],
-          lineWidth: 0.2,
-          halign: 'center',
-          valign: 'middle',
-          cellPadding: 2
-        },
-        styles: {
-          font: 'times',
-          fontSize: 8.8,
-          cellPadding: { top: 1.8, right: 2, bottom: 1.8, left: 2 },
-          lineColor: [0, 0, 0],
-          lineWidth: 0.2,
-          textColor: [0, 0, 0],
-          valign: 'top'
-        },
-        columnStyles: {
-          0: { cellWidth: 9, halign: 'center' },
-          1: { cellWidth: 50 },
-          2: { cellWidth: 56 },
-          3: { cellWidth: 18, halign: 'center' },
-          4: { cellWidth: 14, halign: 'center' },
-          5: { cellWidth: 15, halign: 'center' },
-          6: { cellWidth: 16, halign: 'center', fontStyle: 'bold' }
-        }
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 50) + 6;
-
-      // 5. LAPORAN PELAKSANAAN TUGAS
-      ensurePageSpace(20);
-      doc.setFont('times', 'bold');
-      doc.setFontSize(10);
-      doc.text('III. LAPORAN PELAKSANAAN TUGAS', marginX, cursorY);
-      cursorY += 5;
-
-      const narrativeSections = [
-        {
-          heading: 'A. Uraian Pelaksanaan Kegiatan:',
-          body:
-            draft.uraianKegiatan.trim() ||
-            '- Belum ada uraian pelaksanaan kegiatan yang diisi.'
-        },
-        {
-          heading: 'B. Kendala yang Dihadapi:',
-          body:
-            draft.kendala.trim() || '- Tidak ada kendala berarti selama pelaksanaan kegiatan.'
-        },
-        {
-          heading: 'C. Solusi / Tindak Lanjut:',
-          body:
-            draft.solusi.trim() || '- Melanjutkan program kerja dan evaluasi secara berkala.'
-        }
-      ];
-
-      narrativeSections.forEach((sec) => {
-        ensurePageSpace(12);
-        doc.setFont('times', 'bold');
-        doc.setFontSize(9.5);
-        doc.text(sec.heading, marginX + 2, cursorY);
-        cursorY += 4.2;
-
-        doc.setFont('times', 'normal');
-        doc.setFontSize(9.5);
-        const paragraphs = sec.body.split('\n');
-        paragraphs.forEach((para) => {
-          const wrappedLines = doc.splitTextToSize(para || ' ', contentWidth - 4) as string[];
-          wrappedLines.forEach((line) => {
-            ensurePageSpace(5);
-            doc.text(line, marginX + 2, cursorY);
-            cursorY += 4.1;
-          });
-        });
-        cursorY += 2;
-      });
-
-      // 6. DAFTAR LAMPIRAN BUKTI DUKUNG PER INDIKATOR (Link Google Drive Bisa Diklik di PDF)
-      const drawClickableDriveUrl = (labelText: string, rawUrl: string, startX: number, maxW: number) => {
-        const cleanUrl = normalizeDriveUrl(rawUrl);
-        if (!cleanUrl) return;
-        const cleanLabel = labelText.trim();
-        if (cleanLabel) {
-          doc.setFont('times', 'normal');
-          doc.setFontSize(8.8);
-          doc.setTextColor(51, 65, 85);
-          const lblLines = doc.splitTextToSize(`${cleanLabel}:`, maxW) as string[];
-          lblLines.forEach((ll) => {
-            ensurePageSpace(4.5);
-            doc.text(ll, startX, cursorY);
-            cursorY += 3.8;
-          });
-        }
-        doc.setFont('times', 'normal');
-        doc.setFontSize(8.8);
-        doc.setTextColor(29, 78, 216);
-        const urlLines = doc.splitTextToSize(cleanUrl, maxW) as string[];
-        urlLines.forEach((uLine) => {
-          ensurePageSpace(4.5);
-          doc.textWithLink(uLine, startX, cursorY, { url: cleanUrl });
-          const linkW = doc.getTextWidth(uLine);
-          doc.setDrawColor(29, 78, 216);
-          doc.setLineWidth(0.2);
-          doc.line(startX, cursorY + 0.6, startX + linkW, cursorY + 0.6);
-          cursorY += 4.1;
-        });
-        doc.setTextColor(0, 0, 0);
-        doc.setDrawColor(0, 0, 0);
-      };
-
-      ensurePageSpace(18);
-      cursorY += 1.5;
-      doc.setFont('times', 'bold');
-      doc.setFontSize(10);
-      doc.text('IV. DAFTAR LAMPIRAN BUKTI DUKUNG', marginX, cursorY);
-      cursorY += 5;
-
-      // A. Bukti Lampiran per Indikator (Link Google Drive)
-      doc.setFont('times', 'bold');
-      doc.setFontSize(9.5);
-      doc.text('A. Bukti Lampiran per Indikator (Tautan Google Drive):', marginX + 2, cursorY);
-      cursorY += 4.5;
-
-      draft.rhkRows.forEach((row, idx) => {
-        const indicatorTitle = `${idx + 1}. ${row.rhk || `Indikator #${idx + 1}`}`;
-        const titleLines = doc.splitTextToSize(indicatorTitle, contentWidth - 6) as string[];
-        doc.setFont('times', 'bold');
-        doc.setFontSize(9.2);
-        doc.setTextColor(0, 0, 0);
-        titleLines.forEach((tl) => {
-          ensurePageSpace(5);
-          doc.text(tl, marginX + 3, cursorY);
-          cursorY += 4;
-        });
-
-        const rowLinks = getRowDriveLinks(row);
-        if (rowLinks.length === 0) {
-          ensurePageSpace(4.5);
-          doc.setFont('times', 'italic');
-          doc.setFontSize(8.8);
-          doc.setTextColor(100, 116, 139);
-          doc.text('- Belum ada link Google Drive yang dilampirkan.', marginX + 7, cursorY);
-          cursorY += 4.2;
-          doc.setTextColor(0, 0, 0);
-        } else {
-          rowLinks.forEach((lnk) => {
-            drawClickableDriveUrl(lnk.label, lnk.url, marginX + 7, contentWidth - 10);
-          });
-        }
-        cursorY += 1;
-      });
-
-      // B. Daftar Checklist Dokumen Pendukung
-      if (checkedAttachments.length > 0) {
-        ensurePageSpace(10);
-        cursorY += 1.5;
-        doc.setFont('times', 'bold');
-        doc.setFontSize(9.5);
-        doc.setTextColor(0, 0, 0);
-        doc.text('B. Dokumen Pendukung Terlampir:', marginX + 2, cursorY);
-        cursorY += 4.5;
-
-        checkedAttachments.forEach((item) => {
-          const lower = item.label.toLowerCase();
-          let detailSuffix = '';
-          if (lower.includes('daftar hadir')) {
-            detailSuffix = ` (Data Presensi Aplikasi: ${appMetrics.monthlySessionsCount} sesi, kehadiran ${appMetrics.attendanceRate}%)`;
-          } else if (lower.includes('daftar nilai')) {
-            detailSuffix = ` (Data Input Nilai Aplikasi: ${appMetrics.assignmentsCount} penilaian, rata-rata ${appMetrics.avgGradeScore})`;
-          }
-          const fullText = `•  ${item.label}${detailSuffix}`;
-          const lines = doc.splitTextToSize(fullText, contentWidth - 6) as string[];
-          doc.setFont('times', 'normal');
-          doc.setFontSize(9.2);
-          doc.setTextColor(0, 0, 0);
-          lines.forEach((line) => {
-            ensurePageSpace(4.5);
-            doc.text(line, marginX + 3, cursorY);
-            cursorY += 4.1;
-          });
-          if (item.driveUrl && item.driveUrl.trim() !== '') {
-            drawClickableDriveUrl('Link Drive', item.driveUrl, marginX + 7, contentWidth - 10);
-          }
-        });
-      }
-
-      // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi & Simetris Kanan-Kiri)
-      cursorY += 6;
-      ensurePageSpace(46);
-
-      const colWidth = contentWidth / 2; // 89mm per kolom
-      const sigBoxWidth = 68; // Lebar kotak tanda tangan sama persis kiri & kanan
-      const leftSigX = marginX + (colWidth - sigBoxWidth) / 2;
-      const rightSigX = marginX + colWidth + (colWidth - sigBoxWidth) / 2 + 22;
-
-      const leftTitleLines = doc.splitTextToSize(
-        profileKop.jabatanAtasan || 'Kepala Sekolah',
-        sigBoxWidth
-      ) as string[];
-      const rightTitleLines = doc.splitTextToSize(
-        'Pegawai yang Melaporkan,',
-        sigBoxWidth
-      ) as string[];
-      const maxTitleLines = Math.max(leftTitleLines.length, rightTitleLines.length, 1);
-
-      doc.setFont('times', 'normal');
-      doc.setFontSize(9.8);
-      doc.text('Mengetahui,', leftSigX, cursorY);
-      doc.text(
-        `${profileKop.kotaTtd || 'Cililin'}, ${
-          profileKop.tanggalTtd || getFormattedTodayIndonesian()
-        }`,
-        rightSigX,
-        cursorY
-      );
-
-      cursorY += 4.5;
-      doc.setFont('times', 'bold');
-      leftTitleLines.forEach((line, i) => {
-        doc.text(line, leftSigX, cursorY + i * 4.2);
-      });
-      rightTitleLines.forEach((line, i) => {
-        doc.text(line, rightSigX, cursorY + i * 4.2);
-      });
-
-      const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
-      if (profileKop.schoolStampUrl) {
-        try {
-          const dims = await getImageDimensions(profileKop.schoolStampUrl);
-          const stampW = 26;
-          const stampH = Math.min(24, (dims.height * stampW) / dims.width);
-          doc.addImage(
-            profileKop.schoolStampUrl,
-            detectPdfImageFormat(profileKop.schoolStampUrl),
-            leftSigX - 6,
-            sigImageY - 2,
-            stampW,
-            stampH
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (profileKop.kepalaSignatureUrl) {
-        try {
-          const dims = await getImageDimensions(profileKop.kepalaSignatureUrl);
-          const drawW = 44;
-          const drawH = Math.min(22, (dims.height * drawW) / dims.width);
-          doc.addImage(
-            profileKop.kepalaSignatureUrl,
-            detectPdfImageFormat(profileKop.kepalaSignatureUrl),
-            leftSigX + 19,
-            sigImageY,
-            drawW,
-            drawH
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (profileKop.pegawaiSignatureUrl) {
-        try {
-          const dims = await getImageDimensions(profileKop.pegawaiSignatureUrl);
-          const drawW = 44;
-          const drawH = Math.min(22, (dims.height * drawW) / dims.width);
-          doc.addImage(
-            profileKop.pegawaiSignatureUrl,
-            detectPdfImageFormat(profileKop.pegawaiSignatureUrl),
-            rightSigX + 1,
-            sigImageY,
-            drawW,
-            drawH
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      const nameY = sigImageY + 19;
-      const namaAtasanStr = profileKop.namaAtasan || '(__________________________________)';
-      const namaPegawaiStr = profileKop.namaPegawai || '(__________________________________)';
-
-      doc.setFont('times', 'bold');
-      doc.setFontSize(9.8);
-      doc.text(namaAtasanStr, leftSigX, nameY);
-      const atasanNameW = doc.getTextWidth(namaAtasanStr);
-      doc.setLineWidth(0.3);
-      doc.line(leftSigX, nameY + 0.8, leftSigX + atasanNameW, nameY + 0.8);
-
-      doc.text(namaPegawaiStr, rightSigX, nameY);
-      const pegawaiNameW = doc.getTextWidth(namaPegawaiStr);
-      doc.line(rightSigX, nameY + 0.8, rightSigX + pegawaiNameW, nameY + 0.8);
-
-      doc.setFont('times', 'normal');
-      doc.setFontSize(9.5);
-      doc.text(
-        `NIP. ${profileKop.nipAtasan || '__________________________'}`,
-        leftSigX,
-        nameY + 4.8
-      );
-      doc.text(
-        `NIP. ${profileKop.nipPegawai || '__________________________'}`,
-        rightSigX,
-        nameY + 4.8
-      );
-
-      // 8. HALAMAN LAMPIRAN FOTO / DOKUMEN GAMBAR (Page 2+)
-      if (imageDocsForAttachmentPage.length > 0) {
-        const cardsPerRow = 2;
-        const cardGap = 6;
-        const cardWidth = (contentWidth - cardGap) / cardsPerRow;
-        const cardImageHeight = 56;
-        const cardHeight = 76;
-
-        const renderAttachmentHeader = () => {
-          doc.addPage();
-          let attY = 16;
-          doc.setFont('times', 'bold');
-          doc.setFontSize(11);
-          doc.text('LAMPIRAN DOKUMENTASI BUKTI DUKUNG KEGIATAN', pageWidth / 2, attY, {
-            align: 'center'
-          });
-          attY += 5;
-          doc.setFontSize(9.5);
-          doc.text(
-            `LAPORAN IKI BULAN ${draft.bulan.toUpperCase()} TAHUN ${draft.tahun} — ${
-              profileKop.namaSekolah || 'UNIT KERJA'
-            }`,
-            pageWidth / 2,
-            attY,
-            { align: 'center' }
-          );
-          attY += 4.5;
-          doc.setFont('times', 'normal');
-          doc.setFontSize(9);
-          doc.text(
-            `Pegawai: ${profileKop.namaPegawai || '-'} (NIP. ${profileKop.nipPegawai || '-'})`,
-            pageWidth / 2,
-            attY,
-            { align: 'center' }
-          );
-          attY += 3;
-          doc.setLineWidth(0.5);
-          doc.line(marginX, attY, pageWidth - marginX, attY);
-          return attY + 6;
-        };
-
-        let attCursorY = renderAttachmentHeader();
-
-        for (let i = 0; i < imageDocsForAttachmentPage.length; i += 2) {
-          if (attCursorY + cardHeight > pageHeight - marginBottom) {
-            attCursorY = renderAttachmentHeader();
-          }
-
-          for (let col = 0; col < 2; col++) {
-            const item = imageDocsForAttachmentPage[i + col];
-            if (!item) continue;
-            const cardX = marginX + col * (cardWidth + cardGap);
-            doc.setDrawColor(0, 0, 0);
-            doc.setLineWidth(0.25);
-            doc.rect(cardX, attCursorY, cardWidth, cardHeight);
-
-            try {
-              const dims = await getImageDimensions(item.dataUrl);
-              const innerW = cardWidth - 6;
-              const innerH = cardImageHeight;
-              const scale = Math.min(innerW / dims.width, innerH / dims.height);
-              const drawW = dims.width * scale;
-              const drawH = dims.height * scale;
-              doc.addImage(
-                item.dataUrl,
-                detectPdfImageFormat(item.dataUrl),
-                cardX + 3 + (innerW - drawW) / 2,
-                attCursorY + 3 + (innerH - drawH) / 2,
-                drawW,
-                drawH
-              );
-            } catch {
-              // Skip unreadable image
-            }
-
-            doc.setFont('times', 'bold');
-            doc.setFontSize(8.5);
-            const capLines = (
-              doc.splitTextToSize(item.caption || 'Dokumentasi Kegiatan', cardWidth - 6) as string[]
-            ).slice(0, 2);
-            capLines.forEach((cl, lineIdx) => {
-              doc.text(cl, cardX + cardWidth / 2, attCursorY + cardImageHeight + 8 + lineIdx * 4, {
-                align: 'center'
-              });
-            });
-          }
-
-          attCursorY += cardHeight + 6;
-        }
-      }
-
-      const safeNama = (profileKop.namaPegawai || 'Pegawai').replace(/[^a-zA-Z0-9]+/g, '_');
-      const fileName = `Laporan_IKI_Bulanan_${draft.bulan}_${draft.tahun}_${safeNama}.pdf`;
+      const { doc, fileName } = await buildIkiPdfDocument();
 
       if (action === 'save') {
         doc.save(fileName);
@@ -2179,27 +2636,6 @@ export default function IkiBulananView({
       window.print();
     }
   };
-
-  const checkedAttachments = useMemo(() => draft.checklist.filter((c) => c.checked), [draft.checklist]);
-
-  const totalDriveLinksCount = useMemo(() => {
-    const rowCount = draft.rhkRows.reduce((sum, row) => sum + getRowDriveLinks(row).length, 0);
-    const chkCount = draft.checklist.filter((c) => (c.driveUrl || '').trim() !== '').length;
-    return rowCount + chkCount;
-  }, [draft.rhkRows, draft.checklist]);
-
-  // Image attachments (preserved only if legacy uploaded photos exist in older drafts)
-  const imageDocsForAttachmentPage = useMemo(() => {
-    const items: { id: string; dataUrl: string; caption: string }[] = [];
-    draft.photos.forEach((p, idx) => {
-      items.push({
-        id: p.id,
-        dataUrl: p.dataUrl,
-        caption: `Gambar ${idx + 1}. ${p.caption || 'Dokumentasi Kegiatan'}`
-      });
-    });
-    return items;
-  }, [draft.photos]);
 
   // Rich quick-pick options tailored for Guru Mata Pelajaran
   const guruNarrativePresets = useMemo(() => {
@@ -2651,12 +3087,12 @@ export default function IkiBulananView({
             </div>
           </div>
 
-          {/* Primary Toolbar Controls: Symmetrical Grid across Smartphone, Tablet, & Desktop */}
-          <div className="bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 grid grid-cols-2 sm:grid-cols-3 lg:flex lg:items-stretch lg:gap-2 xl:grid xl:grid-cols-7 gap-2 sm:gap-2.5">
+          {/* Primary Toolbar Controls: Symmetrical, Equal-Height Grid */}
+          <div className="bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-stretch">
             <button
               type="button"
               onClick={() => setViewMode('editor')}
-              className={`w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+              className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
                 viewMode === 'editor'
                   ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
                   : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
@@ -2669,7 +3105,7 @@ export default function IkiBulananView({
             <button
               type="button"
               onClick={() => setViewMode('split')}
-              className={`hidden lg:flex w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+              className={`hidden lg:flex w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
                 viewMode === 'split'
                   ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
                   : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
@@ -2682,7 +3118,7 @@ export default function IkiBulananView({
             <button
               type="button"
               onClick={() => setViewMode('preview')}
-              className={`w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+              className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
                 viewMode === 'preview'
                   ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
                   : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
@@ -2694,37 +3130,54 @@ export default function IkiBulananView({
 
             <button
               type="button"
+              disabled={isSavingDraft}
               onClick={handleSaveDraft}
-              className="w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
+              className="w-full h-11 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
             >
-              <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-              <span>Simpan Draft</span>
+              {isSavingDraft ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Save className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{isSavingDraft ? 'Menyimpan...' : 'Simpan Draft'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowSavedDraftsModal(true);
+                fetchSavedDraftsFromFirebase(false);
+              }}
+              className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-700 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-emerald-200"
+            >
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              <span>Draft ({savedFirebaseDrafts.length})</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShowResetConfirmModal(true)}
-              className="w-full lg:flex-[1.35] h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-rose-200"
+              className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-rose-200"
             >
-              <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-              <span>Reset Form Bulanan</span>
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>Reset Form</span>
             </button>
 
             <button
               type="button"
               onClick={() => handlePrintOrSavePdf('print')}
-              className="w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
+              className="w-full h-11 px-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
             >
-              <Printer className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <Printer className="w-3.5 h-3.5 shrink-0" />
               <span>Cetak</span>
             </button>
 
             <button
               type="button"
               onClick={() => handlePrintOrSavePdf('save')}
-              className="w-full lg:flex-1 h-10 sm:h-11 px-2 sm:px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
+              className="w-full h-11 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               <span>Simpan PDF</span>
             </button>
           </div>
@@ -2754,43 +3207,93 @@ export default function IkiBulananView({
                 : 'max-w-4xl mx-auto w-full'
             }`}
           >
-            {/* 3-Step Workflow Tabs */}
-            <div className="bg-slate-100 rounded-2xl border-2 border-slate-200 p-1.5 grid grid-cols-3 gap-1.5 shadow-sm">
+            {/* 3-Step Workflow Tabs: Aligned, Equal-Height, Crisp & Complete Labels */}
+            <div className="bg-slate-100 rounded-2xl border-2 border-slate-200 p-2 grid grid-cols-3 gap-2 items-stretch shadow-sm">
               <button
                 type="button"
                 onClick={() => setActiveEditorTab('profil')}
-                className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
                   activeEditorTab === 'profil'
-                    ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-                    : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
+                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
                 }`}
               >
-                <Building2 className="w-4 h-4 shrink-0" />
-                <span className="truncate">1. Profil &amp; Kop</span>
+                <div className="flex items-center justify-center gap-1.5">
+                  <span
+                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
+                      activeEditorTab === 'profil'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    1
+                  </span>
+                  <Building2 className="w-4 h-4 shrink-0" />
+                </div>
+                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
+                  Profil Pengguna &amp; Kop Surat
+                </span>
               </button>
+
               <button
                 type="button"
                 onClick={() => setActiveEditorTab('laporan')}
-                className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
                   activeEditorTab === 'laporan'
-                    ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-                    : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
+                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
                 }`}
               >
-                <ClipboardList className="w-4 h-4 shrink-0" />
-                <span className="truncate">2. Laporan &amp; RHK</span>
+                <div className="flex items-center justify-center gap-1.5">
+                  <span
+                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
+                      activeEditorTab === 'laporan'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    2
+                  </span>
+                  <ClipboardList className="w-4 h-4 shrink-0" />
+                </div>
+                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
+                  Laporan IKI Bulanan
+                </span>
               </button>
+
               <button
                 type="button"
                 onClick={() => setActiveEditorTab('bukti')}
-                className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
                   activeEditorTab === 'bukti'
-                    ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-                    : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
+                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
                 }`}
               >
-                <Link2 className="w-4 h-4 shrink-0" />
-                <span className="truncate">3. Bukti Link Drive ({totalDriveLinksCount})</span>
+                <div className="flex items-center justify-center gap-1.5">
+                  <span
+                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
+                      activeEditorTab === 'bukti'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    3
+                  </span>
+                  <Link2 className="w-4 h-4 shrink-0" />
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
+                      activeEditorTab === 'bukti'
+                        ? 'bg-white text-emerald-700'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {totalDriveLinksCount}
+                  </span>
+                </div>
+                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
+                  Bukti Lampiran Link Drive
+                </span>
               </button>
             </div>
 
@@ -3305,18 +3808,27 @@ export default function IkiBulananView({
                   </h3>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    {/* Tanda Tangan Kepala Sekolah */}
-                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-700">Tandatangan Kepala Sekolah</span>
-                        {profileKop.kepalaSignatureUrl && !isProfileLocked && (
-                          <button
-                            type="button"
-                            onClick={() => setProfileKop((p) => ({ ...p, kepalaSignatureUrl: '' }))}
-                            className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
-                          >
-                            Hapus
-                          </button>
+                    {/* Tanda Tangan Kepala Sekolah (Admin Only) */}
+                    <div className={`p-3.5 rounded-xl border space-y-2.5 ${isAdmin ? 'border-slate-200 bg-slate-50/70' : 'border-slate-200 bg-slate-100/80 opacity-85'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-700 flex items-center gap-1">
+                          {!isAdmin && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                          <span>Tandatangan Kepala Sekolah</span>
+                        </span>
+                        {isAdmin ? (
+                          profileKop.kepalaSignatureUrl && !isProfileLocked && (
+                            <button
+                              type="button"
+                              onClick={() => setProfileKop((p) => ({ ...p, kepalaSignatureUrl: '' }))}
+                              className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                            >
+                              Hapus
+                            </button>
+                          )
+                        ) : (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
+                            Khusus Admin
+                          </span>
                         )}
                       </div>
                       <div className="flex items-center gap-3">
@@ -3333,36 +3845,50 @@ export default function IkiBulananView({
                         </div>
                         <button
                           type="button"
-                          disabled={isProfileLocked}
+                          disabled={!isAdmin || isProfileLocked}
                           onClick={() => kepalaSigInputRef.current?.click()}
-                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-200/70 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
                         >
                           <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Upload TTD</span>
+                          <span>{isAdmin ? 'Upload TTD' : 'Terkunci'}</span>
                         </button>
                         <input
                           ref={kepalaSigInputRef}
                           type="file"
-                          disabled={isProfileLocked}
+                          disabled={!isAdmin || isProfileLocked}
                           accept="image/png, image/jpeg"
                           onChange={(e) => handleUploadSignatureOrStamp(e, 'kepalaSignatureUrl')}
                           className="hidden"
                         />
                       </div>
+                      {!isAdmin && (
+                        <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                          Hanya dapat diisi atau diubah oleh Admin.
+                        </p>
+                      )}
                     </div>
 
-                    {/* Stempel Sekolah */}
-                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-700">Stempel Sekolah / Unit Kerja</span>
-                        {profileKop.schoolStampUrl && !isProfileLocked && (
-                          <button
-                            type="button"
-                            onClick={() => setProfileKop((p) => ({ ...p, schoolStampUrl: '' }))}
-                            className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
-                          >
-                            Hapus
-                          </button>
+                    {/* Stempel Sekolah (Admin Only) */}
+                    <div className={`p-3.5 rounded-xl border space-y-2.5 ${isAdmin ? 'border-slate-200 bg-slate-50/70' : 'border-slate-200 bg-slate-100/80 opacity-85'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-700 flex items-center gap-1">
+                          {!isAdmin && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                          <span>Stempel Sekolah / Unit Kerja</span>
+                        </span>
+                        {isAdmin ? (
+                          profileKop.schoolStampUrl && !isProfileLocked && (
+                            <button
+                              type="button"
+                              onClick={() => setProfileKop((p) => ({ ...p, schoolStampUrl: '' }))}
+                              className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                            >
+                              Hapus
+                            </button>
+                          )
+                        ) : (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
+                            Khusus Admin
+                          </span>
                         )}
                       </div>
                       <div className="flex items-center gap-3">
@@ -3379,22 +3905,27 @@ export default function IkiBulananView({
                         </div>
                         <button
                           type="button"
-                          disabled={isProfileLocked}
+                          disabled={!isAdmin || isProfileLocked}
                           onClick={() => schoolStampInputRef.current?.click()}
-                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-200/70 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
                         >
                           <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Upload Stempel</span>
+                          <span>{isAdmin ? 'Upload Stempel' : 'Terkunci'}</span>
                         </button>
                         <input
                           ref={schoolStampInputRef}
                           type="file"
-                          disabled={isProfileLocked}
+                          disabled={!isAdmin || isProfileLocked}
                           accept="image/png, image/jpeg"
                           onChange={(e) => handleUploadSignatureOrStamp(e, 'schoolStampUrl')}
                           className="hidden"
                         />
                       </div>
+                      {!isAdmin && (
+                        <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                          Hanya dapat diisi atau diubah oleh Admin.
+                        </p>
+                      )}
                     </div>
 
                     {/* Tanda Tangan Pegawai */}
@@ -3542,6 +4073,61 @@ export default function IkiBulananView({
                     </select>
                   </div>
                 </div>
+
+                {/* Firebase Cloud Draft Status & Quick Load Bar */}
+                {(() => {
+                  const uid = activeAuth?.currentUser?.uid;
+                  const targetDocId = uid ? getDraftDocId(uid, draft.tahun, draft.bulan) : '';
+                  const matchingCloudDraft = targetDocId
+                    ? savedFirebaseDrafts.find((d) => d.id === targetDocId)
+                    : undefined;
+                  return (
+                    <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Cloud className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-slate-800">
+                            {matchingCloudDraft
+                              ? `Draft ${draft.bulan} ${draft.tahun} Tersimpan di Firebase`
+                              : 'Penyimpanan Draft Permanen Firebase'}
+                          </p>
+                          <p className="text-[11px] text-slate-600 leading-snug">
+                            {matchingCloudDraft
+                              ? `Terakhir disimpan: ${
+                                  matchingCloudDraft.savedAt ||
+                                  formatIndoTimestampLabel(matchingCloudDraft.updatedAt)
+                                }.`
+                              : 'Klik "Simpan Draft" untuk menyimpan permanen ke Firebase agar bisa diambil & diedit kapan saja.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {matchingCloudDraft && (
+                          <button
+                            type="button"
+                            onClick={() => handleLoadDraftFromFirebase(matchingCloudDraft)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Muat Draft Ini</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSavedDraftsModal(true);
+                            fetchSavedDraftsFromFirebase(false);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Semua Draft ({savedFirebaseDrafts.length})</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Live Summary Card: Data Aplikasi (Presensi, Nilai, Modul Ajar, SKBM) */}
                 <div className="p-4 rounded-2xl border border-emerald-200 bg-slate-50 space-y-3">
@@ -4108,32 +4694,162 @@ export default function IkiBulananView({
             )}
           </div>
 
-          {/* RIGHT PANEL: LIVE A4 DOCUMENT PREVIEW (Visible on Print) */}
+          {/* RIGHT PANEL: LIVE TRUE A4 PDF PREVIEW & ZERO-OVERFLOW FALLBACK */}
           <div
             className={`iki-print-container ${
               viewMode === 'editor'
                 ? 'hidden print:block'
                 : viewMode === 'split'
                 ? 'lg:col-span-7 xl:col-span-7'
-                : 'max-w-[900px] mx-auto w-full'
+                : 'max-w-[960px] mx-auto w-full'
             }`}
           >
-            {/* Preview Info Strip (Hidden on Print) */}
-            <div className="flex items-center justify-between gap-3 mb-3 px-1 print:hidden">
-              <div className="text-xs font-bold text-slate-600 flex items-center gap-2">
-                <Eye className="w-4 h-4 text-emerald-600" />
-                <span>Pratinjau Dokumen Resmi (Ukuran Kertas A4)</span>
+            {/* Preview Info & Mode Switch Strip (Hidden on Print) */}
+            <div className="bg-white rounded-2xl border-2 border-slate-200 px-3.5 py-2.5 mb-3 flex flex-wrap items-center justify-between gap-2 print:hidden shadow-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Eye className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-slate-800 truncate">
+                    Pratinjau Dokumen Resmi A4
+                  </p>
+                  <p className="text-[10.5px] font-semibold text-slate-500">
+                    Periode: {draft.bulan} {draft.tahun} · {previewPageCount} Halaman A4 (210×297 mm)
+                  </p>
+                </div>
               </div>
-              <span className="text-[11px] font-semibold text-slate-500">
-                Periode: {draft.bulan} {draft.tahun}
-              </span>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSubMode('pdf')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                      previewSubMode === 'pdf'
+                        ? 'bg-[#8dc63f] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    PDF Asli (A4)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSubMode('html')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                      previewSubMode === 'html'
+                        ? 'bg-[#8dc63f] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Lembar Cetak
+                  </button>
+                </div>
+
+                {previewSubMode === 'pdf' && (
+                  <button
+                    type="button"
+                    onClick={refreshPdfPreview}
+                    disabled={isGeneratingPdfPreview}
+                    className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 cursor-pointer disabled:opacity-50"
+                    title="Muat Ulang Pratinjau PDF A4"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isGeneratingPdfPreview ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                )}
+              </div>
             </div>
 
-            {/* A4 Sheet Wrapper */}
-            <div className="space-y-6 print:space-y-0 overflow-x-auto pb-4 print:pb-0 print:overflow-visible">
+            {/* TRUE A4 PDF VIEWER MODE (Matches actual Simpan PDF / Cetak output 1:1) */}
+            {previewSubMode === 'pdf' && (
+              <div className="print:hidden space-y-2.5">
+                {/* Mobile browser inline PDF helper banner */}
+                <div className="sm:hidden px-3 py-2 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between gap-2 text-[11px] text-amber-900">
+                  <span className="font-semibold">
+                    Jika PDF tidak tampil di browser HP:
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewSubMode('html')}
+                      className="font-extrabold underline text-emerald-800 cursor-pointer"
+                    >
+                      Lihat Lembar
+                    </button>
+                    {previewPdfUrl && (
+                      <a
+                        href={previewPdfUrl}
+                        download={previewFileName}
+                        className="font-extrabold underline text-amber-900"
+                      >
+                        Unduh PDF
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                <div className="relative bg-slate-200/80 rounded-2xl border-2 border-slate-300 shadow-inner overflow-hidden min-h-[680px] xl:min-h-[780px] flex flex-col">
+                  {isGeneratingPdfPreview && (
+                    <div className="absolute top-3 right-3 z-20 px-2.5 py-1.5 rounded-lg bg-slate-900/85 text-white text-[11px] font-bold flex items-center gap-1.5 shadow">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Memperbarui PDF A4...</span>
+                    </div>
+                  )}
+
+                  {previewPdfUrl ? (
+                    <object
+                      data={previewPdfUrl}
+                      type="application/pdf"
+                      className="w-full flex-1 min-h-[680px] xl:min-h-[780px] bg-slate-100"
+                    >
+                      <iframe
+                        src={previewPdfUrl}
+                        className="w-full flex-1 min-h-[680px] xl:min-h-[780px] border-0 bg-slate-100"
+                        title="Pratinjau PDF Asli Ukuran A4"
+                      />
+                      <div className="p-6 text-center space-y-3 bg-white">
+                        <p className="text-xs font-bold text-slate-700">
+                          Browser Anda tidak mendukung pratinjau PDF langsung di dalam bingkai ini.
+                        </p>
+                        <div className="flex items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handlePrintOrSavePdf('save')}
+                            className="px-4 py-2 rounded-xl bg-amber-500 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Unduh PDF A4
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewSubMode('html')}
+                            className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Buka Tampilan Lembar Cetak
+                          </button>
+                        </div>
+                      </div>
+                    </object>
+                  ) : (
+                    <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-2">
+                      <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                      <p className="text-xs font-bold text-slate-600">
+                        Menyiapkan pratinjau dokumen PDF A4...
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* A4 Sheet HTML View (Shown when previewSubMode === 'html' or during browser print) */}
+            <div
+              className={`${
+                previewSubMode === 'pdf' ? 'hidden print:block' : 'block'
+              } space-y-6 print:space-y-0 overflow-x-auto pb-4 print:pb-0 print:overflow-visible`}
+            >
               {/* PAGE 1: OFFICIAL REPORT */}
               <div
-                className="iki-a4-page bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950"
+                className="iki-a4-page bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950 box-border overflow-hidden w-full"
                 style={{
                   maxWidth: '210mm',
                   minHeight: '297mm',
@@ -4165,7 +4881,7 @@ export default function IkiBulananView({
                       )}
                     </div>
 
-                    <div className="flex-1 text-center leading-tight">
+                    <div className="flex-1 min-w-0 text-center leading-tight break-words [overflow-wrap:anywhere]">
                       <p className="text-[11px] sm:text-[13px] font-bold uppercase tracking-wide">
                         PEMERINTAH DAERAH PROVINSI JAWA BARAT
                       </p>
@@ -4213,51 +4929,53 @@ export default function IkiBulananView({
                 {/* TABEL IDENTITAS PEGAWAI */}
                 <div className="mb-4 iki-avoid-break">
                   <p className="text-[11.5px] font-bold mb-1.5">I. IDENTITAS PEGAWAI ASN</p>
-                  <table className="w-full text-[11px] sm:text-[11.5px] border-collapse border border-black">
+                  <table className="w-full table-fixed text-[11px] sm:text-[11.5px] border-collapse border border-black">
                     <tbody>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold w-[34%] bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold w-[35%] bg-slate-50 print:bg-transparent break-words">
                           Nama Lengkap &amp; Gelar
                         </td>
-                        <td className="border border-black px-2.5 py-1.5 font-bold">
+                        <td className="border border-black px-2.5 py-1.5 font-bold w-[65%] break-words [overflow-wrap:anywhere]">
                           {profileKop.namaPegawai || '................................................'}
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
                           NIP / NI PPPK
                         </td>
-                        <td className="border border-black px-2.5 py-1.5 tabular-nums">
+                        <td className="border border-black px-2.5 py-1.5 tabular-nums break-words">
                           {profileKop.nipPegawai || '................................................'}
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
                           Pangkat / Golongan
                         </td>
-                        <td className="border border-black px-2.5 py-1.5">
+                        <td className="border border-black px-2.5 py-1.5 break-words">
                           {profileKop.pangkatGolongan || '-'}
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
                           Jabatan
                         </td>
-                        <td className="border border-black px-2.5 py-1.5">{profileKop.jabatan}</td>
+                        <td className="border border-black px-2.5 py-1.5 break-words">
+                          {profileKop.jabatan}
+                        </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
                           Mata Pelajaran / Tugas Tambahan
                         </td>
-                        <td className="border border-black px-2.5 py-1.5">
+                        <td className="border border-black px-2.5 py-1.5 break-words">
                           {profileKop.mapelTugasTambahan || '-'}
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent">
+                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
                           Unit Kerja
                         </td>
-                        <td className="border border-black px-2.5 py-1.5">
+                        <td className="border border-black px-2.5 py-1.5 break-words">
                           {profileKop.namaSekolah || '-'} (Cabang Dinas Pendidikan{' '}
                           {profileKop.cabangDinas || 'Wilayah VI'})
                         </td>
@@ -4266,25 +4984,25 @@ export default function IkiBulananView({
                   </table>
                 </div>
 
-                {/* TABEL MATRIKS CAPAIAN KINERJA */}
+                {/* TABEL MATRIKS CAPAIAN KINERJA (Table-fixed inside A4 bounds) */}
                 <div className="mb-4">
                   <p className="text-[11.5px] font-bold mb-1.5">
                     II. MATRIKS CAPAIAN RENCANA HASIL KERJA (RHK) &amp; IKI BULANAN
                   </p>
-                  <table className="iki-print-table w-full text-[10.5px] sm:text-[11px] border-collapse border border-black">
+                  <table className="iki-print-table w-full table-fixed text-[10px] sm:text-[10.5px] border-collapse border border-black">
                     <thead>
                       <tr className="bg-slate-200 font-bold text-center">
-                        <th className="border border-black px-1.5 py-2 w-8">No</th>
-                        <th className="border border-black px-2 py-2 text-left">
+                        <th className="border border-black px-1 py-2 w-[6%]">No</th>
+                        <th className="border border-black px-1.5 py-2 text-left w-[26%]">
                           Rencana Hasil Kerja (RHK)
                         </th>
-                        <th className="border border-black px-2 py-2 text-left">
+                        <th className="border border-black px-1.5 py-2 text-left w-[28%]">
                           Indikator Kinerja Individu (IKI)
                         </th>
-                        <th className="border border-black px-1.5 py-2 w-16">Satuan</th>
-                        <th className="border border-black px-1.5 py-2 w-14">Target</th>
-                        <th className="border border-black px-1.5 py-2 w-16">Realisasi</th>
-                        <th className="border border-black px-1.5 py-2 w-16">Capaian</th>
+                        <th className="border border-black px-1 py-2 w-[11%]">Satuan</th>
+                        <th className="border border-black px-1 py-2 w-[9%]">Target</th>
+                        <th className="border border-black px-1 py-2 w-[10%]">Realisasi</th>
+                        <th className="border border-black px-1 py-2 w-[10%]">Capaian</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -4292,35 +5010,35 @@ export default function IkiBulananView({
                         const pct = getRowPercentage(row);
                         return (
                           <tr key={row.id}>
-                            <td className="border border-black px-1.5 py-1.5 text-center align-top tabular-nums">
+                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
                               {idx + 1}
                             </td>
-                            <td className="border border-black px-2 py-1.5 align-top leading-snug">
+                            <td className="border border-black px-1.5 py-1.5 align-top leading-snug break-words [overflow-wrap:anywhere]">
                               {row.rhk || '-'}
                             </td>
-                            <td className="border border-black px-2 py-1.5 align-top leading-snug">
+                            <td className="border border-black px-1.5 py-1.5 align-top leading-snug break-words [overflow-wrap:anywhere]">
                               {row.iki || '-'}
                             </td>
-                            <td className="border border-black px-1.5 py-1.5 text-center align-top">
+                            <td className="border border-black px-1 py-1.5 text-center align-top break-words">
                               {row.satuan}
                             </td>
-                            <td className="border border-black px-1.5 py-1.5 text-center align-top tabular-nums">
+                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
                               {row.target === '' ? 0 : row.target}
                             </td>
-                            <td className="border border-black px-1.5 py-1.5 text-center align-top tabular-nums">
+                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
                               {row.realisasi === '' ? 0 : row.realisasi}
                             </td>
-                            <td className="border border-black px-1.5 py-1.5 text-center font-bold align-top tabular-nums">
+                            <td className="border border-black px-1 py-1.5 text-center font-bold align-top tabular-nums">
                               {pct}%
                             </td>
                           </tr>
                         );
                       })}
                       <tr className="bg-slate-100 font-bold">
-                        <td colSpan={6} className="border border-black px-2 py-1.5 text-right">
+                        <td colSpan={6} className="border border-black px-2 py-1.5 text-right break-words">
                           Rata-Rata Capaian Kinerja Bulan {draft.bulan} {draft.tahun}
                         </td>
-                        <td className="border border-black px-1.5 py-1.5 text-center tabular-nums">
+                        <td className="border border-black px-1 py-1.5 text-center tabular-nums">
                           {averageCapaian}%
                         </td>
                       </tr>
@@ -4334,21 +5052,21 @@ export default function IkiBulananView({
                   <div className="pl-2 space-y-2">
                     <div className="iki-avoid-break">
                       <p className="font-bold">A. Uraian Pelaksanaan Kegiatan:</p>
-                      <p className="text-justify whitespace-pre-line mt-0.5">
+                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
                         {draft.uraianKegiatan.trim() ||
                           '- Belum ada uraian pelaksanaan kegiatan yang diisi.'}
                       </p>
                     </div>
                     <div className="iki-avoid-break">
                       <p className="font-bold">B. Kendala yang Dihadapi:</p>
-                      <p className="text-justify whitespace-pre-line mt-0.5">
+                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
                         {draft.kendala.trim() ||
                           '- Tidak ada kendala berarti selama pelaksanaan kegiatan.'}
                       </p>
                     </div>
                     <div className="iki-avoid-break">
                       <p className="font-bold">C. Solusi / Tindak Lanjut:</p>
-                      <p className="text-justify whitespace-pre-line mt-0.5">
+                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
                         {draft.solusi.trim() || '- Melanjutkan program kerja dan evaluasi secara berkala.'}
                       </p>
                     </div>
@@ -4367,8 +5085,8 @@ export default function IkiBulananView({
                       {draft.rhkRows.map((row, idx) => {
                         const rowLinks = getRowDriveLinks(row);
                         return (
-                          <li key={`att_row_${row.id}`} className="iki-avoid-break">
-                            <p className="font-semibold leading-snug">
+                          <li key={`att_row_${row.id}`} className="iki-avoid-break break-words">
+                            <p className="font-semibold leading-snug break-words">
                               {row.rhk || `Indikator #${idx + 1}`}
                             </p>
                             {rowLinks.length === 0 ? (
@@ -4378,7 +5096,7 @@ export default function IkiBulananView({
                             ) : (
                               <div className="mt-0.5 space-y-0.5">
                                 {rowLinks.map((lnk) => (
-                                  <div key={lnk.id} className="text-[10.5px] leading-snug">
+                                  <div key={lnk.id} className="text-[10.5px] leading-snug break-words">
                                     <span className="font-medium text-slate-700">
                                       {lnk.label}:{' '}
                                     </span>
@@ -4417,7 +5135,7 @@ export default function IkiBulananView({
                               ? normalizeDriveUrl(item.driveUrl)
                               : '';
                           return (
-                            <li key={item.id}>
+                            <li key={item.id} className="break-words">
                               <span className="font-semibold">{item.label}</span>
                               {detailSuffix && (
                                 <span className="text-[10.5px] text-slate-800">{detailSuffix}</span>
@@ -4443,13 +5161,15 @@ export default function IkiBulananView({
                   )}
                 </div>
 
-                {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Kiri-Kanan) */}
-                <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-8 text-[11px] sm:text-[11.5px] leading-snug">
-                  <div className="flex justify-start pl-6 sm:pl-10">
-                    <div className="w-[235px] max-w-full text-left flex flex-col relative">
+                {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Di Dalam Batas A4) */}
+                <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-6 text-[11px] sm:text-[11.5px] leading-snug">
+                  <div className="flex justify-start pl-4 sm:pl-6 min-w-0">
+                    <div className="w-full max-w-[225px] text-left flex flex-col relative">
                       <div className="min-h-[38px]">
                         <p>Mengetahui,</p>
-                        <p className="font-bold">{profileKop.jabatanAtasan || 'Kepala Sekolah'}</p>
+                        <p className="font-bold break-words">
+                          {profileKop.jabatanAtasan || 'Kepala Sekolah'}
+                        </p>
                       </div>
                       <div className="h-20 relative py-1">
                         {profileKop.schoolStampUrl && (
@@ -4463,23 +5183,23 @@ export default function IkiBulananView({
                           <img
                             src={profileKop.kepalaSignatureUrl}
                             alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-24 max-w-[150px] object-contain absolute left-17 top-0 z-20"
+                            className="max-h-24 max-w-[140px] object-contain absolute left-16 top-0 z-20"
                           />
                         )}
                       </div>
-                      <p className="font-bold underline underline-offset-2 decoration-1">
+                      <p className="font-bold underline underline-offset-2 decoration-1 break-words">
                         {profileKop.namaAtasan || '(__________________________________)'}
                       </p>
-                      <p className="tabular-nums mt-0.5">
+                      <p className="tabular-nums mt-0.5 break-words">
                         NIP. {profileKop.nipAtasan || '__________________________'}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex justify-end pr-0 -mr-8 sm:-mr-12">
-                    <div className="w-[235px] max-w-full text-left flex flex-col">
+                  <div className="flex justify-end pr-1 sm:pr-2 min-w-0">
+                    <div className="w-full max-w-[225px] text-left flex flex-col">
                       <div className="min-h-[38px]">
-                        <p>
+                        <p className="break-words">
                           {profileKop.kotaTtd || 'Cililin'},{' '}
                           {profileKop.tanggalTtd || getFormattedTodayIndonesian()}
                         </p>
@@ -4490,14 +5210,14 @@ export default function IkiBulananView({
                           <img
                             src={profileKop.pegawaiSignatureUrl}
                             alt="Tanda Tangan Pegawai"
-                            className="max-h-24 max-w-[160px] object-contain relative z-10"
+                            className="max-h-24 max-w-[155px] object-contain relative z-10"
                           />
                         )}
                       </div>
-                      <p className="font-bold underline underline-offset-2 decoration-1">
+                      <p className="font-bold underline underline-offset-2 decoration-1 break-words">
                         {profileKop.namaPegawai || '(__________________________________)'}
                       </p>
-                      <p className="tabular-nums mt-0.5">
+                      <p className="tabular-nums mt-0.5 break-words">
                         NIP. {profileKop.nipPegawai || '__________________________'}
                       </p>
                     </div>
@@ -4508,7 +5228,7 @@ export default function IkiBulananView({
               {/* PAGE 2 (HALAMAN LAMPIRAN BUKTI DUKUNG FOTO & BERKAS GAMBAR) */}
               {imageDocsForAttachmentPage.length > 0 && (
                 <div
-                  className="iki-a4-page iki-page-break bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950"
+                  className="iki-a4-page iki-page-break bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950 box-border overflow-hidden w-full"
                   style={{
                     maxWidth: '210mm',
                     minHeight: '297mm',
@@ -4541,7 +5261,7 @@ export default function IkiBulananView({
                             className="w-full h-full object-contain"
                           />
                         </div>
-                        <p className="text-[10.5px] text-center font-bold leading-snug">
+                        <p className="text-[10.5px] text-center font-bold leading-snug break-words">
                           {item.caption}
                         </p>
                       </div>
@@ -4553,6 +5273,163 @@ export default function IkiBulananView({
           </div>
         </div>
       </div>
+
+      {/* Saved Cloud Drafts Modal (Firebase Permanent Draft Manager) */}
+      {showSavedDraftsModal && (
+        <div className="fixed inset-0 z-[225] flex items-center justify-center p-4 print:hidden">
+          <div
+            onClick={() => setShowSavedDraftsModal(false)}
+            className="absolute inset-0 bg-slate-900/60 backdrop-blur-xs"
+          />
+          <div className="relative bg-white rounded-2xl p-5 sm:p-6 max-w-2xl w-full shadow-2xl border border-slate-200 z-10 flex flex-col max-h-[85vh]">
+            <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+                  <Cloud className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">
+                    Daftar Draft Tersimpan Permanen (Firebase)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Pilih draft bulan sebelumnya untuk diambil, dibuka kembali ke editor, diedit, atau dicetak ke PDF kapan saja.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => fetchSavedDraftsFromFirebase(false)}
+                  disabled={isLoadingFirebaseDrafts}
+                  className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer disabled:opacity-50"
+                  title="Muat ulang daftar dari Firebase"
+                >
+                  <RefreshCw
+                    className={`w-4 h-4 ${isLoadingFirebaseDrafts ? 'animate-spin' : ''}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSavedDraftsModal(false)}
+                  className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  title="Tutup"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto py-4 space-y-2.5">
+              {isLoadingFirebaseDrafts && savedFirebaseDrafts.length === 0 ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                  <span className="text-xs font-semibold">Memuat daftar draft dari Firebase...</span>
+                </div>
+              ) : savedFirebaseDrafts.length === 0 ? (
+                <div className="py-10 px-4 text-center space-y-2 bg-slate-50 rounded-2xl border border-dashed border-slate-300">
+                  <FolderOpen className="w-8 h-8 text-slate-400 mx-auto" />
+                  <p className="text-sm font-bold text-slate-700">
+                    Belum ada draft yang disimpan di Firebase
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Klik tombol <strong>Simpan Draft</strong> pada toolbar di atas untuk menyimpan laporan bulan aktif ke Firebase secara permanen.
+                  </p>
+                </div>
+              ) : (
+                savedFirebaseDrafts.map((item) => {
+                  const isCurrentPeriod =
+                    item.bulan === draft.bulan && item.tahun === draft.tahun;
+                  const rowsCount = Array.isArray(item.rhkRows) ? item.rhkRows.length : 0;
+                  const linksCount =
+                    (Array.isArray(item.rhkRows)
+                      ? item.rhkRows.reduce((sum, r) => sum + getRowDriveLinks(r).length, 0)
+                      : 0) +
+                    (Array.isArray(item.checklist)
+                      ? item.checklist.filter((c) => (c.driveUrl || '').trim() !== '').length
+                      : 0);
+                  const avgPct =
+                    rowsCount > 0
+                      ? Math.round(
+                          (item.rhkRows.reduce((s, r) => s + getRowPercentage(r), 0) / rowsCount) *
+                            10
+                        ) / 10
+                      : 0;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3.5 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        isCurrentPeriod
+                          ? 'border-emerald-300 bg-emerald-50/60'
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
+                            <Calendar className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span>
+                              {item.bulan} {item.tahun}
+                            </span>
+                          </span>
+                          {isCurrentPeriod && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                              Periode Aktif
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] font-semibold text-slate-600">
+                          {rowsCount} RHK · Rata-rata Capaian {avgPct}% · {linksCount} Link Drive
+                        </p>
+                        <p className="text-[10.5px] text-slate-500">
+                          Disimpan: {item.savedAt || formatIndoTimestampLabel(item.updatedAt)}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleLoadDraftFromFirebase(item)}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Buka &amp; Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingDraftId === item.id}
+                          onClick={() =>
+                            handleDeleteDraftFromFirebase(item.id, `${item.bulan} ${item.tahun}`)
+                          }
+                          className="p-2 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-slate-500 hover:text-rose-600 cursor-pointer disabled:opacity-50"
+                          title="Hapus Draft Permanen"
+                        >
+                          {deletingDraftId === item.id ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span>Disimpan aman pada akun Firebase Anda ({savedFirebaseDrafts.length} draft).</span>
+              <button
+                type="button"
+                onClick={() => setShowSavedDraftsModal(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Reset Monthly Confirmation Modal */}
       {showResetConfirmModal && (
@@ -4572,7 +5449,7 @@ export default function IkiBulananView({
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                   Tindakan ini akan mereset narasi kegiatan dan tautan link Google Drive bukti lampiran untuk memulai laporan bulan baru (data Presensi &amp; Nilai dari aplikasi akan disinkronkan ulang). Data{' '}
-                  <strong>Profil &amp; Kop Instansi</strong> tetap tersimpan.
+                  <strong>Profil &amp; Kop Instansi</strong> serta draft yang sudah disimpan di Firebase tetap aman.
                 </p>
               </div>
             </div>

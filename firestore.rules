@@ -11,9 +11,25 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.uid == 'M5iKUDhUrLczS1gSKNXPg1ofgyW2' ||
+        (
+          request.auth.token.email_verified == true &&
+          request.auth.token.email in ['agan.parta@gmail.com', 'admin@kaguci.com']
+        )
+      );
+    }
+
     // Health check collection
     match /test/{docId} {
       allow read: if true;
+    }
+
+    // Admin directory (managed via Firebase Console)
+    match /admins/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId;
     }
 
     // Students collection rules: allow authenticated users as queries are client-filtered
@@ -40,6 +56,7 @@ service cloud.firestore {
     match /register_tokens/{tokenId} {
       allow read, write: if true;
     }
+
     // student_followups collection rules
     match /student_followups/{followupId} {
       allow read, write: if isSignedIn();
@@ -60,6 +77,21 @@ service cloud.firestore {
       allow read, write: if isSignedIn() && request.auth.uid == userId;
     }
 
+    function isValidSchoolSignatures(data) {
+      return data.keys().hasAll(['kepalaSignatureUrl', 'schoolStampUrl', 'updatedAt'])
+        && data.keys().hasOnly(['kepalaSignatureUrl', 'schoolStampUrl', 'updatedBy', 'updatedAt'])
+        && data.kepalaSignatureUrl is string && data.kepalaSignatureUrl.size() <= 450000
+        && data.schoolStampUrl is string && data.schoolStampUrl.size() <= 450000
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && (data.updatedAt is string || data.updatedAt is timestamp);
+    }
+
+    // Official school signatures (Headmaster signature & school stamp) - read by authenticated staff, write by Admin only
+    match /school_settings/{docId} {
+      allow get: if isSignedIn() && docId == 'official_signatures';
+      allow create, update: if isAdmin() && docId == 'official_signatures' && isValidSchoolSignatures(request.resource.data);
+    }
+
     function isValidIkiProfile(data) {
       return data.keys().hasAll([
         'useCustomKop', 'cabangDinas', 'namaSekolah', 'alamatSekolah',
@@ -73,7 +105,8 @@ service cloud.firestore {
         'kontakSekolah', 'logoPemprov', 'logoSekolah', 'namaPegawai',
         'nipPegawai', 'pangkatGolongan', 'jabatan', 'mapelTugasTambahan',
         'namaAtasan', 'nipAtasan', 'jabatanAtasan', 'kotaTtd',
-        'tanggalTtd', 'isLocked', 'userId', 'updatedAt'
+        'tanggalTtd', 'kepalaSignatureUrl', 'pegawaiSignatureUrl',
+        'schoolStampUrl', 'isLocked', 'userId', 'updatedAt'
       ])
       && data.userId == request.auth.uid
       && data.useCustomKop is bool
@@ -94,6 +127,9 @@ service cloud.firestore {
       && data.jabatanAtasan is string && data.jabatanAtasan.size() <= 150
       && data.kotaTtd is string && data.kotaTtd.size() <= 100
       && data.tanggalTtd is string && data.tanggalTtd.size() <= 100
+      && (!('kepalaSignatureUrl' in data) || (data.kepalaSignatureUrl is string && data.kepalaSignatureUrl.size() <= 450000))
+      && (!('pegawaiSignatureUrl' in data) || (data.pegawaiSignatureUrl is string && data.pegawaiSignatureUrl.size() <= 450000))
+      && (!('schoolStampUrl' in data) || (data.schoolStampUrl is string && data.schoolStampUrl.size() <= 450000))
       && (data.updatedAt is string || data.updatedAt is timestamp);
     }
 
@@ -101,6 +137,43 @@ service cloud.firestore {
     match /iki_profiles/{userId} {
       allow read: if isSignedIn() && request.auth.uid == userId;
       allow create, update: if isSignedIn() && request.auth.uid == userId && isValidIkiProfile(request.resource.data);
+    }
+
+    function isValidIkiDraft(data) {
+      return data.keys().hasAll([
+        'userId', 'bulan', 'tahun', 'gradeScope', 'rhkRows',
+        'uraianKegiatan', 'kendala', 'solusi', 'photos',
+        'modulAjarFiles', 'skbmFiles', 'checklist', 'savedAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'userId', 'bulan', 'tahun', 'gradeScope', 'rhkRows',
+        'uraianKegiatan', 'kendala', 'solusi', 'photos',
+        'modulAjarFiles', 'skbmFiles', 'checklist', 'savedAt', 'updatedAt'
+      ])
+      && data.userId == request.auth.uid
+      && data.bulan is string && data.bulan.size() >= 3 && data.bulan.size() <= 30
+      && data.tahun is string && data.tahun.size() == 4
+      && data.gradeScope in ['auto', 'month', 'all']
+      && data.rhkRows is list && data.rhkRows.size() <= 100
+      && data.uraianKegiatan is string && data.uraianKegiatan.size() <= 20000
+      && data.kendala is string && data.kendala.size() <= 20000
+      && data.solusi is string && data.solusi.size() <= 20000
+      && data.photos is list && data.photos.size() <= 30
+      && data.modulAjarFiles is list && data.modulAjarFiles.size() <= 20
+      && data.skbmFiles is list && data.skbmFiles.size() <= 20
+      && data.checklist is list && data.checklist.size() <= 50
+      && data.savedAt is string && data.savedAt.size() <= 100
+      && (data.updatedAt is string || data.updatedAt is timestamp);
+    }
+
+    // iki_drafts collection rules (permanent user monthly IKI report drafts)
+    match /iki_drafts/{draftId} {
+      allow get: if isSignedIn() && draftId.matches('^' + request.auth.uid + '_[0-9]{4}_[0-9]{2}$');
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create, update: if isSignedIn()
+        && draftId.matches('^' + request.auth.uid + '_[0-9]{4}_[0-9]{2}$')
+        && isValidIkiDraft(request.resource.data);
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
   }
 }

@@ -34,6 +34,12 @@ import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses } from './classSortUtils';
 import StudentAttendanceRecapView from './StudentAttendanceRecapView';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  drawKepalaSignatureAndStampPdf,
+  drawPegawaiSignaturePdf
+} from './signatureUtils';
 
 interface Student {
   id: string;
@@ -121,7 +127,9 @@ interface HomeroomReportViewProps {
     waliKelasClass?: string;
     jumlahSiswaLakiLaki?: number | string;
     jumlahSiswaPerempuan?: number | string;
+    pegawaiSignatureUrl?: string;
   };
+  officialSignatures?: OfficialSignaturesData;
 }
 
 export type HomeroomSignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
@@ -1177,7 +1185,7 @@ export default function HomeroomReportView({
     }
   };
 
-  const generateHomeroomPDFDocument = (overrideHeight?: number): { doc: jsPDF; fileName: string } => {
+  const generateHomeroomPDFDocument = async (overrideHeight?: number): Promise<{ doc: jsPDF; fileName: string }> => {
     const doc = new jsPDF({ orientation: 'landscape', format: 'legal' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -1485,6 +1493,11 @@ export default function HomeroomReportView({
     const leftSig = getLeftSignerInfo();
     const midSig = getMidSignerInfo();
     const is3Signers = leftSig.enabled && midSig.enabled;
+    const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
+    const pegawaiSigUrl = profileData?.pegawaiSignatureUrl || '';
+    const sigImageY = sigY + 7;
+    const nameY = sigY + 27;
+    const nipY = sigY + 32;
     
     if (is3Signers) {
       // Format 3 Tanda Tangan: Kiri (Mengetahui 1), Tengah (Mengetahui 2), Kanan (Wali Kelas)
@@ -1495,18 +1508,34 @@ export default function HomeroomReportView({
       // Kiri
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSig.title, leftX, sigY + 5);
+      if (leftSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: leftX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont("helvetica", "bold");
-      doc.text(leftSig.name, leftX, sigY + 23);
+      doc.text(leftSig.name, leftX, nameY);
       doc.setFont("helvetica", "normal");
-      if (leftSig.nip) doc.text(leftSig.nip, leftX, sigY + 28);
+      if (leftSig.nip) doc.text(leftSig.nip, leftX, nipY);
 
       // Tengah
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSig.title, midX, sigY + 5);
+      if (midSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: midX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont("helvetica", "bold");
-      doc.text(midSig.name, midX, sigY + 23);
+      doc.text(midSig.name, midX, nameY);
       doc.setFont("helvetica", "normal");
-      if (midSig.nip) doc.text(midSig.nip, midX, sigY + 28);
+      if (midSig.nip) doc.text(midSig.nip, midX, nipY);
 
       // Kanan (Wali Kelas) - Diambil langsung dari Nama Guru di profil
       const rightTeacherName = (profileData?.namaGuruMapel || profileData?.namaGuruWali || '').trim() || '(________________________)';
@@ -1514,13 +1543,19 @@ export default function HomeroomReportView({
 
       doc.text(dateStrNow, rightX, sigY);
       doc.text(`Wali Kelas ${selectedClass || profileData?.waliKelasClass || ''}`, rightX, sigY + 5);
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightX,
+        sigImageY,
+        pegawaiSignatureUrl: pegawaiSigUrl
+      });
       doc.setFont("helvetica", "bold");
-      doc.text(rightTeacherName, rightX, sigY + 23);
+      doc.text(rightTeacherName, rightX, nameY);
       doc.setFont("helvetica", "normal");
-      if (rightTeacherNIP) doc.text(rightTeacherNIP, rightX, sigY + 28);
+      if (rightTeacherNIP) doc.text(rightTeacherNIP, rightX, nipY);
     } else {
       // Format 1 atau 2 Tanda Tangan
       const activeLeft = leftSig.enabled ? leftSig : (midSig.enabled ? midSig : null);
+      const activeLeftRole = leftSig.enabled ? leftSignerRole : (midSig.enabled ? midSignerRole : 'none');
       const rightSigX = pageWidth - 80;
       const rightTeacherName = (profileData?.namaGuruMapel || profileData?.namaGuruWali || '').trim() || '(________________________)';
       const rightTeacherNIP = (profileData?.nipGuruMapel || '').trim() ? `NIP. ${profileData.nipGuruMapel.trim()}` : ((profileData?.nipGuruWali || '').trim() ? `NIP. ${profileData.nipGuruWali.trim()}` : '');
@@ -1528,21 +1563,34 @@ export default function HomeroomReportView({
       if (activeLeft) {
         doc.text('Mengetahui,', 20, sigY);
         doc.text(activeLeft.title, 20, sigY + 5);
+        if (activeLeftRole === 'kepala_sekolah') {
+          await drawKepalaSignatureAndStampPdf(doc, {
+            x: 20,
+            sigImageY,
+            kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+            schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+          });
+        }
         doc.setFont("helvetica", "bold");
-        doc.text(activeLeft.name, 20, sigY + 23);
+        doc.text(activeLeft.name, 20, nameY);
         doc.setFont("helvetica", "normal");
         if (activeLeft.nip) {
-          doc.text(activeLeft.nip, 20, sigY + 28);
+          doc.text(activeLeft.nip, 20, nipY);
         }
       }
       
       doc.text(dateStrNow, rightSigX, sigY);
       doc.text(`Wali Kelas ${selectedClass || profileData?.waliKelasClass || ''}`, rightSigX, sigY + 5);
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightSigX,
+        sigImageY,
+        pegawaiSignatureUrl: pegawaiSigUrl
+      });
       doc.setFont("helvetica", "bold");
-      doc.text(rightTeacherName, rightSigX, sigY + 23);
+      doc.text(rightTeacherName, rightSigX, nameY);
       doc.setFont("helvetica", "normal");
       if (rightTeacherNIP) {
-        doc.text(rightTeacherNIP, rightSigX, sigY + 28);
+        doc.text(rightTeacherNIP, rightSigX, nipY);
       }
     }
     
@@ -1555,9 +1603,9 @@ export default function HomeroomReportView({
   const handleExportPDF = async () => {
     setIsExporting(true);
     
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        const { doc, fileName } = generateHomeroomPDFDocument();
+        const { doc, fileName } = await generateHomeroomPDFDocument();
         doc.save(fileName);
         showToast?.('Laporan Wali Kelas berhasil diunduh.', 'success');
       } catch (err) {
@@ -1571,9 +1619,9 @@ export default function HomeroomReportView({
 
   const handlePreviewPDF = (overrideHeight?: number) => {
     setIsPreviewLoading(true);
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        const { doc, fileName } = generateHomeroomPDFDocument(overrideHeight);
+        const { doc, fileName } = await generateHomeroomPDFDocument(overrideHeight);
         const blob = doc.output('blob');
         if (previewPdfUrl) {
           URL.revokeObjectURL(previewPdfUrl);
@@ -1646,6 +1694,7 @@ export default function HomeroomReportView({
           students={students}
           attendanceSessions={attendanceSessions}
           profileData={profileData}
+          officialSignatures={officialSignatures}
           defaultClass={profileData?.waliKelasClass || effectiveClassList[0]}
           showToast={showToast}
           onBackToClassReport={() => setSelectedClass(profileData?.waliKelasClass || effectiveClassList[0] || '')}

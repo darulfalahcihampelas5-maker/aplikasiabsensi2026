@@ -69,6 +69,10 @@
         "photoURL": {
           "type": "string",
           "description": "Base64 encoded avatar image of the user"
+        },
+        "pegawaiSignatureUrl": {
+          "type": "string",
+          "description": "Permanent transparent PNG Base64 digital signature of the reporting employee"
         }
       }
     },
@@ -159,11 +163,75 @@
         "jabatanAtasan": { "type": "string" },
         "kotaTtd": { "type": "string" },
         "tanggalTtd": { "type": "string" },
+        "kepalaSignatureUrl": { "type": "string" },
+        "pegawaiSignatureUrl": { "type": "string" },
+        "schoolStampUrl": { "type": "string" },
         "isLocked": { "type": "boolean" },
         "userId": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["useCustomKop", "cabangDinas", "namaSekolah", "namaPegawai", "jabatan", "isLocked", "userId", "updatedAt"]
+    },
+    "school_signatures": {
+      "title": "Official School Signatures & Stamp",
+      "description": "Admin-managed permanent digital signature of the Headmaster and official School Stamp used across all school reports",
+      "type": "object",
+      "properties": {
+        "kepalaSignatureUrl": {
+          "type": "string",
+          "description": "Transparent PNG Base64 image of Headmaster signature"
+        },
+        "schoolStampUrl": {
+          "type": "string",
+          "description": "Base64 image of School Stamp"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Admin UID who updated the official signatures"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last update"
+        }
+      },
+      "required": ["kepalaSignatureUrl", "schoolStampUrl", "updatedAt"]
+    },
+    "iki_draft": {
+      "title": "IKI Monthly Report Draft",
+      "description": "Permanent saved monthly IKI report draft per user and period (year/month), allowing retrieval and editing anytime",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bulan": { "type": "string" },
+        "tahun": { "type": "string" },
+        "gradeScope": { "type": "string" },
+        "rhkRows": { "type": "array" },
+        "uraianKegiatan": { "type": "string" },
+        "kendala": { "type": "string" },
+        "solusi": { "type": "string" },
+        "photos": { "type": "array" },
+        "modulAjarFiles": { "type": "array" },
+        "skbmFiles": { "type": "array" },
+        "checklist": { "type": "array" },
+        "savedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": [
+        "userId",
+        "bulan",
+        "tahun",
+        "gradeScope",
+        "rhkRows",
+        "uraianKegiatan",
+        "kendala",
+        "solusi",
+        "photos",
+        "modulAjarFiles",
+        "skbmFiles",
+        "checklist",
+        "savedAt",
+        "updatedAt"
+      ]
     },
     "test_connection": {
       "title": "Test Connection",
@@ -208,6 +276,14 @@
     "/iki_profiles/{userId}": {
       "schema": "iki_profile",
       "description": "Permanent saved IKI Bulanan profile and Kop Instansi per user"
+    },
+    "/school_settings/{docId}": {
+      "schema": "school_signatures",
+      "description": "Admin-managed permanent school signature and stamp settings (official_signatures)"
+    },
+    "/iki_drafts/{draftId}": {
+      "schema": "iki_draft",
+      "description": "Permanent saved monthly IKI report drafts indexed by {userId}_{tahun}_{bulan}"
     }
   }
 }

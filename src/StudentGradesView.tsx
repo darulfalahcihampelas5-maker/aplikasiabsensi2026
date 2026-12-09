@@ -33,6 +33,12 @@ import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
 import { handleFirestoreError, OperationType, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  drawKepalaSignatureAndStampPdf,
+  drawPegawaiSignaturePdf
+} from './signatureUtils';
 
 export type SignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
 
@@ -96,6 +102,7 @@ export interface ProfileRecord {
   weightAssignments?: number;
   weightPTS?: number;
   weightASAS?: number;
+  pegawaiSignatureUrl?: string;
   [key: string]: unknown;
 }
 
@@ -104,6 +111,7 @@ interface StudentGradesViewProps {
   students: Student[];
   attendanceSessions?: AttendanceSession[];
   profileData?: ProfileRecord;
+  officialSignatures?: OfficialSignaturesData;
   activeDb?: Firestore;
   activeAuth?: Auth;
   trackOp?: (type: 'read' | 'write', count?: number) => void;
@@ -124,12 +132,14 @@ export default function StudentGradesView({
   students,
   attendanceSessions = [],
   profileData,
+  officialSignatures,
   activeDb,
   activeAuth,
   trackOp,
   showToast,
   initialSubTab = 'input'
 }: StudentGradesViewProps) {
+  const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
   // Effective profile data from props or local storage fallback
   const effectiveProfile: ProfileRecord = useMemo(() => {
     if (profileData && (profileData.mataPelajaran || profileData.tahunPelajaran)) {
@@ -1930,7 +1940,7 @@ export default function StudentGradesView({
   };
 
   // Handler: Build and export / print PDF on F4 paper with auto landscape/portrait
-  const generateAndExportPDF = (
+  const generateAndExportPDF = async (
     targetClass: string,
     studentList: Student[],
     assignmentList: StudentAssignment[],
@@ -2114,7 +2124,7 @@ export default function StudentGradesView({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const lastTableY = (doc as any).lastAutoTable?.finalY || (tableStartY + 60);
     let sigY = lastTableY + 12;
-    if (sigY + 45 > pageHeight) {
+    if (sigY + 46 > pageHeight) {
       doc.addPage();
       sigY = 25;
     }
@@ -2123,10 +2133,14 @@ export default function StudentGradesView({
     const midSigner = getSignerDetails(midSignerRole);
     const is3Signers = leftSigner.enabled && midSigner.enabled;
     const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo(mapel);
+    const pegawaiSigUrl = String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
 
     const d = new Date();
     const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
     const dateStr = `Cililin, ${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
+    const sigImageY = sigY + 7;
+    const nameY = sigY + 27;
+    const nipY = sigY + 32;
 
     doc.setFontSize(9.5);
     doc.setFont('helvetica', 'normal');
@@ -2139,46 +2153,81 @@ export default function StudentGradesView({
       // Kiri
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSigner.title, leftX, sigY + 5);
+      if (leftSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: leftX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
-      doc.text(leftSigner.name, leftX, sigY + 25);
+      doc.text(leftSigner.name, leftX, nameY);
       doc.setFont('helvetica', 'normal');
-      if (leftSigner.nip) doc.text(leftSigner.nip, leftX, sigY + 30);
+      if (leftSigner.nip) doc.text(leftSigner.nip, leftX, nipY);
 
       // Tengah
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSigner.title, midX, sigY + 5);
+      if (midSignerRole === 'kepala_sekolah') {
+        await drawKepalaSignatureAndStampPdf(doc, {
+          x: midX,
+          sigImageY,
+          kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+          schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
-      doc.text(midSigner.name, midX, sigY + 25);
+      doc.text(midSigner.name, midX, nameY);
       doc.setFont('helvetica', 'normal');
-      if (midSigner.nip) doc.text(midSigner.nip, midX, sigY + 30);
+      if (midSigner.nip) doc.text(midSigner.nip, midX, nipY);
 
       // Kanan
       doc.text(dateStr, rightX, sigY);
       doc.text(teacherTitle, rightX, sigY + 5);
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightX,
+        sigImageY,
+        pegawaiSignatureUrl: pegawaiSigUrl
+      });
       doc.setFont('helvetica', 'bold');
-      doc.text(teacherName, rightX, sigY + 25);
+      doc.text(teacherName, rightX, nameY);
       doc.setFont('helvetica', 'normal');
-      if (teacherNIP) doc.text(teacherNIP, rightX, sigY + 30);
+      if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
     } else {
       const activeLeft = leftSigner.enabled ? leftSigner : (midSigner.enabled ? midSigner : null);
+      const activeLeftRole = leftSigner.enabled ? leftSignerRole : (midSigner.enabled ? midSignerRole : 'none');
       const rightX = pageWidth - 75;
 
       if (activeLeft) {
         const leftX = 20;
         doc.text('Mengetahui,', leftX, sigY);
         doc.text(activeLeft.title, leftX, sigY + 5);
+        if (activeLeftRole === 'kepala_sekolah') {
+          await drawKepalaSignatureAndStampPdf(doc, {
+            x: leftX,
+            sigImageY,
+            kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+            schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+          });
+        }
         doc.setFont('helvetica', 'bold');
-        doc.text(activeLeft.name, leftX, sigY + 25);
+        doc.text(activeLeft.name, leftX, nameY);
         doc.setFont('helvetica', 'normal');
-        if (activeLeft.nip) doc.text(activeLeft.nip, leftX, sigY + 30);
+        if (activeLeft.nip) doc.text(activeLeft.nip, leftX, nipY);
       }
 
       doc.text(dateStr, rightX, sigY);
       doc.text(teacherTitle, rightX, sigY + 5);
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightX,
+        sigImageY,
+        pegawaiSignatureUrl: pegawaiSigUrl
+      });
       doc.setFont('helvetica', 'bold');
-      doc.text(teacherName, rightX, sigY + 25);
+      doc.text(teacherName, rightX, nameY);
       doc.setFont('helvetica', 'normal');
-      if (teacherNIP) doc.text(teacherNIP, rightX, sigY + 30);
+      if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
     }
 
     const dateFile = format(new Date(), 'yyyyMMdd');
@@ -2244,10 +2293,10 @@ export default function StudentGradesView({
 
   const handleExecutePDFAction = (action: 'download' | 'print') => {
     setIsExportingPDF(true);
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         if (printTargetSubTab === 'preview') {
-          generateAndExportPDF(
+          await generateAndExportPDF(
             selectedClassPreview,
             studentsInPreviewClass,
             classAssignmentsPreview,
@@ -2256,7 +2305,7 @@ export default function StudentGradesView({
           );
         } else {
           const assignmentsForClass = currentClassAssignmentsInput.slice().sort((a, b) => a.date.localeCompare(b.date));
-          generateAndExportPDF(
+          await generateAndExportPDF(
             selectedClassInput,
             studentsInInputClass,
             assignmentsForClass,
@@ -3224,6 +3273,7 @@ export default function StudentGradesView({
                       const is3Sig = leftSig.enabled && midSig.enabled;
                       const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo();
                       const dateNowStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
+                      const pegawaiSigUrl = String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
 
                       return (
                         <div className={`p-6 sm:p-8 bg-white border-2 border-dashed border-slate-200 rounded-3xl grid gap-8 text-center text-xs ${
@@ -3236,8 +3286,25 @@ export default function StudentGradesView({
                                 <p className="text-slate-600 font-medium">Mengetahui,</p>
                                 <p className="font-extrabold text-slate-800">{leftSig.title}</p>
                               </div>
-                              <div className="my-6 text-slate-300 italic text-[11px]">
-                                (Ruang Tanda Tangan)
+                              <div className="h-20 w-[210px] relative flex items-center justify-center my-2">
+                                {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                                  <img
+                                    src={effectiveOfficialSig.schoolStampUrl}
+                                    alt="Stempel Sekolah"
+                                    className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                                  />
+                                )}
+                                {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
+                                  <img
+                                    src={effectiveOfficialSig.kepalaSignatureUrl}
+                                    alt="Tanda Tangan Kepala Sekolah"
+                                    className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                                  />
+                                ) : (
+                                  leftSignerRole !== 'kepala_sekolah' && (
+                                    <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
+                                  )
+                                )}
                               </div>
                               <div>
                                 <p className="font-black text-slate-900 underline text-sm tracking-wide">{leftSig.name}</p>
@@ -3259,8 +3326,25 @@ export default function StudentGradesView({
                                 <p className="text-slate-600 font-medium">Mengetahui,</p>
                                 <p className="font-extrabold text-slate-800">{midSig.title}</p>
                               </div>
-                              <div className="my-6 text-slate-300 italic text-[11px]">
-                                (Ruang Tanda Tangan)
+                              <div className="h-20 w-[210px] relative flex items-center justify-center my-2">
+                                {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                                  <img
+                                    src={effectiveOfficialSig.schoolStampUrl}
+                                    alt="Stempel Sekolah"
+                                    className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                                  />
+                                )}
+                                {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
+                                  <img
+                                    src={effectiveOfficialSig.kepalaSignatureUrl}
+                                    alt="Tanda Tangan Kepala Sekolah"
+                                    className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                                  />
+                                ) : (
+                                  midSignerRole !== 'kepala_sekolah' && (
+                                    <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
+                                  )
+                                )}
                               </div>
                               <div>
                                 <p className="font-black text-slate-900 underline text-sm tracking-wide">{midSig.name}</p>
@@ -3279,8 +3363,16 @@ export default function StudentGradesView({
                               <p className="text-slate-600 font-medium">Cililin, {dateNowStr}</p>
                               <p className="font-extrabold text-slate-800">{teacherTitle}</p>
                             </div>
-                            <div className="my-6 text-slate-300 italic text-[11px]">
-                              (Ruang Tanda Tangan)
+                            <div className="h-20 relative flex items-center justify-center my-2">
+                              {pegawaiSigUrl ? (
+                                <img
+                                  src={pegawaiSigUrl}
+                                  alt="Tanda Tangan Pegawai"
+                                  className="max-h-24 max-w-[150px] object-contain relative z-10"
+                                />
+                              ) : (
+                                <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
+                              )}
                             </div>
                             <div>
                               <p className="font-black text-slate-900 underline text-sm tracking-wide">{teacherName}</p>
@@ -3968,10 +4060,26 @@ export default function StudentGradesView({
                         }`}
                       >
                         {leftSig.enabled ? (
-                          <div className="space-y-8">
+                          <div className="flex flex-col items-center justify-between min-h-[135px]">
                             <div>
                               <p>Mengetahui,</p>
                               <p className="font-bold">{leftSig.title}</p>
+                            </div>
+                            <div className="h-20 w-[195px] relative flex items-center justify-center my-1">
+                              {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                                <img
+                                  src={effectiveOfficialSig.schoolStampUrl}
+                                  alt="Stempel Sekolah"
+                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                                />
+                              )}
+                              {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
+                                <img
+                                  src={effectiveOfficialSig.kepalaSignatureUrl}
+                                  alt="Tanda Tangan Kepala Sekolah"
+                                  className="max-h-20 max-w-[140px] object-contain relative left-5 z-20"
+                                />
+                              )}
                             </div>
                             <div>
                               <p className="font-bold underline">{leftSig.name}</p>
@@ -3983,10 +4091,26 @@ export default function StudentGradesView({
                         )}
 
                         {is3Sig && (
-                          <div className="space-y-8">
+                          <div className="flex flex-col items-center justify-between min-h-[135px]">
                             <div>
                               <p>Mengetahui,</p>
                               <p className="font-bold">{midSig.title}</p>
+                            </div>
+                            <div className="h-20 w-[195px] relative flex items-center justify-center my-1">
+                              {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                                <img
+                                  src={effectiveOfficialSig.schoolStampUrl}
+                                  alt="Stempel Sekolah"
+                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                                />
+                              )}
+                              {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
+                                <img
+                                  src={effectiveOfficialSig.kepalaSignatureUrl}
+                                  alt="Tanda Tangan Kepala Sekolah"
+                                  className="max-h-20 max-w-[140px] object-contain relative left-5 z-20"
+                                />
+                              )}
                             </div>
                             <div>
                               <p className="font-bold underline">{midSig.name}</p>
@@ -3995,10 +4119,19 @@ export default function StudentGradesView({
                           </div>
                         )}
 
-                        <div className="space-y-8">
+                        <div className="flex flex-col items-center justify-between min-h-[135px]">
                           <div>
                             <p>Cililin, {tanggalUpdateStr}</p>
                             <p className="font-bold">{teacherTitle}</p>
+                          </div>
+                          <div className="h-20 relative flex items-center justify-center my-1">
+                            {(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
+                              <img
+                                src={String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
+                                alt="Tanda Tangan Pegawai"
+                                className="max-h-20 max-w-[140px] object-contain relative z-10"
+                              />
+                            )}
                           </div>
                           <div>
                             <p className="font-bold underline">{teacherName}</p>

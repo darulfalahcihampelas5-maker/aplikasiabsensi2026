@@ -46,7 +46,9 @@ import {
   Timer,
   Award,
   Smartphone,
-  Laptop
+  Laptop,
+  Upload,
+  Lock
 } from 'lucide-react';
 import { 
   format, 
@@ -93,6 +95,16 @@ import { importExcelHelper } from './importExcelHelper';
 import ReportsView from './ReportsView';
 import IkiBulananView from './IkiBulananView';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  loadOfficialSignaturesFromFirestore,
+  saveOfficialSignaturesToFirestore,
+  getCachedPegawaiSignature,
+  cachePegawaiSignature,
+  processSignatureImageFile,
+  compressImageFile
+} from './signatureUtils';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
 
@@ -1140,12 +1152,20 @@ export default function App() {
       waliKelasClass: '',
       jumlahSiswaLakiLaki: '',
       jumlahSiswaPerempuan: '',
+      pegawaiSignatureUrl: getCachedPegawaiSignature(activeUserCustomData?.username?.toLowerCase().trim() || 'guest'),
       weightAttendance: 10,
       weightAssignments: 40,
       weightPTS: 25,
       weightASAS: 25
     };
   });
+
+  const [officialSignatures, setOfficialSignatures] = useState<OfficialSignaturesData>(() =>
+    getCachedOfficialSignatures()
+  );
+  const profileKepalaSigInputRef = useRef<HTMLInputElement>(null);
+  const profileStampInputRef = useRef<HTMLInputElement>(null);
+  const profilePegawaiSigInputRef = useRef<HTMLInputElement>(null);
 
   const [showIkiMobileWarningModal, setShowIkiMobileWarningModal] = useState(false);
 
@@ -1655,9 +1675,22 @@ export default function App() {
                setAvatarUrl(data.photoURL);
             }
             // Support both flat format and nested 'profileData' format for utmost reliability!
-            if (data.profileData) {
-               setProfileData((prev: typeof profileData) => ({ ...prev, ...data.profileData }));
-            } else if (data.namaGuruMapel || data.namaKepalaSekolah) {
+             if (data.profileData) {
+               const mergedPegawaiSig =
+                 data.profileData.pegawaiSignatureUrl ||
+                 data.pegawaiSignatureUrl ||
+                 getCachedPegawaiSignature(user.uid) ||
+                 '';
+               if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
+               setProfileData((prev: typeof profileData) => ({
+                 ...prev,
+                 ...data.profileData,
+                 pegawaiSignatureUrl: mergedPegawaiSig
+               }));
+             } else if (data.namaGuruMapel || data.namaKepalaSekolah || data.pegawaiSignatureUrl) {
+               const mergedPegawaiSig =
+                 data.pegawaiSignatureUrl || getCachedPegawaiSignature(user.uid) || '';
+               if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
                const flatProfile = {
                  namaGuruMapel: data.namaGuruMapel || '',
                  namaKepalaSekolah: data.namaKepalaSekolah || '',
@@ -1687,22 +1720,68 @@ export default function App() {
                  role: data.role || 'Guru Mapel',
                  waliKelasClass: data.waliKelasClass || '',
                  jumlahSiswaLakiLaki: data.jumlahSiswaLakiLaki || '',
-                 jumlahSiswaPerempuan: data.jumlahSiswaPerempuan || ''
+                 jumlahSiswaPerempuan: data.jumlahSiswaPerempuan || '',
+                 pegawaiSignatureUrl: mergedPegawaiSig
                };
                setProfileData((prev: typeof profileData) => ({ ...prev, ...flatProfile }));
-            }
+             }
 
-            if (data.classList && Array.isArray(data.classList)) {
-              setClassList(data.classList);
-            }
-          }
-          setClassListLoaded(true);
-        }).catch(error => {
-          if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
-          else console.warn('Failed to fetch user document or profile on auth state change:', error);
-          setClassListLoaded(true);
-        });
-        setIsAuthLoading(false);
+             if (data.classList && Array.isArray(data.classList)) {
+               setClassList(data.classList);
+             }
+           }
+           setClassListLoaded(true);
+         }).catch(error => {
+           if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
+           else console.warn('Failed to fetch user document or profile on auth state change:', error);
+           setClassListLoaded(true);
+         });
+
+         // Load shared official signatures (Headmaster TTD & Stamp) + fallback from user's iki_profiles
+         loadOfficialSignaturesFromFirestore(activeDb).then(async (official) => {
+           if (official) {
+             setOfficialSignatures(official);
+           }
+           try {
+             const ikiSnap = await getDoc(doc(activeDb, 'iki_profiles', user.uid));
+             if (ikiSnap.exists()) {
+               const ikiData = ikiSnap.data();
+               const ikiPegawaiSig = String(ikiData.pegawaiSignatureUrl || '');
+               if (ikiPegawaiSig) {
+                 cachePegawaiSignature(user.uid, ikiPegawaiSig);
+                 setProfileData((prev: typeof profileData) =>
+                   prev.pegawaiSignatureUrl
+                     ? prev
+                     : { ...prev, pegawaiSignatureUrl: ikiPegawaiSig }
+                 );
+               }
+               // Migrate legacy admin IKI signatures if official_signatures doc not populated yet
+               const emailLower = (user.email || '').toLowerCase().trim();
+               const customUname = (activeUserCustomDataRef.current?.username || '').toLowerCase().trim();
+               const isLikelyAdmin =
+                 emailLower === 'agan.parta@gmail.com' ||
+                 emailLower === 'admin@kaguci.com' ||
+                 emailLower.includes('agan') ||
+                 customUname === 'admin' ||
+                 customUname.includes('agan');
+               if (
+                 isLikelyAdmin &&
+                 (!official || (!official.kepalaSignatureUrl && !official.schoolStampUrl)) &&
+                 (ikiData.kepalaSignatureUrl || ikiData.schoolStampUrl)
+               ) {
+                 const migrated: OfficialSignaturesData = {
+                   kepalaSignatureUrl: String(official?.kepalaSignatureUrl || ikiData.kepalaSignatureUrl || ''),
+                   schoolStampUrl: String(official?.schoolStampUrl || ikiData.schoolStampUrl || '')
+                 };
+                 setOfficialSignatures(migrated);
+                 saveOfficialSignaturesToFirestore(activeDb, user.uid, migrated).catch(() => {});
+               }
+             }
+           } catch {
+             // ignore optional fallback read error
+           }
+         });
+         setIsAuthLoading(false);
       } else {
         setCurrentUser(null);
         setIsLoggedIn(false);
@@ -4170,6 +4249,7 @@ export default function App() {
             students={effectiveStudents}
             attendanceSessions={attendanceSessions}
             profileData={profileData}
+            officialSignatures={officialSignatures}
             activeDb={activeDb}
             activeAuth={activeAuth}
             trackOp={trackOp}
@@ -4184,6 +4264,7 @@ export default function App() {
             students={effectiveStudents}
             attendanceSessions={attendanceSessions}
             profileData={profileData}
+            officialSignatures={officialSignatures}
             activeDb={activeDb}
             activeAuth={activeAuth}
             trackOp={trackOp}
@@ -4202,6 +4283,12 @@ export default function App() {
             attendanceSessions={attendanceSessions}
             activeDb={activeDb}
             activeAuth={activeAuth}
+            isAdmin={isAdmin}
+            officialSignatures={officialSignatures}
+            onOfficialSignaturesUpdated={(updated) => setOfficialSignatures(updated)}
+            onPegawaiSignatureUpdated={(sigUrl) =>
+              setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: sigUrl }))
+            }
             showToast={showToast}
             onBack={() => setActiveTab('dashboard')}
           />
@@ -4709,6 +4796,215 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+
+                    {/* 7. Tanda Tangan Digital & Stempel Sekolah */}
+                    <div className="p-4 sm:p-5 bg-slate-50 border-2 border-slate-400 rounded-2xl shadow-xs space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#8dc63f]"></span>
+                          <span className="text-xs sm:text-sm font-bold text-slate-800">
+                            7. Berkas Tanda Tangan Digital &amp; Stempel Sekolah
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-md border border-emerald-200 self-start sm:self-auto">
+                          Tersimpan Permanen di Firebase (Semua Laporan)
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        {/* TTD Kepala Sekolah - Admin Only */}
+                        <div className={`p-3.5 rounded-xl border ${isAdmin ? 'bg-white border-slate-300' : 'bg-slate-100/90 border-slate-200 opacity-85'} space-y-2.5`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1">
+                              {!isAdmin && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                              <span>TTD Kepala Sekolah</span>
+                            </span>
+                            {isAdmin ? (
+                              officialSignatures.kepalaSignatureUrl && isProfileEditing && (
+                                <button
+                                  type="button"
+                                  onClick={() => setOfficialSignatures((prev) => ({ ...prev, kepalaSignatureUrl: '' }))}
+                                  className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                >
+                                  Hapus
+                                </button>
+                              )
+                            ) : (
+                              <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
+                                Khusus Admin
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                              {officialSignatures.kepalaSignatureUrl ? (
+                                <img src={officialSignatures.kepalaSignatureUrl} alt="TTD Kepala Sekolah" className="w-full h-full object-contain" />
+                              ) : (
+                                <FileText className="w-4 h-4 text-slate-400" />
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!isAdmin || !isProfileEditing}
+                              onClick={() => profileKepalaSigInputRef.current?.click()}
+                              className="flex-1 py-2 px-2.5 rounded-lg bg-slate-50 border border-slate-300 hover:border-[#8dc63f] text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-200/70 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                            >
+                              <Upload className="w-3.5 h-3.5 text-[#8dc63f]" />
+                              <span>{isAdmin ? 'Upload TTD' : 'Terkunci'}</span>
+                            </button>
+                            <input
+                              ref={profileKepalaSigInputRef}
+                              type="file"
+                              disabled={!isAdmin || !isProfileEditing}
+                              accept="image/png, image/jpeg"
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file || !isAdmin || !isProfileEditing) return;
+                                try {
+                                  const pngUrl = await processSignatureImageFile(file, 500);
+                                  setOfficialSignatures((prev) => ({ ...prev, kepalaSignatureUrl: pngUrl }));
+                                  showToast('TTD Kepala Sekolah siap disimpan (klik Simpan Data).', 'success');
+                                } catch (err) {
+                                  showToast((err as Error).message || 'Gagal memproses tanda tangan.', 'error');
+                                }
+                              }}
+                              className="hidden"
+                            />
+                          </div>
+                          {!isAdmin && (
+                            <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                              Hanya dapat diisi atau diubah oleh Admin.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Stempel Sekolah - Admin Only */}
+                        <div className={`p-3.5 rounded-xl border ${isAdmin ? 'bg-white border-slate-300' : 'bg-slate-100/90 border-slate-200 opacity-85'} space-y-2.5`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1">
+                              {!isAdmin && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                              <span>Stempel Sekolah</span>
+                            </span>
+                            {isAdmin ? (
+                              officialSignatures.schoolStampUrl && isProfileEditing && (
+                                <button
+                                  type="button"
+                                  onClick={() => setOfficialSignatures((prev) => ({ ...prev, schoolStampUrl: '' }))}
+                                  className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                >
+                                  Hapus
+                                </button>
+                              )
+                            ) : (
+                              <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
+                                Khusus Admin
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                              {officialSignatures.schoolStampUrl ? (
+                                <img src={officialSignatures.schoolStampUrl} alt="Stempel Sekolah" className="w-full h-full object-contain mix-blend-multiply" />
+                              ) : (
+                                <Building2 className="w-4 h-4 text-slate-400" />
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!isAdmin || !isProfileEditing}
+                              onClick={() => profileStampInputRef.current?.click()}
+                              className="flex-1 py-2 px-2.5 rounded-lg bg-slate-50 border border-slate-300 hover:border-[#8dc63f] text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-200/70 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                            >
+                              <Upload className="w-3.5 h-3.5 text-[#8dc63f]" />
+                              <span>{isAdmin ? 'Upload Stempel' : 'Terkunci'}</span>
+                            </button>
+                            <input
+                              ref={profileStampInputRef}
+                              type="file"
+                              disabled={!isAdmin || !isProfileEditing}
+                              accept="image/png, image/jpeg"
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file || !isAdmin || !isProfileEditing) return;
+                                try {
+                                  const stampUrl = await compressImageFile(file, 400, 0.85);
+                                  setOfficialSignatures((prev) => ({ ...prev, schoolStampUrl: stampUrl }));
+                                  showToast('Stempel Sekolah siap disimpan (klik Simpan Data).', 'success');
+                                } catch (err) {
+                                  showToast((err as Error).message || 'Gagal memproses gambar stempel.', 'error');
+                                }
+                              }}
+                              className="hidden"
+                            />
+                          </div>
+                          {!isAdmin && (
+                            <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                              Hanya dapat diisi atau diubah oleh Admin.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* TTD Pegawai yang Melaporkan - Editable by each user */}
+                        <div className="p-3.5 rounded-xl border bg-white border-slate-300 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800">TTD Pegawai Pelapor</span>
+                            {profileData.pegawaiSignatureUrl && isProfileEditing && (
+                              <button
+                                type="button"
+                                onClick={() => setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: '' }))}
+                                className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                Hapus
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                              {profileData.pegawaiSignatureUrl ? (
+                                <img src={profileData.pegawaiSignatureUrl} alt="TTD Pegawai" className="w-full h-full object-contain" />
+                              ) : (
+                                <UserIcon className="w-4 h-4 text-slate-400" />
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!isProfileEditing}
+                              onClick={() => profilePegawaiSigInputRef.current?.click()}
+                              className="flex-1 py-2 px-2.5 rounded-lg bg-slate-50 border border-slate-300 hover:border-[#8dc63f] text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                            >
+                              <Upload className="w-3.5 h-3.5 text-[#8dc63f]" />
+                              <span>Upload TTD</span>
+                            </button>
+                            <input
+                              ref={profilePegawaiSigInputRef}
+                              type="file"
+                              disabled={!isProfileEditing}
+                              accept="image/png, image/jpeg"
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file || !isProfileEditing) return;
+                                try {
+                                  const pngUrl = await processSignatureImageFile(file, 500);
+                                  setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: pngUrl }));
+                                  showToast('TTD Pegawai Pelapor siap disimpan (klik Simpan Data).', 'success');
+                                } catch (err) {
+                                  showToast((err as Error).message || 'Gagal memproses tanda tangan.', 'error');
+                                }
+                              }}
+                              className="hidden"
+                            />
+                          </div>
+                          <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                            {isProfileEditing
+                              ? 'Otomatis latar transparan PNG & dipakai di semua laporan.'
+                              : 'Klik "Edit Data" di atas untuk mengunggah/mengubah TTD Anda.'}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -5086,6 +5382,7 @@ export default function App() {
                             waliKelasClass: profileData.waliKelasClass || '',
                             jumlahSiswaLakiLaki: profileData.jumlahSiswaLakiLaki || 0,
                             jumlahSiswaPerempuan: profileData.jumlahSiswaPerempuan || 0,
+                            pegawaiSignatureUrl: profileData.pegawaiSignatureUrl || '',
                             weightAttendance: profileData.weightAttendance ?? 10,
                             weightAssignments: profileData.weightAssignments ?? 40,
                             weightPTS: profileData.weightPTS ?? 25,
@@ -5100,6 +5397,9 @@ export default function App() {
                             safeSetLocalStorage(`kaguci_profile_${activeUserCustomData.username.toLowerCase().trim()}`, JSON.stringify(cleanProfileData));
                           }
                           safeSetLocalStorage('kaguci_profile_cache', JSON.stringify(cleanProfileData));
+                          if (activeAuth.currentUser) {
+                            cachePegawaiSignature(activeAuth.currentUser.uid, cleanProfileData.pegawaiSignatureUrl || '');
+                          }
 
                           const savePayload = {
                             profileData: cleanProfileData, // Correct nested format
@@ -5120,12 +5420,26 @@ export default function App() {
                                     console.warn('Sync profile to activeDb users warning:', err);
                                   })
                               );
+                              if (isAdmin) {
+                                syncPromises.push(
+                                  saveOfficialSignaturesToFirestore(activeDb, activeAuth.currentUser.uid, officialSignatures)
+                                    .then((res) => {
+                                      if (res === 'quota' || res === 'timeout') syncQuotaErr = true;
+                                    })
+                                    .catch(err => {
+                                      if (isQuotaError(err)) syncQuotaErr = true;
+                                      console.warn('Sync official signatures warning:', err);
+                                    })
+                                );
+                              }
                             }
 
                             if (activeUserCustomData?.username) {
+                              const { pegawaiSignatureUrl: _omitSig, ...centralProfileCopy } = cleanProfileData;
+                              void _omitSig;
                               syncPromises.push(
                                 setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
-                                  profileData: cleanProfileData,
+                                  profileData: centralProfileCopy,
                                   ...(cleanProfileData.namaGuruMapel ? { fullname: cleanProfileData.namaGuruMapel } : {})
                                 }, { merge: true })
                                   .catch(err => {

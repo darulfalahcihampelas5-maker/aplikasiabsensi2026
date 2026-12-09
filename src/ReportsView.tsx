@@ -28,6 +28,12 @@ import StudentGradesView from './StudentGradesView';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
 import type { Firestore } from 'firebase/firestore';
 import type { Auth } from 'firebase/auth';
+import {
+  OfficialSignaturesData,
+  getCachedOfficialSignatures,
+  drawKepalaSignatureAndStampPdf,
+  drawPegawaiSignaturePdf
+} from './signatureUtils';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
 
@@ -80,7 +86,9 @@ interface ReportsViewProps {
     mataPelajaran2?: string;
     role?: string;
     waliKelasClass?: string;
+    pegawaiSignatureUrl?: string;
   };
+  officialSignatures?: OfficialSignaturesData;
   activeDb?: Firestore;
   activeAuth?: Auth;
   trackOp?: (type: 'read' | 'write', count?: number) => void;
@@ -96,6 +104,7 @@ export default function ReportsView({
   students, 
   attendanceSessions, 
   profileData, 
+  officialSignatures,
   activeDb,
   activeAuth,
   trackOp,
@@ -103,6 +112,8 @@ export default function ReportsView({
   initialFrame = 'presensi',
   onNavigateToProfile
 }: ReportsViewProps) {
+  const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
+  const pegawaiSigUrl = profileData?.pegawaiSignatureUrl || '';
   const isWaliKelas = profileData?.role === 'Wali Kelas';
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
@@ -694,7 +705,7 @@ export default function ReportsView({
     }
 
     setIsExporting(true);
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const isLandscape = data[0] && Object.keys(data[0]).length > 10;
         const doc = new jsPDF({ orientation: isLandscape ? 'landscape' : 'portrait' });
@@ -1011,7 +1022,7 @@ export default function ReportsView({
         }
 
         let sigY = statsY + 15;
-        if (sigY + 40 > pageHeight) {
+        if (sigY + 46 > pageHeight) {
            doc.addPage();
            sigY = 20;
         }
@@ -1043,6 +1054,10 @@ export default function ReportsView({
               ? `Guru Mata Pelajaran ${activeMapel}`
               : 'Guru Mata Pelajaran');
 
+        const sigImageY = sigY + 7;
+        const nameY = sigY + 27;
+        const nipY = sigY + 32;
+
         doc.setFont("helvetica", "normal");
         
         if (is3Signers) {
@@ -1054,36 +1069,71 @@ export default function ReportsView({
           // Kiri
           doc.text('Mengetahui,', leftX, sigY);
           doc.text(leftSigner.title, leftX, sigY + 5);
-          doc.text(leftSigner.name, leftX, sigY + 25);
-          if (leftSigner.nip) doc.text(leftSigner.nip, leftX, sigY + 30);
+          if (leftSignerRole === 'kepala_sekolah') {
+            await drawKepalaSignatureAndStampPdf(doc, {
+              x: leftX,
+              sigImageY,
+              kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+              schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+            });
+          }
+          doc.text(leftSigner.name, leftX, nameY);
+          if (leftSigner.nip) doc.text(leftSigner.nip, leftX, nipY);
 
           // Tengah
           doc.text('Mengetahui,', midX, sigY);
           doc.text(midSigner.title, midX, sigY + 5);
-          doc.text(midSigner.name, midX, sigY + 25);
-          if (midSigner.nip) doc.text(midSigner.nip, midX, sigY + 30);
+          if (midSignerRole === 'kepala_sekolah') {
+            await drawKepalaSignatureAndStampPdf(doc, {
+              x: midX,
+              sigImageY,
+              kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+              schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+            });
+          }
+          doc.text(midSigner.name, midX, nameY);
+          if (midSigner.nip) doc.text(midSigner.nip, midX, nipY);
 
           // Kanan
           doc.text(dateStr, rightX, sigY);
           doc.text(teacherLabel, rightX, sigY + 5);
-          doc.text(teacherName, rightX, sigY + 25);
-          if (teacherNIP) doc.text(teacherNIP, rightX, sigY + 30);
+          await drawPegawaiSignaturePdf(doc, {
+            x: rightX,
+            sigImageY,
+            pegawaiSignatureUrl: pegawaiSigUrl
+          });
+          doc.text(teacherName, rightX, nameY);
+          if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
         } else {
           // Format 1 atau 2 Tanda Tangan
           const activeLeft = leftSigner.enabled ? leftSigner : (midSigner.enabled ? midSigner : null);
+          const activeLeftRole = leftSigner.enabled ? leftSignerRole : (midSigner.enabled ? midSignerRole : 'none');
           const rightX = pageWidth - 80;
 
           if (activeLeft) {
             doc.text('Mengetahui,', 20, sigY);
             doc.text(activeLeft.title, 20, sigY + 5);
-            doc.text(activeLeft.name, 20, sigY + 25);
-            if (activeLeft.nip) doc.text(activeLeft.nip, 20, sigY + 30);
+            if (activeLeftRole === 'kepala_sekolah') {
+              await drawKepalaSignatureAndStampPdf(doc, {
+                x: 20,
+                sigImageY,
+                kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
+                schoolStampUrl: effectiveOfficialSig.schoolStampUrl
+              });
+            }
+            doc.text(activeLeft.name, 20, nameY);
+            if (activeLeft.nip) doc.text(activeLeft.nip, 20, nipY);
           }
 
           doc.text(dateStr, rightX, sigY);
           doc.text(teacherLabel, rightX, sigY + 5);
-          doc.text(teacherName, rightX, sigY + 25);
-          if (teacherNIP) doc.text(teacherNIP, rightX, sigY + 30);
+          await drawPegawaiSignaturePdf(doc, {
+            x: rightX,
+            sigImageY,
+            pegawaiSignatureUrl: pegawaiSigUrl
+          });
+          doc.text(teacherName, rightX, nameY);
+          if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
         }
 
         doc.save(`${fileName}.pdf`);
@@ -1170,6 +1220,7 @@ export default function ReportsView({
             trackOp={trackOp}
             showToast={showToast}
             profileData={profileData}
+            officialSignatures={effectiveOfficialSig}
           />
         ) : (
           <StudentGradesView
@@ -1177,6 +1228,7 @@ export default function ReportsView({
             students={students}
             attendanceSessions={attendanceSessions}
             profileData={profileData}
+            officialSignatures={effectiveOfficialSig}
             activeDb={activeDb}
             activeAuth={activeAuth}
             trackOp={trackOp}
@@ -1219,6 +1271,7 @@ export default function ReportsView({
             students={students}
             attendanceSessions={attendanceSessions}
             profileData={profileData}
+            officialSignatures={effectiveOfficialSig}
             defaultClass={profileData?.waliKelasClass || effectiveClassList[0]}
             showToast={showToast}
             onBackToClassReport={() => setSelectedClass(profileData?.waliKelasClass || effectiveClassList[0] || '')}
