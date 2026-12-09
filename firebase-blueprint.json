@@ -137,6 +137,34 @@
       },
       "required": ["fullname", "username", "password", "configText"]
     },
+    "iki_profile": {
+      "title": "IKI Profile & Kop Instansi",
+      "description": "Permanent saved profile, letterheader (Kop), employee details, and supervisor details for ASN Monthly IKI Report",
+      "type": "object",
+      "properties": {
+        "useCustomKop": { "type": "boolean" },
+        "cabangDinas": { "type": "string" },
+        "namaSekolah": { "type": "string" },
+        "alamatSekolah": { "type": "string" },
+        "kontakSekolah": { "type": "string" },
+        "logoPemprov": { "type": "string" },
+        "logoSekolah": { "type": "string" },
+        "namaPegawai": { "type": "string" },
+        "nipPegawai": { "type": "string" },
+        "pangkatGolongan": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "mapelTugasTambahan": { "type": "string" },
+        "namaAtasan": { "type": "string" },
+        "nipAtasan": { "type": "string" },
+        "jabatanAtasan": { "type": "string" },
+        "kotaTtd": { "type": "string" },
+        "tanggalTtd": { "type": "string" },
+        "isLocked": { "type": "boolean" },
+        "userId": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["useCustomKop", "cabangDinas", "namaSekolah", "namaPegawai", "jabatan", "isLocked", "userId", "updatedAt"]
+    },
     "test_connection": {
       "title": "Test Connection",
       "description": "Health check document for testing firestore connectivity",
@@ -176,6 +204,10 @@
     "/custom_accounts/{accountId}": {
       "schema": "custom_account",
       "description": "Collection mapping usernames to custom Firebase parameters and user lookups"
+    },
+    "/iki_profiles/{userId}": {
+      "schema": "iki_profile",
+      "description": "Permanent saved IKI Bulanan profile and Kop Instansi per user"
     }
   }
 }

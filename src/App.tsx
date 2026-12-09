@@ -44,7 +44,9 @@ import {
   Sparkles,
   Clock,
   Timer,
-  Award
+  Award,
+  Smartphone,
+  Laptop
 } from 'lucide-react';
 import { 
   format, 
@@ -1145,8 +1147,27 @@ export default function App() {
     };
   });
 
+  const [showIkiMobileWarningModal, setShowIkiMobileWarningModal] = useState(false);
+
   const handleOpenHomeroomReport = useCallback(() => {
     setActiveTab('homeroom_report');
+  }, []);
+
+  const handleOpenIkiBulanan = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const ua = navigator.userAgent || '';
+      const isChromebook = /CrOS/i.test(ua);
+      const isMobileUa = /Android|webOS|iPhone|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+      const isNarrowPhoneScreen = window.innerWidth < 768;
+      const isSmartphone =
+        !isChromebook && (isNarrowPhoneScreen || (isMobileUa && window.innerWidth < 900));
+
+      if (isSmartphone) {
+        setShowIkiMobileWarningModal(true);
+        return;
+      }
+    }
+    setActiveTab('iki_bulanan');
   }, []);
 
   const hasWelcomedRef = useRef(false);
@@ -3252,12 +3273,12 @@ export default function App() {
             id: 'iki_bulanan',
             label: 'IKI Bulanan',
             icon: Award,
-            color: 'text-blue-900',
-            activeBg: 'bg-blue-50/90 text-blue-900 ring-1 ring-blue-200/70',
-            iconBg: 'bg-[#0F2942] text-amber-400',
-            hoverBg: 'hover:bg-blue-50/40',
-            inactiveBg: 'bg-blue-50/60',
-            inactiveColor: 'text-[#1E3A8A]'
+            color: 'text-amber-600',
+            activeBg: 'bg-amber-50/80 text-amber-700 ring-1 ring-amber-200/60',
+            iconBg: 'bg-amber-500 text-white',
+            hoverBg: 'hover:bg-amber-50/40',
+            inactiveBg: 'bg-amber-50/50',
+            inactiveColor: 'text-amber-600'
           }
         ]
       : [])
@@ -3336,10 +3357,10 @@ export default function App() {
                   </button>
                   {!isWaliKelas && (
                     <button 
-                      onClick={() => setActiveTab('iki_bulanan')} 
-                      className="bg-[#0F2942] text-white hover:bg-[#1E3A8A] border border-amber-400/50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                      onClick={handleOpenIkiBulanan} 
+                      className="bg-white text-lime-800 hover:bg-lime-50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
-                      <Award className="w-5 h-5 shrink-0 text-amber-400" /> 
+                      <Award className="w-5 h-5 shrink-0 text-emerald-600" /> 
                       <span>IKI Bulanan</span>
                     </button>
                   )}
@@ -3776,21 +3797,21 @@ export default function App() {
                      </button>
                      {!isWaliKelas && (
                        <button 
-                         onClick={() => setActiveTab('iki_bulanan')}
-                         className="w-full p-4 sm:p-5 rounded-2xl border border-blue-200 bg-blue-50/40 hover:border-[#1E3A8A] hover:bg-blue-50 transition-colors flex items-center justify-between group cursor-pointer"
+                         onClick={handleOpenIkiBulanan}
+                         className="w-full p-4 sm:p-5 rounded-2xl border border-emerald-100 hover:border-emerald-300 hover:bg-emerald-50 transition-colors flex items-center justify-between group cursor-pointer"
                        >
                           <div className="flex items-center gap-4">
-                             <Award className="w-6 h-6 transition-colors text-[#1E3A8A] group-hover:text-[#0F2942]" />
+                             <Award className="w-6 h-6 transition-colors text-[#8dc63f] group-hover:text-emerald-600" />
                              <div className="text-left">
-                               <span className="block font-extrabold transition-colors text-[#0F2942]">
-                                 IKI Bulanan (ASN Jawa Barat)
+                               <span className="block font-bold transition-colors text-slate-600 group-hover:text-emerald-800">
+                                 IKI Bulanan ASN Jawa Barat
                                </span>
                                <span className="block text-[11px] font-medium text-slate-500">
                                  Generator Laporan Kinerja Bulanan Siap Cetak A4
                                </span>
                              </div>
                           </div>
-                          <ArrowRight className="w-5 h-5 transition-all text-[#1E3A8A] group-hover:translate-x-1" />
+                          <ArrowRight className="w-5 h-5 transition-all text-slate-300 group-hover:text-emerald-600 group-hover:translate-x-1" />
                        </button>
                      )}
                   </div>
@@ -7724,6 +7745,62 @@ export default function App() {
             </div>
           )}
         </AnimatePresence>
+
+        {/* Smartphone Recommendation Modal for IKI Bulanan */}
+        <AnimatePresence>
+          {showIkiMobileWarningModal && (
+            <div className="fixed inset-0 z-[210] flex items-center justify-center p-4">
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => setShowIkiMobileWarningModal(false)}
+                className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+              />
+              <motion.div
+                initial={{ scale: 0.94, opacity: 0, y: 16 }}
+                animate={{ scale: 1, opacity: 1, y: 0 }}
+                exit={{ scale: 0.94, opacity: 0, y: 16 }}
+                className="relative bg-white rounded-3xl p-6 sm:p-7 max-w-sm w-full shadow-2xl border border-slate-200 text-center"
+              >
+                <div className="w-16 h-16 bg-emerald-50 text-[#8dc63f] rounded-2xl flex items-center justify-center mx-auto mb-4 border-2 border-emerald-200">
+                  <div className="flex items-center gap-1">
+                    <Smartphone className="w-5 h-5 text-amber-500" />
+                    <Laptop className="w-6 h-6 text-emerald-700" />
+                  </div>
+                </div>
+                <h3 className="text-lg font-black text-slate-800 mb-2 tracking-tight">
+                  Rekomendasi Perangkat IKI Bulanan
+                </h3>
+                <p className="text-sm font-bold text-slate-800 leading-relaxed mb-2">
+                  Untuk penggunaan maksimal, gunakan perangkat Laptop atau Chromebook.
+                </p>
+                <p className="text-xs text-slate-600 leading-relaxed mb-6">
+                  Pengisian matriks RHK, penempelan link Drive, dan pratinjau dokumen cetak A4 akan tampil lebih luas dan nyaman di layar laptop atau Chromebook.
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowIkiMobileWarningModal(false)}
+                    className="w-full py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-colors cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowIkiMobileWarningModal(false);
+                      setActiveTab('iki_bulanan');
+                    }}
+                    className="w-full py-3 px-4 rounded-xl bg-[#8dc63f] hover:bg-[#7bc025] text-white font-extrabold text-xs transition-colors shadow-sm cursor-pointer"
+                  >
+                    Tetap Lanjutkan
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
       </main>
 
 
@@ -7736,7 +7813,11 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => {
+                if (item.id === 'iki_bulanan') {
+                  handleOpenIkiBulanan();
+                } else {
                   setActiveTab(item.id as 'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'iki_bulanan' | 'profile');
+                }
               }}
               className={`flex flex-col items-center justify-center gap-1.5 py-1.5 px-0.5 rounded-2xl text-xs font-bold transition-all duration-300 transform active:scale-95 group relative ${
                 isActive 

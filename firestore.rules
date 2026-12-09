@@ -59,5 +59,48 @@ service cloud.firestore {
     match /gradeWeights/{userId} {
       allow read, write: if isSignedIn() && request.auth.uid == userId;
     }
+
+    function isValidIkiProfile(data) {
+      return data.keys().hasAll([
+        'useCustomKop', 'cabangDinas', 'namaSekolah', 'alamatSekolah',
+        'kontakSekolah', 'logoPemprov', 'logoSekolah', 'namaPegawai',
+        'nipPegawai', 'pangkatGolongan', 'jabatan', 'mapelTugasTambahan',
+        'namaAtasan', 'nipAtasan', 'jabatanAtasan', 'kotaTtd',
+        'tanggalTtd', 'isLocked', 'userId', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'useCustomKop', 'cabangDinas', 'namaSekolah', 'alamatSekolah',
+        'kontakSekolah', 'logoPemprov', 'logoSekolah', 'namaPegawai',
+        'nipPegawai', 'pangkatGolongan', 'jabatan', 'mapelTugasTambahan',
+        'namaAtasan', 'nipAtasan', 'jabatanAtasan', 'kotaTtd',
+        'tanggalTtd', 'isLocked', 'userId', 'updatedAt'
+      ])
+      && data.userId == request.auth.uid
+      && data.useCustomKop is bool
+      && data.isLocked is bool
+      && data.cabangDinas is string && data.cabangDinas.size() <= 200
+      && data.namaSekolah is string && data.namaSekolah.size() <= 200
+      && data.alamatSekolah is string && data.alamatSekolah.size() <= 400
+      && data.kontakSekolah is string && data.kontakSekolah.size() <= 300
+      && data.logoPemprov is string && data.logoPemprov.size() <= 500000
+      && data.logoSekolah is string && data.logoSekolah.size() <= 500000
+      && data.namaPegawai is string && data.namaPegawai.size() <= 200
+      && data.nipPegawai is string && data.nipPegawai.size() <= 100
+      && data.pangkatGolongan is string && data.pangkatGolongan.size() <= 150
+      && data.jabatan in ['Guru Mata Pelajaran', 'Guru BK', 'Tenaga Kependidikan', 'Struktural']
+      && data.mapelTugasTambahan is string && data.mapelTugasTambahan.size() <= 200
+      && data.namaAtasan is string && data.namaAtasan.size() <= 200
+      && data.nipAtasan is string && data.nipAtasan.size() <= 100
+      && data.jabatanAtasan is string && data.jabatanAtasan.size() <= 150
+      && data.kotaTtd is string && data.kotaTtd.size() <= 100
+      && data.tanggalTtd is string && data.tanggalTtd.size() <= 100
+      && (data.updatedAt is string || data.updatedAt is timestamp);
+    }
+
+    // iki_profiles collection rules (permanent user IKI profile & Kop Instansi)
+    match /iki_profiles/{userId} {
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create, update: if isSignedIn() && request.auth.uid == userId && isValidIkiProfile(request.resource.data);
+    }
   }
 }
