@@ -69,6 +69,12 @@ import {
   cachePegawaiSignature,
   compressImageFile,
   processSignatureImageFile,
+  processStampImageFile,
+  ensureTransparentStampPng,
+  savePegawaiSignatureToFirestore,
+  trimSignatureWhitespace,
+  drawKepalaSignatureAndStampPdf,
+  drawPegawaiSignaturePdf,
   getImageDimensions,
   detectPdfImageFormat
 } from './signatureUtils';
@@ -487,6 +493,61 @@ export default function IkiBulananView({
     return base;
   });
 
+  const [trimmedKepalaSigUrl, setTrimmedKepalaSigUrl] = useState<string>(
+    profileKop.kepalaSignatureUrl || ''
+  );
+  const [trimmedPegawaiSigUrl, setTrimmedPegawaiSigUrl] = useState<string>(
+    profileKop.pegawaiSignatureUrl || ''
+  );
+  const [transparentStampUrl, setTransparentStampUrl] = useState<string>(
+    profileKop.schoolStampUrl || ''
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const raw = profileKop.kepalaSignatureUrl || '';
+    if (!raw) {
+      setTrimmedKepalaSigUrl('');
+      return;
+    }
+    trimSignatureWhitespace(raw).then((clean) => {
+      if (!cancelled) setTrimmedKepalaSigUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileKop.kepalaSignatureUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const raw = profileKop.pegawaiSignatureUrl || '';
+    if (!raw) {
+      setTrimmedPegawaiSigUrl('');
+      return;
+    }
+    trimSignatureWhitespace(raw).then((clean) => {
+      if (!cancelled) setTrimmedPegawaiSigUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileKop.pegawaiSignatureUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const raw = profileKop.schoolStampUrl || '';
+    if (!raw) {
+      setTransparentStampUrl('');
+      return;
+    }
+    ensureTransparentStampPng(raw).then((clean) => {
+      if (!cancelled) setTransparentStampUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileKop.schoolStampUrl]);
+
   const [isProfileLocked, setIsProfileLocked] = useState<boolean>(() => {
     try {
       const locked = localStorage.getItem(profileLockStorageKey);
@@ -658,13 +719,13 @@ export default function IkiBulananView({
     e: React.ChangeEvent<HTMLInputElement>,
     field: 'kepalaSignatureUrl' | 'pegawaiSignatureUrl' | 'schoolStampUrl'
   ) => {
-    if (isProfileLocked) {
-      e.target.value = '';
-      return;
-    }
     if ((field === 'kepalaSignatureUrl' || field === 'schoolStampUrl') && !isAdmin) {
       e.target.value = '';
       showToast?.('Tanda Tangan Kepala Sekolah dan Stempel hanya dapat diisi oleh Admin.', 'error');
+      return;
+    }
+    if ((field === 'kepalaSignatureUrl' || field === 'schoolStampUrl') && isProfileLocked) {
+      e.target.value = '';
       return;
     }
     const file = e.target.files?.[0];
@@ -672,13 +733,30 @@ export default function IkiBulananView({
     try {
       const processed =
         field === 'schoolStampUrl'
-          ? await compressImageFile(file, 400, 0.85)
+          ? await processStampImageFile(file, 400)
           : await processSignatureImageFile(file, 500);
       setProfileKop((prev) => ({ ...prev, [field]: processed }));
-      showToast?.(
-        'Berkas tanda tangan (latar belakang transparan) / stempel berhasil diperbarui. Klik Simpan.',
-        'success'
-      );
+      if (field === 'pegawaiSignatureUrl') {
+        const uid = activeAuth?.currentUser?.uid;
+        onPegawaiSignatureUpdated?.(processed);
+        await savePegawaiSignatureToFirestore(activeDb, uid, processed);
+        if (activeDb && uid && !isFirestoreQuotaBlocked()) {
+          setDoc(
+            doc(activeDb, 'iki_profiles', uid),
+            {
+              pegawaiSignatureUrl: processed,
+              updatedAt: new Date().toISOString()
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+        showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
+      } else {
+        showToast?.(
+          'Berkas tanda tangan / stempel (latar transparan) berhasil diperbarui. Klik Simpan.',
+          'success'
+        );
+      }
     } catch (err) {
       showToast?.((err as Error).message || 'Gagal mengunggah file tanda tangan/stempel.', 'error');
     } finally {
@@ -1225,7 +1303,7 @@ export default function IkiBulananView({
         showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
       } else {
         showToast?.(
-          'Gagal menyimpan Profil & Kop ke Firebase. Periksa koneksi atau izin akses.',
+          'Gagal menyimpan Profil & Kop ke Firebase. Periksa koneksi atau izin akun.',
           'error'
         );
         handleFirestoreError(err, OperationType.WRITE, `iki_profiles/${uid}`);
@@ -2285,13 +2363,14 @@ export default function IkiBulananView({
       });
     }
 
-    // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi di dalam margin A4 kanan-kiri)
+    // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi & Simetris di dalam margin A4)
     cursorY += 6;
     ensurePageSpace(50);
 
-    const sigBoxWidth = 68; // Lebar kotak tanda tangan sama persis kiri & kanan
-    const leftSigX = marginX + 12; // 28mm (menyisakan ruang 12mm agar stempel -6mm tetap di dalam A4)
-    const rightSigX = pageWidth - marginX - sigBoxWidth; // 126mm (persis sejajar margin kanan 194mm)
+    const sigBoxWidth = 68; // Lebar kotak tanda tangan kiri & kanan sama persis
+    const leftSigX = marginX + 12; // 28mm (menyisakan ruang agar stempel -6mm tetap di dalam A4)
+    const rightSigX = pageWidth - marginX - sigBoxWidth; // 126mm (sejajar margin kanan 194mm)
+    const rightCenterX = rightSigX + sigBoxWidth / 2; // 160mm (titik tengah simetris kolom Pegawai)
 
     doc.setFont('times', 'bold');
     doc.setFontSize(9.8);
@@ -2314,7 +2393,7 @@ export default function IkiBulananView({
     );
     doc.text('Mengetahui,', leftSigX, cursorY);
     kotaTanggalLines.forEach((line, i) => {
-      doc.text(line, rightSigX, cursorY + i * 4.2);
+      doc.text(line, rightCenterX, cursorY + i * 4.2, { align: 'center' });
     });
 
     cursorY += Math.max(kotaTanggalLines.length, 1) * 4.2 + 0.5;
@@ -2323,65 +2402,34 @@ export default function IkiBulananView({
       doc.text(line, leftSigX, cursorY + i * 4.2);
     });
     rightTitleLines.forEach((line, i) => {
-      doc.text(line, rightSigX, cursorY + i * 4.2);
+      doc.text(line, rightCenterX, cursorY + i * 4.2, { align: 'center' });
     });
 
     const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
-    if (profileKop.schoolStampUrl) {
-      try {
-        const dims = await getImageDimensions(profileKop.schoolStampUrl);
-        const stampW = 26;
-        const stampH = Math.min(24, (dims.height * stampW) / dims.width);
-        doc.addImage(
-          profileKop.schoolStampUrl,
-          detectPdfImageFormat(profileKop.schoolStampUrl),
-          leftSigX - 6,
-          sigImageY - 2,
-          stampW,
-          stampH
-        );
-      } catch {
-        // ignore
-      }
-    }
 
-    if (profileKop.kepalaSignatureUrl) {
-      try {
-        const dims = await getImageDimensions(profileKop.kepalaSignatureUrl);
-        const drawW = 44;
-        const drawH = Math.min(22, (dims.height * drawW) / dims.width);
-        doc.addImage(
-          profileKop.kepalaSignatureUrl,
-          detectPdfImageFormat(profileKop.kepalaSignatureUrl),
-          leftSigX + 19,
-          sigImageY,
-          drawW,
-          drawH
-        );
-      } catch {
-        // ignore
-      }
-    }
+    // Kepala Sekolah + Stempel: stempel di kiri, TTD Kepala Sekolah digeser ke kiri & sedikit menempel stempel
+    await drawKepalaSignatureAndStampPdf(doc, {
+      x: leftSigX,
+      sigImageY,
+      kepalaSignatureUrl: profileKop.kepalaSignatureUrl,
+      schoolStampUrl: profileKop.schoolStampUrl,
+      maxSigWidth: 40,
+      maxSigHeight: 19,
+      stampWidth: 25,
+      stampMaxHeight: 22
+    });
 
-    if (profileKop.pegawaiSignatureUrl) {
-      try {
-        const dims = await getImageDimensions(profileKop.pegawaiSignatureUrl);
-        const drawW = 44;
-        const drawH = Math.min(22, (dims.height * drawW) / dims.width);
-        doc.addImage(
-          profileKop.pegawaiSignatureUrl,
-          detectPdfImageFormat(profileKop.pegawaiSignatureUrl),
-          rightSigX + 1,
-          sigImageY,
-          drawW,
-          drawH
-        );
-      } catch {
-        // ignore
-      }
-    }
+    // Pegawai yang Melaporkan: TTD PNG tepat di tengah-tengah simetris dengan teks di atas & bawahnya
+    await drawPegawaiSignaturePdf(doc, {
+      x: rightSigX,
+      sigImageY,
+      pegawaiSignatureUrl: profileKop.pegawaiSignatureUrl,
+      maxSigWidth: 42,
+      maxSigHeight: 19,
+      centerX: rightCenterX
+    });
 
-    const nameY = sigImageY + 19;
+    const nameY = sigImageY + 20;
     const namaAtasanStr = profileKop.namaAtasan || '(__________________________________)';
     const namaPegawaiStr = profileKop.namaPegawai || '(__________________________________)';
 
@@ -2400,9 +2448,9 @@ export default function IkiBulananView({
 
     pegawaiNameLines.forEach((line, i) => {
       const yLine = nameY + i * 4.3;
-      doc.text(line, rightSigX, yLine);
+      doc.text(line, rightCenterX, yLine, { align: 'center' });
       const lineW = Math.min(sigBoxWidth, doc.getTextWidth(line));
-      doc.line(rightSigX, yLine + 0.8, rightSigX + lineW, yLine + 0.8);
+      doc.line(rightCenterX - lineW / 2, yLine + 0.8, rightCenterX + lineW / 2, yLine + 0.8);
     });
 
     const maxNameLines = Math.max(atasanNameLines.length, pegawaiNameLines.length, 1);
@@ -2423,7 +2471,7 @@ export default function IkiBulananView({
       doc.text(line, leftSigX, nipY + i * 4);
     });
     nipPegawaiLines.forEach((line, i) => {
-      doc.text(line, rightSigX, nipY + i * 4);
+      doc.text(line, rightCenterX, nipY + i * 4, { align: 'center' });
     });
 
     // 8. HALAMAN LAMPIRAN FOTO / DOKUMEN GAMBAR (Page 2+)
@@ -3928,14 +3976,27 @@ export default function IkiBulananView({
                       )}
                     </div>
 
-                    {/* Tanda Tangan Pegawai */}
+                    {/* Tanda Tangan Guru Mapel / Wali Kelas (Upload Sendiri) */}
                     <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-700">Tandatangan Pegawai Pelapor</span>
-                        {profileKop.pegawaiSignatureUrl && !isProfileLocked && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-700">TTD Guru Mapel / Wali Kelas</span>
+                        {profileKop.pegawaiSignatureUrl && (
                           <button
                             type="button"
-                            onClick={() => setProfileKop((p) => ({ ...p, pegawaiSignatureUrl: '' }))}
+                            onClick={async () => {
+                              setProfileKop((p) => ({ ...p, pegawaiSignatureUrl: '' }));
+                              onPegawaiSignatureUpdated?.('');
+                              const uid = activeAuth?.currentUser?.uid;
+                              await savePegawaiSignatureToFirestore(activeDb, uid, '');
+                              if (activeDb && uid && !isFirestoreQuotaBlocked()) {
+                                setDoc(
+                                  doc(activeDb, 'iki_profiles', uid),
+                                  { pegawaiSignatureUrl: '', updatedAt: new Date().toISOString() },
+                                  { merge: true }
+                                ).catch(() => {});
+                              }
+                              showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
+                            }}
                             className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
                           >
                             Hapus
@@ -3947,7 +4008,7 @@ export default function IkiBulananView({
                           {profileKop.pegawaiSignatureUrl ? (
                             <img
                               src={profileKop.pegawaiSignatureUrl}
-                              alt="TTD Pegawai"
+                              alt="TTD Guru Mapel / Wali Kelas"
                               className="w-full h-full object-contain"
                             />
                           ) : (
@@ -3956,22 +4017,23 @@ export default function IkiBulananView({
                         </div>
                         <button
                           type="button"
-                          disabled={isProfileLocked}
                           onClick={() => pegawaiSigInputRef.current?.click()}
-                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Upload TTD</span>
+                          <span>{profileKop.pegawaiSignatureUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
                         </button>
                         <input
                           ref={pegawaiSigInputRef}
                           type="file"
-                          disabled={isProfileLocked}
                           accept="image/png, image/jpeg"
                           onChange={(e) => handleUploadSignatureOrStamp(e, 'pegawaiSignatureUrl')}
                           className="hidden"
                         />
                       </div>
+                      <p className="text-[10px] text-slate-500 font-medium leading-tight">
+                        Dapat diunggah langsung oleh Guru Mapel / Wali Kelas &amp; tersimpan otomatis.
+                      </p>
                     </div>
                   </div>
                 </div>
@@ -5164,26 +5226,26 @@ export default function IkiBulananView({
                 {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Di Dalam Batas A4) */}
                 <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-6 text-[11px] sm:text-[11.5px] leading-snug">
                   <div className="flex justify-start pl-4 sm:pl-6 min-w-0">
-                    <div className="w-full max-w-[225px] text-left flex flex-col relative">
+                    <div className="w-full max-w-[235px] text-left flex flex-col relative">
                       <div className="min-h-[38px]">
                         <p>Mengetahui,</p>
                         <p className="font-bold break-words">
                           {profileKop.jabatanAtasan || 'Kepala Sekolah'}
                         </p>
                       </div>
-                      <div className="h-20 relative py-1">
-                        {profileKop.schoolStampUrl && (
+                      <div className="h-20 relative flex items-end py-1">
+                        {trimmedKepalaSigUrl && (
                           <img
-                            src={profileKop.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="max-h-24 max-w-[95px] object-contain absolute -left-5 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
+                            src={trimmedKepalaSigUrl}
+                            alt="Tanda Tangan Kepala Sekolah"
+                            className="max-h-[64px] max-w-[140px] object-contain absolute left-7 bottom-0.5 z-10"
                           />
                         )}
-                        {profileKop.kepalaSignatureUrl && (
+                        {(transparentStampUrl || profileKop.schoolStampUrl) && (
                           <img
-                            src={profileKop.kepalaSignatureUrl}
-                            alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-24 max-w-[140px] object-contain absolute left-16 top-0 z-20"
+                            src={transparentStampUrl || profileKop.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="max-h-20 max-w-[88px] object-contain absolute -left-6 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
                           />
                         )}
                       </div>
@@ -5197,20 +5259,20 @@ export default function IkiBulananView({
                   </div>
 
                   <div className="flex justify-end pr-1 sm:pr-2 min-w-0">
-                    <div className="w-full max-w-[225px] text-left flex flex-col">
-                      <div className="min-h-[38px]">
+                    <div className="w-full max-w-[235px] text-center flex flex-col items-center">
+                      <div className="min-h-[38px] w-full">
                         <p className="break-words">
                           {profileKop.kotaTtd || 'Cililin'},{' '}
                           {profileKop.tanggalTtd || getFormattedTodayIndonesian()}
                         </p>
                         <p className="font-bold">Pegawai yang Melaporkan,</p>
                       </div>
-                      <div className="h-20 relative flex items-center justify-start py-1">
-                        {profileKop.pegawaiSignatureUrl && (
+                      <div className="h-20 w-full relative flex items-center justify-center py-1">
+                        {trimmedPegawaiSigUrl && (
                           <img
-                            src={profileKop.pegawaiSignatureUrl}
+                            src={trimmedPegawaiSigUrl}
                             alt="Tanda Tangan Pegawai"
-                            className="max-h-24 max-w-[155px] object-contain relative z-10"
+                            className="max-h-18 max-w-[145px] object-contain mx-auto relative z-10"
                           />
                         )}
                       </div>

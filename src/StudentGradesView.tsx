@@ -21,7 +21,9 @@ import {
   Sliders,
   Eye,
   AlertCircle,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Upload,
+  Lock
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
@@ -37,7 +39,10 @@ import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
   drawKepalaSignatureAndStampPdf,
-  drawPegawaiSignaturePdf
+  drawPegawaiSignaturePdf,
+  processSignatureImageFile,
+  savePegawaiSignatureToFirestore,
+  ensureTransparentStampPng
 } from './signatureUtils';
 
 export type SignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
@@ -117,6 +122,7 @@ interface StudentGradesViewProps {
   trackOp?: (type: 'read' | 'write', count?: number) => void;
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
   initialSubTab?: 'input' | 'preview';
+  onPegawaiSignatureUpdated?: (sigUrl: string) => void;
 }
 
 const safeSetLocalStorage = (key: string, value: string) => {
@@ -137,9 +143,50 @@ export default function StudentGradesView({
   activeAuth,
   trackOp,
   showToast,
-  initialSubTab = 'input'
+  initialSubTab = 'input',
+  onPegawaiSignatureUpdated
 }: StudentGradesViewProps) {
   const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
+  const [localPegawaiSigUrl, setLocalPegawaiSigUrl] = useState<string>(profileData?.pegawaiSignatureUrl || '');
+  useEffect(() => {
+    setLocalPegawaiSigUrl(profileData?.pegawaiSignatureUrl || '');
+  }, [profileData?.pegawaiSignatureUrl]);
+  const [transparentStampUrl, setTransparentStampUrl] = useState<string>(effectiveOfficialSig.schoolStampUrl || '');
+  useEffect(() => {
+    let cancelled = false;
+    const raw = effectiveOfficialSig.schoolStampUrl || '';
+    if (!raw) {
+      setTransparentStampUrl('');
+      return;
+    }
+    ensureTransparentStampPng(raw).then((clean) => {
+      if (!cancelled) setTransparentStampUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveOfficialSig.schoolStampUrl]);
+
+  const gradesPegawaiSigInputRef = useRef<HTMLInputElement>(null);
+
+  const handleSelfSignatureChange = async (nextUrl: string) => {
+    setLocalPegawaiSigUrl(nextUrl);
+    onPegawaiSignatureUpdated?.(nextUrl);
+    await savePegawaiSignatureToFirestore(activeDb, activeAuth?.currentUser?.uid, nextUrl);
+  };
+
+  const handleUploadSelfSignatureFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const pngUrl = await processSignatureImageFile(file, 500);
+      await handleSelfSignatureChange(pngUrl);
+      showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
+    } catch (err) {
+      showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
+    }
+  };
   // Effective profile data from props or local storage fallback
   const effectiveProfile: ProfileRecord = useMemo(() => {
     if (profileData && (profileData.mataPelajaran || profileData.tahunPelajaran)) {
@@ -2133,7 +2180,7 @@ export default function StudentGradesView({
     const midSigner = getSignerDetails(midSignerRole);
     const is3Signers = leftSigner.enabled && midSigner.enabled;
     const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo(mapel);
-    const pegawaiSigUrl = String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
+    const pegawaiSigUrl = localPegawaiSigUrl || String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
 
     const d = new Date();
     const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
@@ -3273,114 +3320,174 @@ export default function StudentGradesView({
                       const is3Sig = leftSig.enabled && midSig.enabled;
                       const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo();
                       const dateNowStr = format(new Date(), 'dd MMMM yyyy', { locale: id });
-                      const pegawaiSigUrl = String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
+                      const pegawaiSigUrl = localPegawaiSigUrl || String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl || '');
+                      const stampImgUrl = transparentStampUrl || effectiveOfficialSig.schoolStampUrl;
 
                       return (
-                        <div className={`p-6 sm:p-8 bg-white border-2 border-dashed border-slate-200 rounded-3xl grid gap-8 text-center text-xs ${
-                          is3Sig ? 'grid-cols-1 md:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2'
-                        }`}>
-                          {/* Kiri */}
-                          {leftSig.enabled ? (
+                        <div className="space-y-4">
+                          <div className={`p-6 sm:p-8 bg-white border-2 border-dashed border-slate-200 rounded-3xl grid gap-8 text-center text-xs ${
+                            is3Sig ? 'grid-cols-1 md:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2'
+                          }`}>
+                            {/* Kiri */}
+                            {leftSig.enabled ? (
+                              <div className="flex flex-col items-center justify-between min-h-[160px]">
+                                <div>
+                                  <p className="text-slate-600 font-medium">Mengetahui,</p>
+                                  <p className="font-extrabold text-slate-800">{leftSig.title}</p>
+                                </div>
+                                <div className="h-20 w-[210px] relative flex items-end justify-center my-2">
+                                  {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
+                                    <img
+                                      src={effectiveOfficialSig.kepalaSignatureUrl}
+                                      alt="Tanda Tangan Kepala Sekolah"
+                                      className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
+                                    />
+                                  ) : (
+                                    leftSignerRole === 'kepala_sekolah' ? (
+                                      <span className="text-amber-700/80 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 self-center">
+                                        <Lock className="w-3 h-3" /> Khusus Admin
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-300 italic text-[11px] self-center">(Ruang Tanda Tangan)</span>
+                                    )
+                                  )}
+                                  {leftSignerRole === 'kepala_sekolah' && stampImgUrl && (
+                                    <img
+                                      src={stampImgUrl}
+                                      alt="Stempel Sekolah"
+                                      className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
+                                    />
+                                  )}
+                                </div>
+                                <div>
+                                  <p className="font-black text-slate-900 underline text-sm tracking-wide">{leftSig.name}</p>
+                                  {leftSig.nip ? (
+                                    <p className="text-slate-600 font-semibold text-[11px]">{leftSig.nip}</p>
+                                  ) : (
+                                    <p className="text-slate-400 text-[11px]">-</p>
+                                  )}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="hidden sm:block"></div>
+                            )}
+
+                            {/* Tengah (jika 3 TTD) */}
+                            {is3Sig && (
+                              <div className="flex flex-col items-center justify-between min-h-[160px]">
+                                <div>
+                                  <p className="text-slate-600 font-medium">Mengetahui,</p>
+                                  <p className="font-extrabold text-slate-800">{midSig.title}</p>
+                                </div>
+                                <div className="h-20 w-[210px] relative flex items-end justify-center my-2">
+                                  {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
+                                    <img
+                                      src={effectiveOfficialSig.kepalaSignatureUrl}
+                                      alt="Tanda Tangan Kepala Sekolah"
+                                      className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
+                                    />
+                                  ) : (
+                                    midSignerRole === 'kepala_sekolah' ? (
+                                      <span className="text-amber-700/80 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 self-center">
+                                        <Lock className="w-3 h-3" /> Khusus Admin
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-300 italic text-[11px] self-center">(Ruang Tanda Tangan)</span>
+                                    )
+                                  )}
+                                  {midSignerRole === 'kepala_sekolah' && stampImgUrl && (
+                                    <img
+                                      src={stampImgUrl}
+                                      alt="Stempel Sekolah"
+                                      className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
+                                    />
+                                  )}
+                                </div>
+                                <div>
+                                  <p className="font-black text-slate-900 underline text-sm tracking-wide">{midSig.name}</p>
+                                  {midSig.nip ? (
+                                    <p className="text-slate-600 font-semibold text-[11px]">{midSig.nip}</p>
+                                  ) : (
+                                    <p className="text-slate-400 text-[11px]">-</p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Kanan: Guru Mata Pelajaran / Wali Kelas */}
                             <div className="flex flex-col items-center justify-between min-h-[160px]">
                               <div>
-                                <p className="text-slate-600 font-medium">Mengetahui,</p>
-                                <p className="font-extrabold text-slate-800">{leftSig.title}</p>
+                                <p className="text-slate-600 font-medium">Cililin, {dateNowStr}</p>
+                                <p className="font-extrabold text-slate-800">{teacherTitle}</p>
                               </div>
-                              <div className="h-20 w-[210px] relative flex items-center justify-center my-2">
-                                {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
+                              <div className="h-20 relative flex items-center justify-center my-2">
+                                {pegawaiSigUrl ? (
                                   <img
-                                    src={effectiveOfficialSig.schoolStampUrl}
-                                    alt="Stempel Sekolah"
-                                    className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                                  />
-                                )}
-                                {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
-                                  <img
-                                    src={effectiveOfficialSig.kepalaSignatureUrl}
-                                    alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                                    src={pegawaiSigUrl}
+                                    alt="Tanda Tangan Pegawai"
+                                    className="max-h-24 max-w-[150px] object-contain relative z-10"
                                   />
                                 ) : (
-                                  leftSignerRole !== 'kepala_sekolah' && (
-                                    <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
-                                  )
+                                  <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
                                 )}
                               </div>
                               <div>
-                                <p className="font-black text-slate-900 underline text-sm tracking-wide">{leftSig.name}</p>
-                                {leftSig.nip ? (
-                                  <p className="text-slate-600 font-semibold text-[11px]">{leftSig.nip}</p>
+                                <p className="font-black text-slate-900 underline text-sm tracking-wide">{teacherName}</p>
+                                {teacherNIP ? (
+                                  <p className="text-slate-600 font-semibold text-[11px]">{teacherNIP}</p>
                                 ) : (
                                   <p className="text-slate-400 text-[11px]">-</p>
                                 )}
                               </div>
                             </div>
-                          ) : (
-                            <div className="hidden sm:block"></div>
-                          )}
+                          </div>
 
-                          {/* Tengah (jika 3 TTD) */}
-                          {is3Sig && (
-                            <div className="flex flex-col items-center justify-between min-h-[160px]">
-                              <div>
-                                <p className="text-slate-600 font-medium">Mengetahui,</p>
-                                <p className="font-extrabold text-slate-800">{midSig.title}</p>
-                              </div>
-                              <div className="h-20 w-[210px] relative flex items-center justify-center my-2">
-                                {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
-                                  <img
-                                    src={effectiveOfficialSig.schoolStampUrl}
-                                    alt="Stempel Sekolah"
-                                    className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                                  />
-                                )}
-                                {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl ? (
-                                  <img
-                                    src={effectiveOfficialSig.kepalaSignatureUrl}
-                                    alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
-                                  />
+                          {/* Upload TTD Guru Mapel / Wali Kelas Sendiri */}
+                          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                              <div className="w-14 h-10 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                                {pegawaiSigUrl ? (
+                                  <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
                                 ) : (
-                                  midSignerRole !== 'kepala_sekolah' && (
-                                    <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
-                                  )
+                                  <UserCheck className="w-4 h-4 text-slate-400" />
                                 )}
                               </div>
                               <div>
-                                <p className="font-black text-slate-900 underline text-sm tracking-wide">{midSig.name}</p>
-                                {midSig.nip ? (
-                                  <p className="text-slate-600 font-semibold text-[11px]">{midSig.nip}</p>
-                                ) : (
-                                  <p className="text-slate-400 text-[11px]">-</p>
-                                )}
+                                <p className="text-xs font-bold text-slate-800">TTD Guru Mata Pelajaran / Wali Kelas (Upload Sendiri)</p>
+                                <p className="text-[10.5px] text-slate-500 flex items-center gap-1">
+                                  <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                                  <span>TTD Kepala Sekolah &amp; Stempel hanya dapat diisi oleh Admin.</span>
+                                </p>
                               </div>
                             </div>
-                          )}
-
-                          {/* Kanan: Guru Mata Pelajaran / Wali Kelas */}
-                          <div className="flex flex-col items-center justify-between min-h-[160px]">
-                            <div>
-                              <p className="text-slate-600 font-medium">Cililin, {dateNowStr}</p>
-                              <p className="font-extrabold text-slate-800">{teacherTitle}</p>
-                            </div>
-                            <div className="h-20 relative flex items-center justify-center my-2">
-                              {pegawaiSigUrl ? (
-                                <img
-                                  src={pegawaiSigUrl}
-                                  alt="Tanda Tangan Pegawai"
-                                  className="max-h-24 max-w-[150px] object-contain relative z-10"
-                                />
-                              ) : (
-                                <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => gradesPegawaiSigInputRef.current?.click()}
+                                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                              >
+                                <Upload className="w-3.5 h-3.5" />
+                                <span>{pegawaiSigUrl ? 'Ganti TTD Saya' : 'Upload TTD Saya'}</span>
+                              </button>
+                              {pegawaiSigUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleSelfSignatureChange('');
+                                    showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
+                                  }}
+                                  className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer"
+                                >
+                                  Hapus
+                                </button>
                               )}
-                            </div>
-                            <div>
-                              <p className="font-black text-slate-900 underline text-sm tracking-wide">{teacherName}</p>
-                              {teacherNIP ? (
-                                <p className="text-slate-600 font-semibold text-[11px]">{teacherNIP}</p>
-                              ) : (
-                                <p className="text-slate-400 text-[11px]">-</p>
-                              )}
+                              <input
+                                ref={gradesPegawaiSigInputRef}
+                                type="file"
+                                accept="image/png, image/jpeg"
+                                onChange={handleUploadSelfSignatureFile}
+                                className="hidden"
+                              />
                             </div>
                           </div>
                         </div>
@@ -4065,19 +4172,19 @@ export default function StudentGradesView({
                               <p>Mengetahui,</p>
                               <p className="font-bold">{leftSig.title}</p>
                             </div>
-                            <div className="h-20 w-[195px] relative flex items-center justify-center my-1">
-                              {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
-                                <img
-                                  src={effectiveOfficialSig.schoolStampUrl}
-                                  alt="Stempel Sekolah"
-                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                                />
-                              )}
+                            <div className="h-20 w-[195px] relative flex items-end justify-center my-1">
                               {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
                                 <img
                                   src={effectiveOfficialSig.kepalaSignatureUrl}
                                   alt="Tanda Tangan Kepala Sekolah"
-                                  className="max-h-20 max-w-[140px] object-contain relative left-5 z-20"
+                                  className="max-h-[60px] max-w-[140px] object-contain relative left-2 translate-y-1 z-10"
+                                />
+                              )}
+                              {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                                <img
+                                  src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                                  alt="Stempel Sekolah"
+                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
                                 />
                               )}
                             </div>
@@ -4096,19 +4203,19 @@ export default function StudentGradesView({
                               <p>Mengetahui,</p>
                               <p className="font-bold">{midSig.title}</p>
                             </div>
-                            <div className="h-20 w-[195px] relative flex items-center justify-center my-1">
-                              {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
-                                <img
-                                  src={effectiveOfficialSig.schoolStampUrl}
-                                  alt="Stempel Sekolah"
-                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                                />
-                              )}
+                            <div className="h-20 w-[195px] relative flex items-end justify-center my-1">
                               {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
                                 <img
                                   src={effectiveOfficialSig.kepalaSignatureUrl}
                                   alt="Tanda Tangan Kepala Sekolah"
-                                  className="max-h-20 max-w-[140px] object-contain relative left-5 z-20"
+                                  className="max-h-[60px] max-w-[140px] object-contain relative left-2 translate-y-1 z-10"
+                                />
+                              )}
+                              {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                                <img
+                                  src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                                  alt="Stempel Sekolah"
+                                  className="max-h-20 max-w-[85px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
                                 />
                               )}
                             </div>
@@ -4125,9 +4232,9 @@ export default function StudentGradesView({
                             <p className="font-bold">{teacherTitle}</p>
                           </div>
                           <div className="h-20 relative flex items-center justify-center my-1">
-                            {(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
+                            {(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
                               <img
-                                src={String(effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
+                                src={String(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
                                 alt="Tanda Tangan Pegawai"
                                 className="max-h-20 max-w-[140px] object-contain relative z-10"
                               />

@@ -103,7 +103,8 @@ import {
   getCachedPegawaiSignature,
   cachePegawaiSignature,
   processSignatureImageFile,
-  compressImageFile
+  processStampImageFile,
+  savePegawaiSignatureToFirestore
 } from './signatureUtils';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
@@ -1166,6 +1167,31 @@ export default function App() {
   const profileKepalaSigInputRef = useRef<HTMLInputElement>(null);
   const profileStampInputRef = useRef<HTMLInputElement>(null);
   const profilePegawaiSigInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePegawaiSignatureUpdated = useCallback(
+    (sigUrl: string) => {
+      setProfileData((prev: typeof profileData) => {
+        const next = { ...prev, pegawaiSignatureUrl: sigUrl };
+        try {
+          if (activeUserCustomData?.username) {
+            safeSetLocalStorage(
+              `kaguci_profile_${activeUserCustomData.username.toLowerCase().trim()}`,
+              JSON.stringify(next)
+            );
+          }
+          safeSetLocalStorage('kaguci_profile_cache', JSON.stringify(next));
+        } catch {
+          // ignore localStorage write error
+        }
+        return next;
+      });
+      if (activeAuth.currentUser) {
+        cachePegawaiSignature(activeAuth.currentUser.uid, sigUrl);
+        savePegawaiSignatureToFirestore(activeDb, activeAuth.currentUser.uid, sigUrl).catch(() => {});
+      }
+    },
+    [activeUserCustomData?.username, activeAuth, activeDb]
+  );
 
   const [showIkiMobileWarningModal, setShowIkiMobileWarningModal] = useState(false);
 
@@ -4255,6 +4281,7 @@ export default function App() {
             trackOp={trackOp}
             showToast={showToast}
             onNavigateToProfile={() => setActiveTab('profile')}
+            onPegawaiSignatureUpdated={handlePegawaiSignatureUpdated}
           />
         );
       case 'homeroom_report':
@@ -4271,6 +4298,7 @@ export default function App() {
             showToast={showToast}
             initialFrame="wali_kelas"
             onNavigateToProfile={() => setActiveTab('profile')}
+            onPegawaiSignatureUpdated={handlePegawaiSignatureUpdated}
           />
         );
       case 'iki_bulanan':
@@ -4286,9 +4314,7 @@ export default function App() {
             isAdmin={isAdmin}
             officialSignatures={officialSignatures}
             onOfficialSignaturesUpdated={(updated) => setOfficialSignatures(updated)}
-            onPegawaiSignatureUpdated={(sigUrl) =>
-              setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: sigUrl }))
-            }
+            onPegawaiSignatureUpdated={handlePegawaiSignatureUpdated}
             showToast={showToast}
             onBack={() => setActiveTab('dashboard')}
           />
@@ -4929,9 +4955,9 @@ export default function App() {
                                 e.target.value = '';
                                 if (!file || !isAdmin || !isProfileEditing) return;
                                 try {
-                                  const stampUrl = await compressImageFile(file, 400, 0.85);
+                                  const stampUrl = await processStampImageFile(file, 400);
                                   setOfficialSignatures((prev) => ({ ...prev, schoolStampUrl: stampUrl }));
-                                  showToast('Stempel Sekolah siap disimpan (klik Simpan Data).', 'success');
+                                  showToast('Stempel Sekolah (transparan) siap disimpan (klik Simpan Data).', 'success');
                                 } catch (err) {
                                   showToast((err as Error).message || 'Gagal memproses gambar stempel.', 'error');
                                 }
@@ -4946,14 +4972,17 @@ export default function App() {
                           )}
                         </div>
 
-                        {/* TTD Pegawai yang Melaporkan - Editable by each user */}
+                        {/* TTD Guru Mapel / Wali Kelas - Dapat diunggah sendiri oleh setiap user */}
                         <div className="p-3.5 rounded-xl border bg-white border-slate-300 space-y-2.5">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-slate-800">TTD Pegawai Pelapor</span>
-                            {profileData.pegawaiSignatureUrl && isProfileEditing && (
+                            <span className="text-xs font-bold text-slate-800">TTD Guru Mapel / Wali Kelas</span>
+                            {profileData.pegawaiSignatureUrl && (
                               <button
                                 type="button"
-                                onClick={() => setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: '' }))}
+                                onClick={() => {
+                                  handlePegawaiSignatureUpdated('');
+                                  showToast('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
+                                }}
                                 className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
                               >
                                 Hapus
@@ -4963,33 +4992,31 @@ export default function App() {
                           <div className="flex items-center gap-2.5">
                             <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
                               {profileData.pegawaiSignatureUrl ? (
-                                <img src={profileData.pegawaiSignatureUrl} alt="TTD Pegawai" className="w-full h-full object-contain" />
+                                <img src={profileData.pegawaiSignatureUrl} alt="TTD Guru Mapel / Wali Kelas" className="w-full h-full object-contain" />
                               ) : (
                                 <UserIcon className="w-4 h-4 text-slate-400" />
                               )}
                             </div>
                             <button
                               type="button"
-                              disabled={!isProfileEditing}
                               onClick={() => profilePegawaiSigInputRef.current?.click()}
-                              className="flex-1 py-2 px-2.5 rounded-lg bg-slate-50 border border-slate-300 hover:border-[#8dc63f] text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                              className="flex-1 py-2 px-2.5 rounded-lg bg-slate-50 border border-slate-300 hover:border-[#8dc63f] text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
                             >
                               <Upload className="w-3.5 h-3.5 text-[#8dc63f]" />
-                              <span>Upload TTD</span>
+                              <span>{profileData.pegawaiSignatureUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
                             </button>
                             <input
                               ref={profilePegawaiSigInputRef}
                               type="file"
-                              disabled={!isProfileEditing}
                               accept="image/png, image/jpeg"
                               onChange={async (e) => {
                                 const file = e.target.files?.[0];
                                 e.target.value = '';
-                                if (!file || !isProfileEditing) return;
+                                if (!file) return;
                                 try {
                                   const pngUrl = await processSignatureImageFile(file, 500);
-                                  setProfileData((p: typeof profileData) => ({ ...p, pegawaiSignatureUrl: pngUrl }));
-                                  showToast('TTD Pegawai Pelapor siap disimpan (klik Simpan Data).', 'success');
+                                  handlePegawaiSignatureUpdated(pngUrl);
+                                  showToast('TTD Guru Mapel / Wali Kelas berhasil diunggah & tersimpan otomatis.', 'success');
                                 } catch (err) {
                                   showToast((err as Error).message || 'Gagal memproses tanda tangan.', 'error');
                                 }
@@ -4998,9 +5025,7 @@ export default function App() {
                             />
                           </div>
                           <p className="text-[10px] text-slate-500 font-medium leading-tight">
-                            {isProfileEditing
-                              ? 'Otomatis latar transparan PNG & dipakai di semua laporan.'
-                              : 'Klik "Edit Data" di atas untuk mengunggah/mengubah TTD Anda.'}
+                            Upload sendiri (otomatis PNG transparan) &amp; langsung tersimpan untuk semua laporan.
                           </p>
                         </div>
                       </div>

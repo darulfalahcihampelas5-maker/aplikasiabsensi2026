@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { 
   Calendar, 
   User as UserIcon, 
@@ -11,20 +11,28 @@ import {
   Info,
   ZoomIn,
   ZoomOut,
-  RotateCcw
+  RotateCcw,
+  Upload,
+  Trash2,
+  Lock
 } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { id } from 'date-fns/locale';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
+import type { Firestore } from 'firebase/firestore';
+import type { Auth } from 'firebase/auth';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses } from './classSortUtils';
 import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
   drawKepalaSignatureAndStampPdf,
-  drawPegawaiSignaturePdf
+  drawPegawaiSignaturePdf,
+  processSignatureImageFile,
+  savePegawaiSignatureToFirestore,
+  ensureTransparentStampPng
 } from './signatureUtils';
 
 export interface StudentRecapItem {
@@ -79,8 +87,11 @@ interface StudentAttendanceRecapViewProps {
     pegawaiSignatureUrl?: string;
   };
   officialSignatures?: OfficialSignaturesData;
+  activeDb?: Firestore;
+  activeAuth?: Auth;
   defaultClass?: string;
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
+  onPegawaiSignatureUpdated?: (sigUrl: string) => void;
   onBackToClassReport?: () => void;
 }
 
@@ -89,12 +100,56 @@ export default function StudentAttendanceRecapView({
   attendanceSessions,
   profileData,
   officialSignatures,
+  activeDb,
+  activeAuth,
   defaultClass,
   showToast,
+  onPegawaiSignatureUpdated,
   onBackToClassReport
 }: StudentAttendanceRecapViewProps) {
   const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
-  const pegawaiSigUrl = profileData?.pegawaiSignatureUrl || '';
+  const [localPegawaiSigUrl, setLocalPegawaiSigUrl] = useState<string>(profileData?.pegawaiSignatureUrl || '');
+  useEffect(() => {
+    setLocalPegawaiSigUrl(profileData?.pegawaiSignatureUrl || '');
+  }, [profileData?.pegawaiSignatureUrl]);
+  const [transparentStampUrl, setTransparentStampUrl] = useState<string>(effectiveOfficialSig.schoolStampUrl || '');
+  useEffect(() => {
+    let cancelled = false;
+    const raw = effectiveOfficialSig.schoolStampUrl || '';
+    if (!raw) {
+      setTransparentStampUrl('');
+      return;
+    }
+    ensureTransparentStampPng(raw).then((clean) => {
+      if (!cancelled) setTransparentStampUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveOfficialSig.schoolStampUrl]);
+
+  const pegawaiSigUrl = localPegawaiSigUrl;
+  const pegawaiSigUploadRef = useRef<HTMLInputElement>(null);
+
+  const handleSelfSignatureChange = async (nextUrl: string) => {
+    setLocalPegawaiSigUrl(nextUrl);
+    onPegawaiSignatureUpdated?.(nextUrl);
+    await savePegawaiSignatureToFirestore(activeDb, activeAuth?.currentUser?.uid, nextUrl);
+  };
+
+  const handleUploadSelfSignatureFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const pngUrl = await processSignatureImageFile(file, 500);
+      await handleSelfSignatureChange(pngUrl);
+      showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
+    } catch (err) {
+      showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
+    }
+  };
+
   const isWaliKelas = profileData?.role === 'Wali Kelas';
   const rawHomeroom = (profileData?.waliKelasClass || defaultClass || '').trim();
   const homeroomClass = rawHomeroom === 'rekap_siswa' ? '' : rawHomeroom;
@@ -1214,6 +1269,53 @@ export default function StudentAttendanceRecapView({
                   {teacherNIP || 'NIP. -'}
                 </div>
               </div>
+
+              <div className="p-2.5 bg-white rounded-xl border border-slate-300 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-800">TTD Guru Mapel / Wali Kelas</span>
+                  {pegawaiSigUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelfSignatureChange('');
+                        showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
+                      }}
+                      className="text-[10px] font-bold text-rose-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Hapus
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="w-12 h-9 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                    {pegawaiSigUrl ? (
+                      <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
+                    ) : (
+                      <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => pegawaiSigUploadRef.current?.click()}
+                    className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{pegawaiSigUrl ? 'Ganti TTD Sendiri' : 'Upload TTD Sendiri'}</span>
+                  </button>
+                  <input
+                    ref={pegawaiSigUploadRef}
+                    type="file"
+                    accept="image/png, image/jpeg"
+                    onChange={handleUploadSelfSignatureFile}
+                    className="hidden"
+                  />
+                </div>
+                <p className="text-[9.5px] text-slate-500 flex items-center gap-1 leading-tight">
+                  <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                  <span>TTD Kepala Sekolah &amp; Stempel khusus diisi oleh Admin.</span>
+                </p>
+              </div>
             </div>
           </div>
         </div>
@@ -1465,19 +1567,19 @@ export default function StudentAttendanceRecapView({
                     <div className="space-y-1 text-center min-w-[210px]">
                       <p className="text-black">Mengetahui,</p>
                       <p className="font-medium text-black">{leftSigner.title}</p>
-                      <div className="h-20 relative flex items-center justify-center my-1">
-                        {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
-                          <img
-                            src={effectiveOfficialSig.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                          />
-                        )}
+                      <div className="h-20 relative flex items-end justify-center my-1">
                         {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
                           <img
                             src={effectiveOfficialSig.kepalaSignatureUrl}
                             alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                            className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
+                          />
+                        )}
+                        {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                          <img
+                            src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
                           />
                         )}
                       </div>
@@ -1491,19 +1593,19 @@ export default function StudentAttendanceRecapView({
                     <div className="space-y-1 text-center min-w-[210px]">
                       <p className="text-black">Mengetahui,</p>
                       <p className="font-medium text-black">{midSigner.title}</p>
-                      <div className="h-20 relative flex items-center justify-center my-1">
-                        {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.schoolStampUrl && (
-                          <img
-                            src={effectiveOfficialSig.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-10 pointer-events-none"
-                          />
-                        )}
+                      <div className="h-20 relative flex items-end justify-center my-1">
                         {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
                           <img
                             src={effectiveOfficialSig.kepalaSignatureUrl}
                             alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-24 max-w-[150px] object-contain relative left-6 z-20"
+                            className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
+                          />
+                        )}
+                        {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                          <img
+                            src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
                           />
                         )}
                       </div>

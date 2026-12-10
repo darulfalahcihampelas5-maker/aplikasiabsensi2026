@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx-js-style';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -16,7 +16,10 @@ import {
   Eye,
   Building2,
   User as UserIcon,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Upload,
+  Trash2,
+  Lock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, parseISO } from 'date-fns';
@@ -32,7 +35,9 @@ import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
   drawKepalaSignatureAndStampPdf,
-  drawPegawaiSignaturePdf
+  drawPegawaiSignaturePdf,
+  processSignatureImageFile,
+  savePegawaiSignatureToFirestore
 } from './signatureUtils';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
@@ -95,6 +100,7 @@ interface ReportsViewProps {
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
   initialFrame?: 'presensi' | 'wali_kelas';
   onNavigateToProfile?: () => void;
+  onPegawaiSignatureUpdated?: (sigUrl: string) => void;
 }
 
 export type SignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
@@ -110,10 +116,35 @@ export default function ReportsView({
   trackOp,
   showToast,
   initialFrame = 'presensi',
-  onNavigateToProfile
+  onNavigateToProfile,
+  onPegawaiSignatureUpdated
 }: ReportsViewProps) {
   const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
-  const pegawaiSigUrl = profileData?.pegawaiSignatureUrl || '';
+  const [localPegawaiSigUrl, setLocalPegawaiSigUrl] = useState<string>(profileData?.pegawaiSignatureUrl || '');
+  useEffect(() => {
+    setLocalPegawaiSigUrl(profileData?.pegawaiSignatureUrl || '');
+  }, [profileData?.pegawaiSignatureUrl]);
+  const pegawaiSigUrl = localPegawaiSigUrl;
+  const pegawaiSigUploadRef = useRef<HTMLInputElement>(null);
+
+  const handleSelfSignatureChange = async (nextUrl: string) => {
+    setLocalPegawaiSigUrl(nextUrl);
+    onPegawaiSignatureUpdated?.(nextUrl);
+    await savePegawaiSignatureToFirestore(activeDb, activeAuth?.currentUser?.uid, nextUrl);
+  };
+
+  const handleUploadSelfSignatureFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const pngUrl = await processSignatureImageFile(file, 500);
+      await handleSelfSignatureChange(pngUrl);
+      showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
+    } catch (err) {
+      showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
+    }
+  };
   const isWaliKelas = profileData?.role === 'Wali Kelas';
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
@@ -1221,6 +1252,7 @@ export default function ReportsView({
             showToast={showToast}
             profileData={profileData}
             officialSignatures={effectiveOfficialSig}
+            onPegawaiSignatureUpdated={handleSelfSignatureChange}
           />
         ) : (
           <StudentGradesView
@@ -1234,6 +1266,7 @@ export default function ReportsView({
             trackOp={trackOp}
             showToast={showToast}
             initialSubTab={gradesSubTab}
+            onPegawaiSignatureUpdated={handleSelfSignatureChange}
           />
         )
       ) : selectedClass === 'rekap_siswa' ? (
@@ -1272,8 +1305,11 @@ export default function ReportsView({
             attendanceSessions={attendanceSessions}
             profileData={profileData}
             officialSignatures={effectiveOfficialSig}
+            activeDb={activeDb}
+            activeAuth={activeAuth}
             defaultClass={profileData?.waliKelasClass || effectiveClassList[0]}
             showToast={showToast}
+            onPegawaiSignatureUpdated={handleSelfSignatureChange}
             onBackToClassReport={() => setSelectedClass(profileData?.waliKelasClass || effectiveClassList[0] || '')}
           />
         </div>
@@ -1585,6 +1621,54 @@ export default function ReportsView({
                     <div className="text-slate-700 truncate">
                       <span className="font-bold text-emerald-900">Kanan:</span> {profileData?.role === 'Wali Kelas' ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
                     </div>
+                  </div>
+
+                  {/* Upload TTD Guru Mapel / Wali Kelas Sendiri */}
+                  <div className="p-3 bg-white border border-slate-300 rounded-xl space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-800">TTD Guru Mapel / Wali Kelas</span>
+                      {pegawaiSigUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelfSignatureChange('');
+                            showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
+                          }}
+                          className="text-[10px] font-bold text-rose-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-14 h-10 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                        {pegawaiSigUrl ? (
+                          <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
+                        ) : (
+                          <UserIcon className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => pegawaiSigUploadRef.current?.click()}
+                        className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{pegawaiSigUrl ? 'Ganti TTD Sendiri' : 'Upload TTD Sendiri'}</span>
+                      </button>
+                      <input
+                        ref={pegawaiSigUploadRef}
+                        type="file"
+                        accept="image/png, image/jpeg"
+                        onChange={handleUploadSelfSignatureFile}
+                        className="hidden"
+                      />
+                    </div>
+                    <p className="text-[9.5px] text-slate-500 flex items-center gap-1 leading-tight">
+                      <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                      <span>TTD Kepala Sekolah &amp; Stempel hanya dapat diisi oleh Admin.</span>
+                    </p>
                   </div>
                 </div>
               )}
@@ -2050,8 +2134,32 @@ export default function ReportsView({
                       </div>
                     )}
 
-                    <div className="pt-2 border-t border-slate-200 text-[10.5px] text-slate-600">
-                      <span className="font-bold text-rose-700">Tanda Tangan Kanan (Otomatis):</span> {profileData?.role === 'Wali Kelas' ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
+                    <div className="pt-2 border-t border-slate-200 text-[10.5px] text-slate-600 space-y-2">
+                      <div>
+                        <span className="font-bold text-rose-700">Tanda Tangan Kanan (Otomatis):</span> {profileData?.role === 'Wali Kelas' ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
+                      </div>
+                      <div className="flex items-center justify-between gap-2 bg-white p-2 rounded-xl border border-slate-200">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-11 h-8 rounded border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                            {pegawaiSigUrl ? (
+                              <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
+                            ) : (
+                              <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                          </div>
+                          <span className="text-[10px] font-bold text-slate-700 truncate">
+                            {pegawaiSigUrl ? 'TTD Anda siap dicetak' : 'TTD Anda belum diunggah'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => pegawaiSigUploadRef.current?.click()}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[10px] font-bold text-emerald-800 flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>{pegawaiSigUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 
