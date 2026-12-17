@@ -685,7 +685,7 @@ export default function IkiBulananView({
   const [showSavedDraftsModal, setShowSavedDraftsModal] = useState<boolean>(false);
   const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
 
-  const [newChecklistLabel, setNewChecklistLabel] = useState('');
+
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [lastSavedNotice, setLastSavedNotice] = useState<string>('');
   const [storageWarning, setStorageWarning] = useState<string>('');
@@ -1608,47 +1608,7 @@ export default function IkiBulananView({
     }));
   };
 
-  // Handlers: Checklist + optional Drive URL per checklist item
-  const handleToggleChecklist = (itemId: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      checklist: prev.checklist.map((c) => (c.id === itemId ? { ...c, checked: !c.checked } : c))
-    }));
-  };
 
-  const handleUpdateChecklistDriveUrl = (itemId: string, url: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      checklist: prev.checklist.map((c) =>
-        c.id === itemId ? { ...c, driveUrl: url, checked: url.trim() ? true : c.checked } : c
-      )
-    }));
-  };
-
-  const handleAddChecklistItem = () => {
-    const trimmed = newChecklistLabel.trim();
-    if (!trimmed) return;
-    setDraft((prev) => ({
-      ...prev,
-      checklist: [
-        ...prev.checklist,
-        {
-          id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-          label: trimmed,
-          checked: true,
-          driveUrl: ''
-        }
-      ]
-    }));
-    setNewChecklistLabel('');
-  };
-
-  const handleRemoveChecklistItem = (itemId: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      checklist: prev.checklist.filter((c) => c.id !== itemId)
-    }));
-  };
 
   // Handler: Simpan Draft secara permanen ke Firebase Firestore (+ cache lokal)
   const handleSaveDraft = async () => {
@@ -2329,39 +2289,7 @@ export default function IkiBulananView({
       cursorY += 1;
     });
 
-    // B. Daftar Checklist Dokumen Pendukung
-    if (checkedAttachments.length > 0) {
-      ensurePageSpace(10);
-      cursorY += 1.5;
-      doc.setFont('times', 'bold');
-      doc.setFontSize(9.5);
-      doc.setTextColor(0, 0, 0);
-      doc.text('B. Dokumen Pendukung Terlampir:', marginX + 2, cursorY);
-      cursorY += 4.5;
 
-      checkedAttachments.forEach((item) => {
-        const lower = item.label.toLowerCase();
-        let detailSuffix = '';
-        if (lower.includes('daftar hadir')) {
-          detailSuffix = ` (Data Presensi Aplikasi: ${appMetrics.monthlySessionsCount} sesi, kehadiran ${appMetrics.attendanceRate}%)`;
-        } else if (lower.includes('daftar nilai')) {
-          detailSuffix = ` (Data Input Nilai Aplikasi: ${appMetrics.assignmentsCount} penilaian, rata-rata ${appMetrics.avgGradeScore})`;
-        }
-        const fullText = `•  ${item.label}${detailSuffix}`;
-        doc.setFont('times', 'normal');
-        doc.setFontSize(9.2);
-        doc.setTextColor(0, 0, 0);
-        const lines = wrapTextStrictly(doc, fullText, contentWidth - 6);
-        lines.forEach((line) => {
-          ensurePageSpace(4.5);
-          doc.text(line, marginX + 3, cursorY);
-          cursorY += 4.1;
-        });
-        if (item.driveUrl && item.driveUrl.trim() !== '') {
-          drawClickableDriveUrl('Link Drive', item.driveUrl, marginX + 7, contentWidth - 10);
-        }
-      });
-    }
 
     // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi & Simetris di dalam margin A4)
     cursorY += 6;
@@ -4656,102 +4584,7 @@ export default function IkiBulananView({
                   </div>
                 </div>
 
-                {/* B. Checklist Lampiran Dokumen Pendukung & Link Drive Opsional */}
-                <div className="space-y-3 pt-4 border-t border-slate-200">
-                  <h3 className="text-xs font-extrabold text-emerald-700 uppercase tracking-wider">
-                    B. Daftar Checklist Dokumen Pendukung &amp; Link Tambahan
-                  </h3>
 
-                  <div className="space-y-2.5">
-                    {draft.checklist.map((item) => {
-                      const itemUrlValid = isValidHttpUrl(item.driveUrl || '');
-                      return (
-                        <div
-                          key={item.id}
-                          className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleChecklist(item.id)}
-                              className="flex items-center gap-2.5 text-left flex-1 cursor-pointer"
-                            >
-                              {item.checked ? (
-                                <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0" />
-                              ) : (
-                                <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                              )}
-                              <span
-                                className={`text-xs font-semibold ${
-                                  item.checked ? 'text-slate-900' : 'text-slate-500'
-                                }`}
-                              >
-                                {item.label}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveChecklistItem(item.id)}
-                              className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                              title="Hapus item checklist"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 pl-6">
-                            <input
-                              type="url"
-                              value={item.driveUrl || ''}
-                              onChange={(e) =>
-                                handleUpdateChecklistDriveUrl(item.id, e.target.value)
-                              }
-                              placeholder="Opsional: tempel link Google Drive dokumen pendukung ini..."
-                              className="flex-1 min-w-0 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-[11px] font-medium text-slate-800 focus:border-emerald-600 outline-none"
-                            />
-                            {itemUrlValid && (
-                              <a
-                                href={normalizeDriveUrl(item.driveUrl || '')}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
-                                title="Buka Link Google Drive"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>Buka</span>
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Add custom checklist item */}
-                  <div className="flex gap-2 pt-1">
-                    <input
-                      type="text"
-                      value={newChecklistLabel}
-                      onChange={(e) => setNewChecklistLabel(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddChecklistItem();
-                        }
-                      }}
-                      placeholder="Tambah nama dokumen lampiran lainnya..."
-                      className="flex-1 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-800 focus:border-emerald-600 focus:bg-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleAddChecklistItem}
-                      className="px-3.5 py-2 rounded-xl bg-[#8dc63f] hover:bg-[#7bc025] text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span>Tambah</span>
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
           </div>
@@ -5180,47 +5013,7 @@ export default function IkiBulananView({
                     </ol>
                   </div>
 
-                  {checkedAttachments.length > 0 && (
-                    <div className="pl-2 pt-1 space-y-1 iki-avoid-break">
-                      <p className="font-bold text-[11px]">B. Dokumen Pendukung Terlampir:</p>
-                      <ul className="pl-6 list-disc space-y-1">
-                        {checkedAttachments.map((item) => {
-                          const lower = item.label.toLowerCase();
-                          let detailSuffix = '';
-                          if (lower.includes('daftar hadir')) {
-                            detailSuffix = ` (Data Presensi Aplikasi: ${appMetrics.monthlySessionsCount} sesi, kehadiran ${appMetrics.attendanceRate}%)`;
-                          } else if (lower.includes('daftar nilai')) {
-                            detailSuffix = ` (Data Input Nilai Aplikasi: ${appMetrics.assignmentsCount} penilaian, rata-rata ${appMetrics.avgGradeScore})`;
-                          }
-                          const itemUrl =
-                            item.driveUrl && item.driveUrl.trim() !== ''
-                              ? normalizeDriveUrl(item.driveUrl)
-                              : '';
-                          return (
-                            <li key={item.id} className="break-words">
-                              <span className="font-semibold">{item.label}</span>
-                              {detailSuffix && (
-                                <span className="text-[10.5px] text-slate-800">{detailSuffix}</span>
-                              )}
-                              {itemUrl && (
-                                <div className="text-[10.5px] leading-snug mt-0.5">
-                                  <span className="font-medium text-slate-700">Link Drive: </span>
-                                  <a
-                                    href={itemUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-[#1D4ED8] underline break-all hover:text-[#1E3A8A]"
-                                  >
-                                    {itemUrl}
-                                  </a>
-                                </div>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
+
                 </div>
 
                 {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Di Dalam Batas A4) */}
