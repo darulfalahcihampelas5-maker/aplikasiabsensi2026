@@ -1,8 +1,8 @@
 import * as XLSX from 'xlsx';
-import { Firestore, writeBatch, doc, setDoc } from 'firebase/firestore';
+import { Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import { compareClasses } from './classSortUtils';
-import { isFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
+import { saveSupabaseDocumentsBatch, mergeSupabaseDocument, type AppRecordPayload } from './supabaseService';
 
 export interface Student {
   id: string;
@@ -28,36 +28,18 @@ export interface ImportResultState {
 export const importExcelHelper = async (
   file: File,
   activeAuth: Auth,
-  activeDb: Firestore,
+  _activeDb: Firestore,
   classList: string[],
   setClassList: React.Dispatch<React.SetStateAction<string[]>>,
   setImportResult: React.Dispatch<React.SetStateAction<ImportResultState | null>>,
   showToast: (msg: string, type: 'success' | 'info' | 'error') => void,
   excelInputRef: React.RefObject<HTMLInputElement | null>,
-  existingStudents: Student[] = []
+  existingStudents: Student[] = [],
+  onStudentsImported?: (imported: Student[]) => void
 ): Promise<void> => {
   return new Promise((resolve) => {
     if (!activeAuth.currentUser) {
       showToast('Sesi berakhir. Silakan masuk kembali.', 'error');
-      if (excelInputRef.current) excelInputRef.current.value = '';
-      resolve();
-      return;
-    }
-
-    if (isFirestoreQuotaBlocked()) {
-      notifyQuotaExceeded({ path: 'students' });
-      const msg = 'Penyimpanan data siswa hasil import ke server cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah kuota di-reset otomatis (±14.00–15.00 WIB).';
-      setImportResult({
-        isOpen: true,
-        successCount: 0,
-        skipCount: 0,
-        failCount: 0,
-        emptyCount: 0,
-        totalParsed: 0,
-        error: true,
-        errorMessage: msg
-      });
-      showToast(msg, 'error');
       if (excelInputRef.current) excelInputRef.current.value = '';
       resolve();
       return;
@@ -80,9 +62,8 @@ export const importExcelHelper = async (
         const sheetsProcessed: { name: string; count: number }[] = [];
         const discoveredClasses: string[] = [];
 
-        let batch = writeBatch(activeDb);
-        let batchCounter = 0;
-        const promises: Promise<void>[] = [];
+        const batchItems: AppRecordPayload[] = [];
+        const importedStudents: Student[] = [];
 
         showToast('Sedang membaca file Excel...', 'info');
 
@@ -267,19 +248,18 @@ export const importExcelHelper = async (
                 userId: uid
               };
 
-              batch.set(doc(activeDb, 'students', newId), student);
+              batchItems.push({
+                userId: uid,
+                collectionName: 'students',
+                docId: newId,
+                data: student as unknown as Record<string, unknown>
+              });
+              importedStudents.push(student);
               successCount++;
               sheetSuccessCount++;
-              batchCounter++;
 
               if (!discoveredClasses.includes(currentClass)) {
                 discoveredClasses.push(currentClass);
-              }
-
-              if (batchCounter === 450) {
-                promises.push(batch.commit());
-                batch = writeBatch(activeDb);
-                batchCounter = 0;
               }
             } else {
               failCount++;
@@ -296,40 +276,26 @@ export const importExcelHelper = async (
           }
         }
 
-        if (batchCounter > 0) {
-          promises.push(batch.commit());
-        }
-
-        // Wait for all commits with a timeout safety to prevent hanging
-        if (promises.length > 0) {
-          try {
-            await Promise.race([
-              Promise.all(promises),
-              new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
-            ]);
-          } catch (e) {
-            if (e instanceof Error && e.message === 'timeout') {
-              notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
-              throw new Error('Penyimpanan ke server cloud tertunda/gagal karena kuota harian database habis atau koneksi sibuk.');
-            } else {
-              throw e;
-            }
+        // Save all imported students in fast chunks to Supabase
+        if (batchItems.length > 0) {
+          const batchRes = await saveSupabaseDocumentsBatch(batchItems);
+          if (!batchRes.success) {
+            throw new Error(`Gagal menyimpan ke Supabase: ${batchRes.error || 'Periksa tabel app_records dan policy RLS.'}`);
+          }
+          if (onStudentsImported) {
+            onStudentsImported(importedStudents);
           }
         }
 
-        // Update class list in Firestore with newly discovered classes
+        // Update class list in Supabase with newly discovered classes
         if (discoveredClasses.length > 0) {
           const updatedClasses = Array.from(new Set([...classList, ...discoveredClasses]));
           updatedClasses.sort(compareClasses);
+          setClassList(updatedClasses);
 
-          // Save directly to Firestore users document for guaranteed sync
-          try {
-            await setDoc(doc(activeDb, 'users', activeAuth.currentUser!.uid), { classList: updatedClasses }, { merge: true });
-            console.log("Successfully updated classList in Firestore");
-          } catch (e) {
-            console.error("Failed to update classList in Firestore:", e);
-            // Fallback to local state if DB update fails (or Toast if critical)
-            setClassList(updatedClasses);
+          const ok = await mergeSupabaseDocument(uid, 'users', uid, { classList: updatedClasses });
+          if (!ok) {
+            console.warn('Failed to update classList in Supabase');
           }
         }
 
@@ -377,11 +343,8 @@ export const importExcelHelper = async (
         const errMsg = (err as Error).message || '';
         
         let friendlyError = 'Terjadi kesalahan sistem saat membaca file Excel: ' + errMsg;
-        if (isQuotaError(err) || errMsg.toLowerCase().includes('kuota')) {
-            notifyQuotaExceeded({ path: 'students' });
-            friendlyError = 'Penyimpanan data siswa ke server cloud terganggu karena kuota harian database sudah habis. Silakan coba lagi setelah kuota di-reset otomatis (±14.00–15.00 WIB).';
-        } else if (errMsg.toLowerCase().includes('permission') || errMsg.toLowerCase().includes('missing or insufficient')) {
-            friendlyError = 'Sistem menolak menyimpan data (Missing Permissions). Hal ini biasanya terjadi jika Anda menggunakan Database Firebase mandiri namun belum memperbarui "Firestore Rules" menjadi allow read, write: if request.auth != null;';
+        if (errMsg.toLowerCase().includes('supabase') || errMsg.toLowerCase().includes('rls')) {
+          friendlyError = errMsg;
         }
 
         setImportResult({
@@ -394,7 +357,7 @@ export const importExcelHelper = async (
           error: true,
           errorMessage: friendlyError
         });
-        showToast(isQuotaError(err) || errMsg.toLowerCase().includes('kuota') ? friendlyError : 'Gagal memproses file Excel (Tertolak atau error format).', 'error');
+        showToast(friendlyError, 'error');
         resolve();
       }
     };

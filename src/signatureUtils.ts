@@ -1,13 +1,22 @@
-import { doc, getDoc, setDoc, Firestore } from 'firebase/firestore';
+import { doc, getDoc, Firestore } from 'firebase/firestore';
 import type { jsPDF } from 'jspdf';
 import {
   handleFirestoreError,
   isFirestoreQuotaBlocked,
   isQuotaError,
   markFirestoreQuotaBlocked,
-  notifyQuotaExceeded,
   OperationType
 } from './firebase';
+import {
+  getCachedSyncSignature,
+  getSupabaseDocument,
+  getSupabaseUpdatedAt,
+  hasFirestoreBackfillDone,
+  markFirestoreBackfillDone,
+  mergeSupabaseDocument,
+  saveSupabaseDocument,
+  setCachedSyncSignature
+} from './supabaseService';
 
 export interface OfficialSignaturesData {
   kepalaSignatureUrl: string;
@@ -77,12 +86,42 @@ export const cachePegawaiSignature = (uidOrKey: string, dataUrl: string): void =
 };
 
 export const loadOfficialSignaturesFromFirestore = async (
-  db: Firestore
+  db?: Firestore
 ): Promise<OfficialSignaturesData | null> => {
-  if (isFirestoreQuotaBlocked()) return null;
+  const sigKey = 'admin_global_official_signatures';
+  const cached = getCachedOfficialSignatures();
+
+  // 1. Primary: Check tiny updated_at timestamp (~30 bytes) before downloading base64 images
+  try {
+    const remoteUpdatedAt = await getSupabaseUpdatedAt('admin_global', 'school_settings', 'official_signatures');
+    if (remoteUpdatedAt) {
+      const cachedSig = getCachedSyncSignature(sigKey);
+      if (cached && cachedSig === remoteUpdatedAt && (cached.kepalaSignatureUrl || cached.schoolStampUrl)) {
+        return cached;
+      }
+      const supaData = await getSupabaseDocument('admin_global', 'school_settings', 'official_signatures');
+      if (supaData && (supaData.kepalaSignatureUrl || supaData.schoolStampUrl)) {
+        const result: OfficialSignaturesData = {
+          kepalaSignatureUrl: String(supaData.kepalaSignatureUrl || ''),
+          schoolStampUrl: String(supaData.schoolStampUrl || ''),
+          updatedBy: supaData.updatedBy ? String(supaData.updatedBy) : undefined,
+          updatedAt: supaData.updatedAt ? String(supaData.updatedAt) : undefined
+        };
+        cacheOfficialSignatures(result);
+        setCachedSyncSignature(sigKey, remoteUpdatedAt);
+        return result;
+      }
+    }
+  } catch (err) {
+    console.warn('Gagal memuat tanda tangan resmi & stempel dari Supabase:', err);
+  }
+
+  // 2. One-time fallback: if Supabase is empty, read once from Firestore and backfill to Supabase
+  if (!db || isFirestoreQuotaBlocked() || hasFirestoreBackfillDone(sigKey)) return cached;
   const docPath = 'school_settings/official_signatures';
   try {
     const snap = await getDoc(doc(db, 'school_settings', 'official_signatures'));
+    markFirestoreBackfillDone(sigKey);
     if (snap.exists()) {
       const data = snap.data();
       const result: OfficialSignaturesData = {
@@ -92,9 +131,19 @@ export const loadOfficialSignaturesFromFirestore = async (
         updatedAt: data.updatedAt ? String(data.updatedAt) : undefined
       };
       cacheOfficialSignatures(result);
+      // Silent backfill to Supabase so future loads never consume Firestore quota
+      saveSupabaseDocument('admin_global', 'school_settings', 'official_signatures', result as unknown as Record<string, unknown>)
+        .then((ok) => {
+          if (ok) {
+            void getSupabaseUpdatedAt('admin_global', 'school_settings', 'official_signatures').then((ts) => {
+              if (ts) setCachedSyncSignature(sigKey, ts);
+            });
+          }
+        })
+        .catch(() => {});
       return result;
     }
-    return null;
+    return cached;
   } catch (err) {
     if (isQuotaError(err)) {
       markFirestoreQuotaBlocked(true);
@@ -110,7 +159,7 @@ export const loadOfficialSignaturesFromFirestore = async (
 };
 
 export const saveOfficialSignaturesToFirestore = async (
-  db: Firestore,
+  _db: Firestore | undefined,
   uid: string,
   data: OfficialSignaturesData
 ): Promise<'ok' | 'quota' | 'timeout'> => {
@@ -123,29 +172,20 @@ export const saveOfficialSignaturesToFirestore = async (
 
   cacheOfficialSignatures(payload);
 
-  if (isFirestoreQuotaBlocked()) {
-    notifyQuotaExceeded({ path: 'school_settings/official_signatures' });
-    return 'quota';
+  // Save directly to Supabase (no Firestore write quota consumed!)
+  const ok = await saveSupabaseDocument(
+    'admin_global',
+    'school_settings',
+    'official_signatures',
+    payload as unknown as Record<string, unknown>
+  );
+  if (!ok) {
+    return 'timeout';
   }
-
-  try {
-    const res = await Promise.race([
-      setDoc(doc(db, 'school_settings', 'official_signatures'), payload).then(() => 'ok' as const),
-      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
-    ]);
-    if (res === 'timeout') {
-      notifyQuotaExceeded({ path: 'school_settings/official_signatures', reason: 'timeout' });
-      return 'timeout';
-    }
-    return 'ok';
-  } catch (err) {
-    if (isQuotaError(err)) {
-      notifyQuotaExceeded({ path: 'school_settings/official_signatures' });
-      return 'quota';
-    }
-    handleFirestoreError(err, OperationType.WRITE, 'school_settings/official_signatures');
-    throw err;
-  }
+  void getSupabaseUpdatedAt('admin_global', 'school_settings', 'official_signatures').then((ts) => {
+    if (ts) setCachedSyncSignature('admin_global_official_signatures', ts);
+  });
+  return 'ok';
 };
 
 export const compressImageFile = (
@@ -691,7 +731,7 @@ export const processStampImageFile = (
 };
 
 export const savePegawaiSignatureToFirestore = async (
-  db: Firestore | undefined,
+  _db: Firestore | undefined,
   uid: string | undefined,
   signatureUrl: string
 ): Promise<'ok' | 'local' | 'quota' | 'timeout'> => {
@@ -699,41 +739,17 @@ export const savePegawaiSignatureToFirestore = async (
   if (uid) {
     cachePegawaiSignature(uid, cleanUrl);
   }
-  if (!db || !uid) {
+  if (!uid) {
     return 'local';
   }
-  if (isFirestoreQuotaBlocked()) {
-    notifyQuotaExceeded({ path: `users/${uid}` });
-    return 'quota';
-  }
-  try {
-    const res = await Promise.race([
-      setDoc(
-        doc(db, 'users', uid),
-        {
-          pegawaiSignatureUrl: cleanUrl,
-          profileData: {
-            pegawaiSignatureUrl: cleanUrl
-          }
-        },
-        { merge: true }
-      ).then(() => 'ok' as const),
-      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
-    ]);
-    if (res === 'timeout') {
-      notifyQuotaExceeded({ path: `users/${uid}`, reason: 'timeout' });
-      return 'timeout';
+  // Save directly to Supabase (no Firestore write quota consumed!)
+  const ok = await mergeSupabaseDocument(uid, 'users', uid, {
+    pegawaiSignatureUrl: cleanUrl,
+    profileData: {
+      pegawaiSignatureUrl: cleanUrl
     }
-    return 'ok';
-  } catch (err) {
-    if (isQuotaError(err)) {
-      markFirestoreQuotaBlocked(true);
-      notifyQuotaExceeded({ path: `users/${uid}` });
-      return 'quota';
-    }
-    console.warn('Gagal menyimpan TTD Pegawai ke Firebase:', err);
-    return 'local';
-  }
+  });
+  return ok ? 'ok' : 'local';
 };
 
 export const processSignatureImageFile = (

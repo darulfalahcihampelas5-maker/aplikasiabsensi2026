@@ -37,14 +37,11 @@ import {
 } from 'lucide-react';
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
   limit,
-  onSnapshot,
   query,
-  setDoc,
   where,
   Firestore
 } from 'firebase/firestore';
@@ -53,14 +50,23 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
 import {
-  handleFirestoreError,
   isFirestoreQuotaBlocked,
   isQuotaError,
-  markFirestoreQuotaBlocked,
-  notifyQuotaExceeded,
-  OperationType,
-  QUOTA_EXCEEDED_SAVE_MESSAGE
+  markFirestoreQuotaBlocked
 } from './firebase';
+import {
+  deleteSupabaseDocument,
+  getCachedSyncSignature,
+  getSupabaseCollectionSignature,
+  getSupabaseDocument,
+  getSupabaseUpdatedAt,
+  hasFirestoreBackfillDone,
+  markFirestoreBackfillDone,
+  mergeSupabaseDocument,
+  querySupabaseCollection,
+  saveSupabaseDocument,
+  setCachedSyncSignature
+} from './supabaseService';
 import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
@@ -632,31 +638,66 @@ export default function IkiBulananView({
       // Ignore
     }
 
-    if (!activeDb || !activeAuth?.currentUser || isFirestoreQuotaBlocked()) {
-      return;
-    }
+    let cancelled = false;
+    let lastFetchTime = 0;
+    const loadAssignments = async (allowBackfill: boolean) => {
+      const now = Date.now();
+      if (now - lastFetchTime < 5000) return;
+      lastFetchTime = now;
+      try {
+        const sigKey = `gradeAssignments_${uid}`;
+        const remoteSig = await getSupabaseCollectionSignature(uid, 'gradeAssignments');
+        const hasLocal = Boolean(localStorage.getItem(`kaguci_assignments_${uid}`));
+        if (remoteSig && hasLocal && getCachedSyncSignature(sigKey) === remoteSig) {
+          return;
+        }
 
-    const q = query(collection(activeDb, 'gradeAssignments'), where('userId', '==', uid));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: IkiStudentAssignment[] = [];
-        snapshot.forEach((docSnap) => {
-          list.push({ id: docSnap.id, ...docSnap.data() } as IkiStudentAssignment);
-        });
+        let list = (await querySupabaseCollection(uid, 'gradeAssignments')) as unknown as IkiStudentAssignment[];
+        const bfKey = `gradeAssignments_${uid}`;
+        if (list.length === 0 && allowBackfill && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const q = query(collection(activeDb, 'gradeAssignments'), where('userId', '==', uid));
+            const snapshot = await getDocs(q);
+            markFirestoreBackfillDone(bfKey);
+            const fallback: IkiStudentAssignment[] = [];
+            snapshot.forEach((docSnap) => {
+              fallback.push({ id: docSnap.id, ...docSnap.data() } as IkiStudentAssignment);
+            });
+            if (fallback.length > 0) {
+              list = fallback;
+              fallback.forEach((item) => {
+                void saveSupabaseDocument(uid, 'gradeAssignments', item.id, item as unknown as Record<string, unknown>);
+              });
+            }
+          } catch (err) {
+            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            else console.warn('IKI Bulanan fallback assignments load warning:', err);
+          }
+        }
+        if (cancelled) return;
         setAssignments(list);
+        if (remoteSig) setCachedSyncSignature(sigKey, remoteSig);
         try {
           localStorage.setItem(`kaguci_assignments_${uid}`, JSON.stringify(list));
         } catch {
           // Ignore quota error on cache update
         }
-      },
-      (err) => {
-        console.warn('IKI Bulanan read-only assignments listener warning:', err);
+      } catch (err) {
+        console.warn('IKI Bulanan Supabase assignments load warning:', err);
       }
-    );
+    };
 
-    return () => unsubscribe();
+    void loadAssignments(true);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchTime > 300000) {
+        void loadAssignments(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [activeDb, activeAuth]);
 
   const [activeEditorTab, setActiveEditorTab] = useState<'profil' | 'laporan' | 'bukti'>('laporan');
@@ -741,15 +782,11 @@ export default function IkiBulananView({
         const uid = activeAuth?.currentUser?.uid;
         onPegawaiSignatureUpdated?.(processed);
         await savePegawaiSignatureToFirestore(activeDb, uid, processed);
-        if (activeDb && uid && !isFirestoreQuotaBlocked()) {
-          setDoc(
-            doc(activeDb, 'iki_profiles', uid),
-            {
-              pegawaiSignatureUrl: processed,
-              updatedAt: new Date().toISOString()
-            },
-            { merge: true }
-          ).catch(() => {});
+        if (uid) {
+          void mergeSupabaseDocument(uid, 'iki_profiles', uid, {
+            pegawaiSignatureUrl: processed,
+            updatedAt: new Date().toISOString()
+          });
         }
         showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
       } else {
@@ -1099,25 +1136,64 @@ export default function IkiBulananView({
     }
   }, [profileData?.pegawaiSignatureUrl, profileKop.pegawaiSignatureUrl]);
 
-  // Load Profil & Kop Instansi once from Firebase Firestore (permanent cross-device storage)
+  // Load Profil & Kop Instansi from Supabase (primary) with one-time Firestore backfill if empty
   useEffect(() => {
     const uid = activeAuth?.currentUser?.uid;
-    if (!activeDb || !uid || isFirestoreQuotaBlocked()) return;
+    if (!uid) return;
 
     let cancelled = false;
-    const loadProfileFromFirestore = async () => {
-      const docPath = `iki_profiles/${uid}`;
+    const loadProfileFromSupabase = async () => {
       try {
-        const [snap, official] = await Promise.all([
-          getDoc(doc(activeDb, 'iki_profiles', uid)),
+        const sigKey = `iki_profiles_${uid}`;
+        const hasLocalProfile = Boolean(localStorage.getItem(`kaguci_iki_profile_kop_${uid}`));
+        const [remoteUpdatedAt, official] = await Promise.all([
+          getSupabaseUpdatedAt(uid, 'iki_profiles', uid),
           loadOfficialSignaturesFromFirestore(activeDb)
         ]);
         if (cancelled) return;
         if (official) {
           onOfficialSignaturesUpdated?.(official);
         }
-        if (snap.exists()) {
-          const data = snap.data();
+
+        const profileUnchanged = Boolean(
+          remoteUpdatedAt && hasLocalProfile && getCachedSyncSignature(sigKey) === remoteUpdatedAt
+        );
+        if (profileUnchanged) {
+          if (official) {
+            setProfileKop((prev) => ({
+              ...prev,
+              kepalaSignatureUrl: official.kepalaSignatureUrl || prev.kepalaSignatureUrl || '',
+              schoolStampUrl: official.schoolStampUrl || prev.schoolStampUrl || ''
+            }));
+          }
+          setProfileCloudStatus('Tersinkronisasi dengan Supabase');
+          return;
+        }
+
+        const supaData = await getSupabaseDocument(uid, 'iki_profiles', uid);
+        if (cancelled) return;
+        if (supaData && remoteUpdatedAt) {
+          setCachedSyncSignature(sigKey, remoteUpdatedAt);
+        }
+
+        let data: Record<string, unknown> | null = supaData;
+        const bfKey = `iki_profiles_${uid}`;
+        if (!data && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const snap = await getDoc(doc(activeDb, 'iki_profiles', uid));
+            markFirestoreBackfillDone(bfKey);
+            if (snap.exists()) {
+              data = snap.data() as Record<string, unknown>;
+              void saveSupabaseDocument(uid, 'iki_profiles', uid, { ...data, userId: uid });
+            }
+          } catch (err) {
+            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            else console.warn('Gagal backfill Profil & Kop IKI dari Firestore:', err);
+          }
+        }
+
+        if (cancelled) return;
+        if (data) {
           const effKepala =
             official?.kepalaSignatureUrl || (isAdmin ? String(data.kepalaSignatureUrl || '') : '');
           const effStamp =
@@ -1133,7 +1209,9 @@ export default function IkiBulananView({
             namaPegawai: String(data.namaPegawai || ''),
             nipPegawai: String(data.nipPegawai || ''),
             pangkatGolongan: String(data.pangkatGolongan || 'Penata / III.c'),
-            jabatan: JABATAN_OPTIONS.includes(data.jabatan) ? data.jabatan : 'Guru Mata Pelajaran',
+            jabatan: (JABATAN_OPTIONS as readonly string[]).includes(String(data.jabatan || ''))
+              ? (String(data.jabatan) as IkiProfileKop['jabatan'])
+              : 'Guru Mata Pelajaran',
             mapelTugasTambahan: String(data.mapelTugasTambahan || ''),
             namaAtasan: String(data.namaAtasan || ''),
             nipAtasan: String(data.nipAtasan || ''),
@@ -1151,7 +1229,7 @@ export default function IkiBulananView({
           }
           const lockedVal = data.isLocked !== undefined ? Boolean(data.isLocked) : true;
           setIsProfileLocked(lockedVal);
-          setProfileCloudStatus('Tersinkronisasi dengan Firebase');
+          setProfileCloudStatus('Tersinkronisasi dengan Supabase');
           try {
             localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(hydrated));
             localStorage.setItem(`kaguci_iki_profile_kop_${uid}`, JSON.stringify(hydrated));
@@ -1167,19 +1245,11 @@ export default function IkiBulananView({
           }));
         }
       } catch (err) {
-        if (isQuotaError(err)) {
-          markFirestoreQuotaBlocked(true);
-        } else {
-          try {
-            handleFirestoreError(err, OperationType.GET, docPath);
-          } catch (handledErr) {
-            console.warn('Gagal memuat Profil & Kop IKI dari Firebase:', handledErr);
-          }
-        }
+        console.warn('Gagal memuat Profil & Kop IKI dari Supabase:', err);
       }
     };
 
-    loadProfileFromFirestore();
+    void loadProfileFromSupabase();
     return () => {
       cancelled = true;
     };
@@ -1213,20 +1283,11 @@ export default function IkiBulananView({
 
     onPegawaiSignatureUpdated?.(profileKop.pegawaiSignatureUrl || '');
 
-    if (!activeDb || !uid) {
+    if (!uid) {
       setIsProfileLocked(true);
       setIsSavingProfile(false);
       setProfileCloudStatus('Tersimpan di perangkat');
       showToast?.('Profil & Kop berhasil disimpan dan dikunci di perangkat ini.', 'success');
-      return;
-    }
-
-    if (isFirestoreQuotaBlocked()) {
-      setIsProfileLocked(true);
-      setIsSavingProfile(false);
-      setProfileCloudStatus('Tersimpan lokal (kuota cloud penuh)');
-      notifyQuotaExceeded({ path: `iki_profiles/${uid}` });
-      showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
       return;
     }
 
@@ -1259,13 +1320,12 @@ export default function IkiBulananView({
     };
 
     try {
-      const saveTasks: Promise<unknown>[] = [
-        setDoc(doc(activeDb, 'iki_profiles', uid), payload),
-        setDoc(
-          doc(activeDb, 'users', uid),
-          { pegawaiSignatureUrl: payload.pegawaiSignatureUrl },
-          { merge: true }
-        ).catch(() => {})
+      const saveTasks: Promise<boolean>[] = [
+        saveSupabaseDocument(uid, 'iki_profiles', uid, payload),
+        mergeSupabaseDocument(uid, 'users', uid, {
+          pegawaiSignatureUrl: payload.pegawaiSignatureUrl,
+          profileData: { pegawaiSignatureUrl: payload.pegawaiSignatureUrl }
+        })
       ];
 
       if (isAdmin) {
@@ -1276,39 +1336,36 @@ export default function IkiBulananView({
           updatedAt: new Date().toISOString()
         };
         onOfficialSignaturesUpdated?.(officialPayload);
-        saveTasks.push(saveOfficialSignaturesToFirestore(activeDb, uid, officialPayload));
+        saveTasks.push(
+          saveOfficialSignaturesToFirestore(activeDb, uid, officialPayload).then(() => true)
+        );
       }
 
-      const result = await Promise.race([
-        Promise.all(saveTasks).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
-      ]);
+      const results = await Promise.all(saveTasks);
+      const profileOk = results[0];
 
       setIsProfileLocked(true);
-      if (result === 'timeout') {
-        notifyQuotaExceeded({ path: `iki_profiles/${uid}`, reason: 'timeout' });
-        setProfileCloudStatus('Tersimpan lokal (koneksi cloud lambat)');
-        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-      } else {
-        setProfileCloudStatus('Tersimpan permanen di Firebase');
+      if (profileOk) {
+        setProfileCloudStatus('Tersimpan permanen di Supabase');
         showToast?.(
-          'Profil, Kop & Tanda Tangan berhasil disimpan secara permanen di Firebase dan dikunci!',
+          'Profil, Kop & Tanda Tangan berhasil disimpan secara permanen di Supabase dan dikunci!',
           'success'
+        );
+      } else {
+        setProfileCloudStatus('Tersimpan lokal (gagal sinkron Supabase)');
+        showToast?.(
+          'Profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase — periksa koneksi & policy RLS.',
+          'error'
         );
       }
     } catch (err) {
-      if (isQuotaError(err)) {
-        setIsProfileLocked(true);
-        notifyQuotaExceeded({ path: `iki_profiles/${uid}` });
-        setProfileCloudStatus('Tersimpan lokal (kuota cloud habis)');
-        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-      } else {
-        showToast?.(
-          'Gagal menyimpan Profil & Kop ke Firebase. Periksa koneksi atau izin akun.',
-          'error'
-        );
-        handleFirestoreError(err, OperationType.WRITE, `iki_profiles/${uid}`);
-      }
+      console.warn('Gagal menyimpan Profil & Kop ke Supabase:', err);
+      setIsProfileLocked(true);
+      setProfileCloudStatus('Tersimpan lokal (gagal sinkron Supabase)');
+      showToast?.(
+        'Gagal menyimpan Profil & Kop ke Supabase. Periksa koneksi atau policy RLS.',
+        'error'
+      );
     } finally {
       setIsSavingProfile(false);
     }
@@ -1340,21 +1397,36 @@ export default function IkiBulananView({
     }
   }, [draft, activeAuth]);
 
-  // Load permanently saved drafts from Firebase Firestore
+  // Load permanently saved drafts from Supabase (with one-time Firestore backfill if empty)
   const fetchSavedDraftsFromFirebase = async (autoHydrateIfFresh = false) => {
     const uid = activeAuth?.currentUser?.uid;
-    if (!activeDb || !uid || isFirestoreQuotaBlocked()) return;
+    if (!uid) return;
 
     setIsLoadingFirebaseDrafts(true);
     try {
-      const q = query(collection(activeDb, 'iki_drafts'), where('userId', '==', uid), limit(50));
-      const snap = await getDocs(q);
-      const list: SavedIkiFirebaseDraft[] = [];
-      snap.forEach((docSnap) => {
-        const data = docSnap.data() as Omit<SavedIkiFirebaseDraft, 'id'>;
-        list.push({
-          id: docSnap.id,
-          userId: data.userId,
+      let rawDocs = await querySupabaseCollection(uid, 'iki_drafts');
+      if (rawDocs.length === 0 && activeDb && !isFirestoreQuotaBlocked()) {
+        try {
+          const q = query(collection(activeDb, 'iki_drafts'), where('userId', '==', uid), limit(50));
+          const snap = await getDocs(q);
+          const fallback: Array<{ id: string; [key: string]: unknown }> = [];
+          snap.forEach((docSnap) => {
+            const docData = docSnap.data() as Record<string, unknown>;
+            fallback.push({ id: docSnap.id, ...docData });
+            void saveSupabaseDocument(uid, 'iki_drafts', docSnap.id, { ...docData, userId: uid });
+          });
+          if (fallback.length > 0) rawDocs = fallback;
+        } catch (err) {
+          if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+          else console.warn('Gagal backfill draft IKI dari Firestore:', err);
+        }
+      }
+
+      const list: SavedIkiFirebaseDraft[] = rawDocs.map((raw) => {
+        const data = raw as unknown as Omit<SavedIkiFirebaseDraft, 'id'>;
+        return {
+          id: raw.id,
+          userId: data.userId || uid,
           bulan: data.bulan || MONTHS_ID[new Date().getMonth()],
           tahun: data.tahun || String(new Date().getFullYear()),
           gradeScope: data.gradeScope || 'auto',
@@ -1371,7 +1443,7 @@ export default function IkiBulananView({
               : createDefaultChecklist(),
           savedAt: data.savedAt || '',
           updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : ''
-        });
+        };
       });
 
       list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
@@ -1648,13 +1720,6 @@ export default function IkiBulananView({
       return;
     }
 
-    if (isFirestoreQuotaBlocked()) {
-      setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · kuota cloud penuh`);
-      notifyQuotaExceeded({ path: `iki_drafts/${getDraftDocId(uid, draft.tahun, draft.bulan)}` });
-      showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-      return;
-    }
-
     const draftDocId = getDraftDocId(uid, draft.tahun, draft.bulan);
     const cloudPayload = {
       userId: uid,
@@ -1678,9 +1743,9 @@ export default function IkiBulananView({
     };
 
     const payloadByteSize = new Blob([JSON.stringify(cloudPayload)]).size;
-    if (payloadByteSize > 940000) {
+    if (payloadByteSize > 5000000) {
       showToast?.(
-        'Ukuran total foto/file lampiran pada draft melebihi batas dokumen cloud (940 KB). Gunakan link Google Drive untuk file besar agar draft tersimpan permanen di Firebase.',
+        'Ukuran total foto/file lampiran pada draft terlalu besar (> 5 MB). Gunakan link Google Drive untuk file besar agar draft tersimpan cepat di Supabase.',
         'error'
       );
       return;
@@ -1688,15 +1753,11 @@ export default function IkiBulananView({
 
     setIsSavingDraft(true);
     try {
-      const saveResult = await Promise.race([
-        setDoc(doc(activeDb, 'iki_drafts', draftDocId), cloudPayload).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 6000))
-      ]);
+      const ok = await saveSupabaseDocument(uid, 'iki_drafts', draftDocId, cloudPayload);
 
-      if (saveResult === 'timeout') {
-        notifyQuotaExceeded({ path: `iki_drafts/${draftDocId}`, reason: 'timeout' });
-        setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · koneksi cloud lambat`);
-        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+      if (!ok) {
+        setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · gagal sinkron Supabase`);
+        showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi & policy RLS.', 'error');
       } else {
         const nextEntry: SavedIkiFirebaseDraft = {
           ...cloudPayload,
@@ -1713,21 +1774,16 @@ export default function IkiBulananView({
           }
           return updatedList;
         });
-        setLastSavedNotice(`Tersimpan permanen di Firebase (${savedAtLabel})`);
+        setLastSavedNotice(`Tersimpan permanen di Supabase (${savedAtLabel})`);
         showToast?.(
-          `Draft Laporan IKI Bulan ${cloudPayload.bulan} ${cloudPayload.tahun} berhasil disimpan permanen di Firebase!`,
+          `Draft Laporan IKI Bulan ${cloudPayload.bulan} ${cloudPayload.tahun} berhasil disimpan permanen di Supabase!`,
           'success'
         );
       }
     } catch (err) {
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: `iki_drafts/${draftDocId}` });
-        setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · kuota cloud penuh`);
-        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-      } else {
-        showToast?.('Gagal menyimpan draft ke Firebase. Periksa koneksi atau izin akun.', 'error');
-        handleFirestoreError(err, OperationType.WRITE, `iki_drafts/${draftDocId}`);
-      }
+      console.warn('Gagal menyimpan draft ke Supabase:', err);
+      setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · gagal sinkron Supabase`);
+      showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi atau policy RLS.', 'error');
     } finally {
       setIsSavingDraft(false);
     }
@@ -1763,13 +1819,17 @@ export default function IkiBulananView({
     );
   };
 
-  // Handler: Hapus Draft dari Firebase
+  // Handler: Hapus Draft dari Supabase
   const handleDeleteDraftFromFirebase = async (draftId: string, label: string) => {
     const uid = activeAuth?.currentUser?.uid;
-    if (!activeDb || !uid) return;
+    if (!uid) return;
     setDeletingDraftId(draftId);
     try {
-      await deleteDoc(doc(activeDb, 'iki_drafts', draftId));
+      const ok = await deleteSupabaseDocument(uid, 'iki_drafts', draftId);
+      if (!ok) {
+        showToast?.('Gagal menghapus draft dari Supabase. Periksa koneksi & policy RLS.', 'error');
+        return;
+      }
       setSavedFirebaseDrafts((prev) => {
         const updatedList = prev.filter((d) => d.id !== draftId);
         try {
@@ -1779,15 +1839,10 @@ export default function IkiBulananView({
         }
         return updatedList;
       });
-      showToast?.(`Draft ${label} berhasil dihapus dari Firebase.`, 'info');
+      showToast?.(`Draft ${label} berhasil dihapus dari Supabase.`, 'info');
     } catch (err) {
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: `iki_drafts/${draftId}` });
-        showToast?.(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-      } else {
-        showToast?.('Gagal menghapus draft dari Firebase.', 'error');
-        handleFirestoreError(err, OperationType.DELETE, `iki_drafts/${draftId}`);
-      }
+      console.warn('Gagal menghapus draft dari Supabase:', err);
+      showToast?.('Gagal menghapus draft dari Supabase.', 'error');
     } finally {
       setDeletingDraftId(null);
     }
@@ -3917,12 +3972,11 @@ export default function IkiBulananView({
                               onPegawaiSignatureUpdated?.('');
                               const uid = activeAuth?.currentUser?.uid;
                               await savePegawaiSignatureToFirestore(activeDb, uid, '');
-                              if (activeDb && uid && !isFirestoreQuotaBlocked()) {
-                                setDoc(
-                                  doc(activeDb, 'iki_profiles', uid),
-                                  { pegawaiSignatureUrl: '', updatedAt: new Date().toISOString() },
-                                  { merge: true }
-                                ).catch(() => {});
+                              if (uid) {
+                                void mergeSupabaseDocument(uid, 'iki_profiles', uid, {
+                                  pegawaiSignatureUrl: '',
+                                  updatedAt: new Date().toISOString()
+                                });
                               }
                               showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
                             }}

@@ -27,14 +27,27 @@ import {
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
-import { collection, doc, setDoc, deleteDoc, onSnapshot, query, where, Firestore } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, query, where, Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import * as XLSX from 'xlsx-js-style';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
-import { handleFirestoreError, OperationType, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
+import { isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, isQuotaError } from './firebase';
+import {
+  deleteSupabaseDocument,
+  getCachedSyncSignature,
+  getSupabaseCollectionSignature,
+  getSupabaseDocument,
+  getSupabaseUpdatedAt,
+  hasFirestoreBackfillDone,
+  markFirestoreBackfillDone,
+  mergeSupabaseDocument,
+  querySupabaseCollection,
+  saveSupabaseDocument,
+  setCachedSyncSignature
+} from './supabaseService';
 import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
@@ -142,7 +155,6 @@ export default function StudentGradesView({
   officialSignatures,
   activeDb,
   activeAuth,
-  trackOp,
   showToast,
   initialSubTab = 'input',
   onPegawaiSignatureUpdated
@@ -271,65 +283,7 @@ export default function StudentGradesView({
   const loadedContextKeyRef = useRef<string>('');
   const assignmentsLoadedRef = useRef<boolean>(false);
   const seededClassesRef = useRef<Set<string>>(new Set());
-  const isQuotaLimitedRef = useRef<boolean>(isFirestoreQuotaBlocked());
-  const [isQuotaLimited, setIsQuotaLimited] = useState<boolean>(false);
-
-  useEffect(() => {
-    const onQuotaExceeded = (event: Event) => {
-      isQuotaLimitedRef.current = true;
-      const customEvent = event as CustomEvent<{ fromUserAction?: boolean }>;
-      if (customEvent.detail?.fromUserAction) {
-        setIsQuotaLimited(true);
-      }
-    };
-    const onQuotaCleared = () => {
-      isQuotaLimitedRef.current = false;
-      setIsQuotaLimited(false);
-    };
-    window.addEventListener('firestore-quota-exceeded', onQuotaExceeded);
-    window.addEventListener('firestore-quota-cleared', onQuotaCleared);
-    return () => {
-      window.removeEventListener('firestore-quota-exceeded', onQuotaExceeded);
-      window.removeEventListener('firestore-quota-cleared', onQuotaCleared);
-    };
-  }, []);
-
-  // Helper: Execute Firestore write with timeout & quota fallback so UI never freezes during SDK backoff
-  const writeToFirestoreSafely = async (
-    writePromise: Promise<void>,
-    operationType: OperationType,
-    path: string
-  ): Promise<'ok' | 'quota' | 'timeout' | 'error'> => {
-    if (isQuotaLimitedRef.current || isFirestoreQuotaBlocked()) {
-      setIsQuotaLimited(true);
-      notifyQuotaExceeded({ path, operationType, fromUserAction: true });
-      return 'quota';
-    }
-    try {
-      const timeoutPromise = new Promise<'timeout'>((resolve) =>
-        setTimeout(() => resolve('timeout'), 4000)
-      );
-      const result = await Promise.race([
-        writePromise.then(() => 'ok' as const),
-        timeoutPromise
-      ]);
-      if (result === 'timeout') {
-        setIsQuotaLimited(true);
-        notifyQuotaExceeded({ path, operationType, reason: 'timeout', fromUserAction: true });
-      }
-      return result;
-    } catch (err) {
-      if (isQuotaError(err)) {
-        isQuotaLimitedRef.current = true;
-        setIsQuotaLimited(true);
-        markFirestoreQuotaBlocked(true);
-        handleFirestoreError(err, operationType, path);
-        return 'quota';
-      }
-      handleFirestoreError(err, operationType, path);
-      return 'error';
-    }
-  };
+  const isQuotaLimited = false;
 
   // Preview Nilai Filter States
   const [selectedClassPreview, setSelectedClassPreview] = useState<string>(() => {
@@ -473,16 +427,39 @@ export default function StudentGradesView({
       }
     }
 
-    if (!activeDb || !activeAuth?.currentUser || isFirestoreQuotaBlocked()) return;
+    if (!activeAuth?.currentUser) return;
 
-    const docRef = doc(activeDb, 'gradeWeights', uid);
-    const unsubscribe = onSnapshot(docRef, (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        setWeightAttendance(data.attendance ?? 10);
-        setWeightAssignments(data.assignments ?? 50);
-        setWeightPTS(data.pts ?? 20);
-        setWeightASAS(data.asas ?? 20);
+    let cancelled = false;
+    const loadWeights = async () => {
+      try {
+        const sigKey = `gradeWeights_${uid}`;
+        const hasLocal = Boolean(localStorage.getItem(storageKey));
+        const remoteTs = await getSupabaseUpdatedAt(uid, 'gradeWeights', uid);
+        if (cancelled) return;
+        if (remoteTs && hasLocal && getCachedSyncSignature(sigKey) === remoteTs) {
+          return;
+        }
+        let data = await getSupabaseDocument(uid, 'gradeWeights', uid);
+        const bfKey = `gradeWeights_${uid}`;
+        if (!data && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const docSnap = await getDoc(doc(activeDb, 'gradeWeights', uid));
+            markFirestoreBackfillDone(bfKey);
+            if (docSnap.exists()) {
+              data = docSnap.data() as Record<string, unknown>;
+              void saveSupabaseDocument(uid, 'gradeWeights', uid, { ...data, userId: uid });
+            }
+          } catch (err) {
+            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            else console.warn('Firestore gradeWeights backfill warning:', err);
+          }
+        }
+        if (cancelled || !data) return;
+        if (remoteTs) setCachedSyncSignature(sigKey, remoteTs);
+        setWeightAttendance(Number(data.attendance ?? 10));
+        setWeightAssignments(Number(data.assignments ?? 50));
+        setWeightPTS(Number(data.pts ?? 20));
+        setWeightASAS(Number(data.asas ?? 20));
         if (
           data.kktp !== undefined &&
           data.kktp !== null &&
@@ -493,18 +470,18 @@ export default function StudentGradesView({
           setIsKktpLocked(true);
         }
         safeSetLocalStorage(storageKey, JSON.stringify(data));
+      } catch (err) {
+        console.warn('Supabase gradeWeights load warning:', err);
       }
-    }, (err) => {
-      if (isQuotaError(err)) {
-        markFirestoreQuotaBlocked(true);
-      }
-      console.warn('Firestore gradeWeights snapshot warning:', err);
-    });
+    };
 
-    return () => unsubscribe();
+    void loadWeights();
+    return () => {
+      cancelled = true;
+    };
   }, [activeDb, activeAuth]);
 
-  // Sync Assignments with Firestore & LocalStorage
+  // Sync Assignments with Supabase (primary) & LocalStorage
   useEffect(() => {
     const uid = activeAuth?.currentUser?.uid || 'guest';
     const storageKey = `kaguci_assignments_${uid}`;
@@ -519,40 +496,72 @@ export default function StudentGradesView({
       }
     }
 
-    if (!activeDb || !activeAuth?.currentUser || isFirestoreQuotaBlocked()) {
+    if (!activeAuth?.currentUser) {
       assignmentsLoadedRef.current = true;
       return;
     }
 
     assignmentsLoadedRef.current = false;
-    // 2. Realtime Firestore listener
-    const q = query(
-      collection(activeDb, 'gradeAssignments'),
-      where('userId', '==', uid)
-    );
+    let cancelled = false;
+    let lastFetchTime = 0;
+    const loadAssignments = async (allowBackfill: boolean) => {
+      const now = Date.now();
+      if (now - lastFetchTime < 5000) return;
+      lastFetchTime = now;
+      try {
+        const sigKey = `gradeAssignments_${uid}`;
+        const hasLocal = Boolean(localStorage.getItem(storageKey));
+        const remoteSig = await getSupabaseCollectionSignature(uid, 'gradeAssignments');
+        if (cancelled) return;
+        if (remoteSig && hasLocal && getCachedSyncSignature(sigKey) === remoteSig) {
+          assignmentsLoadedRef.current = true;
+          return;
+        }
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: StudentAssignment[] = [];
-        snapshot.forEach((docSnap) => {
-          list.push({ id: docSnap.id, ...docSnap.data() } as StudentAssignment);
-        });
+        let list = (await querySupabaseCollection(uid, 'gradeAssignments')) as unknown as StudentAssignment[];
+        const bfKey = `gradeAssignments_${uid}`;
+        if (list.length === 0 && allowBackfill && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const q = query(collection(activeDb, 'gradeAssignments'), where('userId', '==', uid));
+            const snapshot = await getDocs(q);
+            markFirestoreBackfillDone(bfKey);
+            const fallback: StudentAssignment[] = [];
+            snapshot.forEach((docSnap) => {
+              fallback.push({ id: docSnap.id, ...docSnap.data() } as StudentAssignment);
+            });
+            if (fallback.length > 0) {
+              list = fallback;
+              fallback.forEach((item) => {
+                void saveSupabaseDocument(uid, 'gradeAssignments', item.id, item as unknown as Record<string, unknown>);
+              });
+            }
+          } catch (err) {
+            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            else console.warn('Firestore assignments backfill warning:', err);
+          }
+        }
+        if (cancelled) return;
         assignmentsLoadedRef.current = true;
         setAssignments(list);
+        if (remoteSig) setCachedSyncSignature(sigKey, remoteSig);
         safeSetLocalStorage(storageKey, JSON.stringify(list));
-      },
-      (err) => {
+      } catch (err) {
         assignmentsLoadedRef.current = true;
-        if (isQuotaError(err)) {
-          isQuotaLimitedRef.current = true;
-          markFirestoreQuotaBlocked(true);
-        }
-        console.warn('Firestore assignments snapshot warning (operating offline):', err);
+        console.warn('Supabase assignments load warning:', err);
       }
-    );
+    };
 
-    return () => unsubscribe();
+    void loadAssignments(true);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchTime > 300000) {
+        void loadAssignments(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [activeDb, activeAuth]);
 
   // Helper: Save weights
@@ -585,19 +594,14 @@ export default function StudentGradesView({
       const storageKey = `kaguci_grade_weights_${uid}`;
       safeSetLocalStorage(storageKey, JSON.stringify(data));
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          setDoc(doc(activeDb, 'gradeWeights', uid), data, { merge: true }),
-          OperationType.WRITE,
-          'gradeWeights'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.('Bobot disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await mergeSupabaseDocument(uid, 'gradeWeights', uid, data);
+        if (!ok) {
+          showToast?.('Bobot disimpan di perangkat ini. Gagal menyinkronkan ke Supabase — periksa koneksi & policy RLS.', 'error');
           return;
         }
       }
-      showToast?.('Bobot penilaian berhasil disimpan!', 'success');
+      showToast?.('Bobot penilaian berhasil disimpan ke Supabase!', 'success');
     } catch (err) {
       console.error('Error saving weights:', err);
       showToast?.('Gagal menyimpan bobot penilaian ke cloud, tersimpan lokal.', 'error');
@@ -652,23 +656,18 @@ export default function StudentGradesView({
       isEditingKktpRef.current = false;
       setIsKktpLocked(true);
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          setDoc(
-            doc(activeDb, 'gradeWeights', uid),
-            { kktp: numericKktp, userId: uid, updatedAt: updatedPayload.updatedAt },
-            { merge: true }
-          ),
-          OperationType.WRITE,
-          'gradeWeights'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.(`Nilai KKTP / KKM (${numericKktp}) disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await mergeSupabaseDocument(uid, 'gradeWeights', uid, {
+          kktp: numericKktp,
+          userId: uid,
+          updatedAt: updatedPayload.updatedAt
+        });
+        if (!ok) {
+          showToast?.(`Nilai KKTP / KKM (${numericKktp}) disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.`, 'error');
           return;
         }
       }
-      showToast?.(`Nilai KKTP / KKM (${numericKktp}) berhasil disimpan!`, 'success');
+      showToast?.(`Nilai KKTP / KKM (${numericKktp}) berhasil disimpan ke Supabase!`, 'success');
     } catch (err) {
       console.error('Error saving KKTP:', err);
       showToast?.('Nilai KKTP / KKM tersimpan lokal, gagal sinkronisasi ke cloud.', 'error');
@@ -858,20 +857,15 @@ export default function StudentGradesView({
       safeSetLocalStorage(`kaguci_assignments_${uid}`, JSON.stringify(updatedList));
       setIsEditingAssignmentModal(false);
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          setDoc(doc(activeDb, 'gradeAssignments', selectedAssignmentId), updatedDoc, { merge: true }),
-          OperationType.WRITE,
-          'gradeAssignments'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.(`Tugas "${trimmedTitle}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await mergeSupabaseDocument(uid, 'gradeAssignments', selectedAssignmentId, updatedDoc as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast?.(`Tugas "${trimmedTitle}" disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.`, 'error');
           return;
         }
       }
 
-      showToast?.(`Tugas berhasil diperbarui menjadi "${trimmedTitle}"!`, 'success');
+      showToast?.(`Tugas berhasil diperbarui menjadi "${trimmedTitle}" di Supabase!`, 'success');
     } catch (err) {
       console.error('Error editing assignment:', err);
       showToast?.('Tugas tersimpan lokal, gagal sinkronisasi ke cloud.', 'error');
@@ -927,20 +921,15 @@ export default function StudentGradesView({
       setIsScoresLocked(false);
       setNewAssignmentTitle('');
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          setDoc(doc(activeDb, 'gradeAssignments', newId), newDoc),
-          OperationType.WRITE,
-          'gradeAssignments'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.(`Tugas "${titleTrimmed}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await saveSupabaseDocument(uid, 'gradeAssignments', newId, newDoc as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast?.(`Tugas "${titleTrimmed}" disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.`, 'error');
           return;
         }
       }
 
-      showToast?.(`Tugas "${titleTrimmed}" berhasil disimpan! Silakan input dan simpan nilai siswa.`, 'success');
+      showToast?.(`Tugas "${titleTrimmed}" berhasil disimpan ke Supabase! Silakan input dan simpan nilai siswa.`, 'success');
     } catch (err) {
       console.error('Error saving assignment:', err);
       showToast?.('Tugas disimpan secara lokal (gagal sinkronisasi ke cloud).', 'error');
@@ -1018,20 +1007,15 @@ export default function StudentGradesView({
       setHasUnsavedChanges(false);
       setIsScoresLocked(true);
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          setDoc(doc(activeDb, 'gradeAssignments', activeAssignId), updatedAssignment, { merge: true }),
-          OperationType.WRITE,
-          'gradeAssignments'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.(`Nilai "${updatedAssignment.title}" disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await mergeSupabaseDocument(uid, 'gradeAssignments', activeAssignId, updatedAssignment as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast?.(`Nilai "${updatedAssignment.title}" disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.`, 'error');
           return;
         }
       }
 
-      showToast?.(`Nilai siswa untuk "${updatedAssignment.title}" berhasil disimpan!`, 'success');
+      showToast?.(`Nilai siswa untuk "${updatedAssignment.title}" berhasil disimpan ke Supabase!`, 'success');
     } catch (err) {
       console.error('Error saving scores:', err);
       showToast?.('Nilai tersimpan lokal di perangkat ini (sinkronisasi cloud tertunda).', 'error');
@@ -1275,20 +1259,15 @@ export default function StudentGradesView({
       }
       setDeleteConfirmAssignment(null);
 
-      if (activeDb && activeAuth?.currentUser) {
-        trackOp?.('write', 1);
-        const status = await writeToFirestoreSafely(
-          deleteDoc(doc(activeDb, 'gradeAssignments', target.id)),
-          OperationType.DELETE,
-          'gradeAssignments'
-        );
-        if (status === 'quota' || status === 'timeout') {
-          showToast?.(`Tugas "${target.title}" dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+      if (activeAuth?.currentUser) {
+        const ok = await deleteSupabaseDocument(uid, 'gradeAssignments', target.id);
+        if (!ok) {
+          showToast?.(`Tugas "${target.title}" dihapus di perangkat ini. Gagal menghapus dari Supabase.`, 'error');
           return;
         }
       }
 
-      showToast?.(`Tugas "${target.title}" telah berhasil dihapus.`, 'info');
+      showToast?.(`Tugas "${target.title}" telah berhasil dihapus dari Supabase.`, 'info');
     } catch (err) {
       console.error('Error deleting assignment:', err);
       showToast?.('Gagal menghapus tugas dari cloud.', 'error');

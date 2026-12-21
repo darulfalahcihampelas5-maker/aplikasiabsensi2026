@@ -28,9 +28,16 @@ import {
   Upload,
   Lock
 } from 'lucide-react';
-import { collection, query, where, getDocs, doc, setDoc, deleteDoc, serverTimestamp, Firestore } from 'firebase/firestore';
+import { collection, query, where, getDocs, Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
-import { handleFirestoreError, OperationType, isFirestoreQuotaBlocked, isQuotaError, notifyQuotaExceeded } from './firebase';
+import { isFirestoreQuotaBlocked, isQuotaError, markFirestoreQuotaBlocked } from './firebase';
+import {
+  deleteSupabaseDocument,
+  hasFirestoreBackfillDone,
+  markFirestoreBackfillDone,
+  querySupabaseCollection,
+  saveSupabaseDocument
+} from './supabaseService';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
@@ -435,7 +442,6 @@ export default function HomeroomReportView({
   attendanceSessions,
   activeDb,
   activeAuth,
-  trackOp,
   showToast,
   profileData,
   officialSignatures,
@@ -773,44 +779,54 @@ export default function HomeroomReportView({
         }
       }
 
-      // 2. Fetch from Firestore if user is authenticated and quota is available
-      if (activeAuth?.currentUser && activeDb && !isFirestoreQuotaBlocked()) {
-        const q = query(
-          collection(activeDb, 'student_followups'),
-          where('className', '==', selectedClass),
-          where('month', '==', currentMonth),
-          where('userId', '==', activeAuth.currentUser.uid)
-        );
-        trackOp?.('read', 1);
-        const querySnapshot = await getDocs(q);
-        
-        const reports: (FollowupReport & { studentName?: string })[] = [];
-        querySnapshot.forEach((doc) => {
-          const data = doc.data() as FollowupReport;
-          const student = students.find(s => s.id === data.studentId);
-          reports.push({
-            ...data,
-            id: doc.id,
-            studentName: student?.name || 'Siswa Tidak Ditemukan'
+      // 2. Fetch from Supabase (primary) with one-time Firestore backfill if empty
+      const uid = activeAuth?.currentUser?.uid;
+      if (uid) {
+        let allRows = await querySupabaseCollection(uid, 'student_followups');
+        const bfKey = `student_followups_${uid}`;
+        if (allRows.length === 0 && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const q = query(
+              collection(activeDb, 'student_followups'),
+              where('userId', '==', uid)
+            );
+            const querySnapshot = await getDocs(q);
+            markFirestoreBackfillDone(bfKey);
+            const fallback: Array<{ id: string; [key: string]: unknown }> = [];
+            querySnapshot.forEach((docSnap) => {
+              const docData = docSnap.data() as Record<string, unknown>;
+              fallback.push({ id: docSnap.id, ...docData });
+              void saveSupabaseDocument(uid, 'student_followups', docSnap.id, { ...docData, userId: uid });
+            });
+            if (fallback.length > 0) allRows = fallback;
+          } catch (fbErr) {
+            if (isQuotaError(fbErr)) markFirestoreQuotaBlocked(true);
+            else console.warn('Fallback backfill student_followups warning:', fbErr);
+          }
+        }
+
+        const reports: (FollowupReport & { studentName?: string })[] = allRows
+          .filter((row) => row.className === selectedClass && row.month === currentMonth)
+          .map((row) => {
+            const data = row as unknown as FollowupReport;
+            const student = students.find(s => s.id === data.studentId);
+            return {
+              ...data,
+              id: row.id,
+              studentName: student?.name || 'Siswa Tidak Ditemukan'
+            };
           });
-        });
-        
+
         reports.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
         setSavedReports(reports);
         localStorage.setItem(localKey, JSON.stringify(reports));
       }
     } catch (error) {
-      if (isQuotaError(error)) {
-        console.warn("Quota exceeded while loading follow-up reports (using local cache).");
-        handleFirestoreError(error, OperationType.GET, 'student_followups');
-      } else {
-        console.error("Error loading saved reports:", error);
-        handleFirestoreError(error, OperationType.GET, 'student_followups');
-      }
+      console.error("Error loading saved reports from Supabase:", error);
     } finally {
       setIsLoadingReports(false);
     }
-  }, [selectedClass, currentMonth, activeAuth?.currentUser, activeDb, trackOp, students]);
+  }, [selectedClass, currentMonth, activeAuth?.currentUser, activeDb, students]);
 
   // Load Monthly Recaps from Firestore & LocalStorage
   const loadMonthlyRecaps = useCallback(async () => {
@@ -835,41 +851,48 @@ export default function HomeroomReportView({
         }
       }
 
-      // 2. Fetch from Firestore if available and quota is not blocked
-      if (activeAuth?.currentUser && activeDb && !isFirestoreQuotaBlocked()) {
-        const q = query(
-          collection(activeDb, 'homeroom_monthly_recaps'),
-          where('className', '==', selectedClass),
-          where('month', '==', currentMonth),
-          where('userId', '==', activeAuth.currentUser.uid)
-        );
-        trackOp?.('read', 1);
-        const snapshot = await getDocs(q);
-        const list: HomeroomMonthlyRecap[] = [];
-        snapshot.forEach(docSnap => {
-          list.push({
-            id: docSnap.id,
-            ...(docSnap.data() as Omit<HomeroomMonthlyRecap, 'id'>)
-          });
-        });
-
-        if (list.length > 0) {
-          setMonthlyRecaps(list);
-          localStorage.setItem(localKey, JSON.stringify(list));
+      // 2. Fetch from Supabase (primary) with one-time Firestore backfill if empty
+      const uid = activeAuth?.currentUser?.uid;
+      if (uid) {
+        let allRecaps = await querySupabaseCollection(uid, 'homeroom_monthly_recaps');
+        const bfKey = `homeroom_monthly_recaps_${uid}`;
+        if (allRecaps.length === 0 && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+          try {
+            const q = query(
+              collection(activeDb, 'homeroom_monthly_recaps'),
+              where('userId', '==', uid)
+            );
+            const snapshot = await getDocs(q);
+            markFirestoreBackfillDone(bfKey);
+            const fallback: Array<{ id: string; [key: string]: unknown }> = [];
+            snapshot.forEach(docSnap => {
+              const docData = docSnap.data() as Record<string, unknown>;
+              fallback.push({ id: docSnap.id, ...docData });
+              void saveSupabaseDocument(uid, 'homeroom_monthly_recaps', docSnap.id, { ...docData, userId: uid });
+            });
+            if (fallback.length > 0) allRecaps = fallback;
+          } catch (fbErr) {
+            if (isQuotaError(fbErr)) markFirestoreQuotaBlocked(true);
+            else console.warn('Fallback backfill homeroom_monthly_recaps warning:', fbErr);
+          }
         }
+
+        const list: HomeroomMonthlyRecap[] = allRecaps
+          .filter((row) => row.className === selectedClass && row.month === currentMonth)
+          .map((row) => ({
+            ...(row as unknown as Omit<HomeroomMonthlyRecap, 'id'>),
+            id: row.id
+          }));
+
+        setMonthlyRecaps(list);
+        localStorage.setItem(localKey, JSON.stringify(list));
       }
     } catch (err) {
-      if (isQuotaError(err)) {
-        console.warn("Quota exceeded while loading monthly recaps (using local cache).");
-        handleFirestoreError(err, OperationType.GET, 'homeroom_monthly_recaps');
-      } else {
-        console.error("Error loading monthly recaps:", err);
-        handleFirestoreError(err, OperationType.GET, 'homeroom_monthly_recaps');
-      }
+      console.error("Error loading monthly recaps from Supabase:", err);
     } finally {
       setIsLoadingRecaps(false);
     }
-  }, [selectedClass, currentMonth, activeAuth?.currentUser, activeDb, trackOp]);
+  }, [selectedClass, currentMonth, activeAuth?.currentUser, activeDb]);
 
   useEffect(() => {
     loadSavedReports();
@@ -886,46 +909,36 @@ export default function HomeroomReportView({
   // Load existing individual report data when student is selected
   useEffect(() => {
     async function loadStudentReport() {
-      if (!selectedStudentId || !activeAuth?.currentUser || !activeDb || isFirestoreQuotaBlocked()) {
+      const uid = activeAuth?.currentUser?.uid;
+      if (!selectedStudentId || !uid) {
         resetForm();
         return;
       }
 
       try {
-        const q = query(
-          collection(activeDb, 'student_followups'),
-          where('studentId', '==', selectedStudentId),
-          where('month', '==', currentMonth),
-          where('userId', '==', activeAuth.currentUser.uid)
+        // Reuse already-loaded savedReports to eliminate extra Supabase egress when browsing students
+        const docs = savedReports.filter(
+          (d) => d.studentId === selectedStudentId && d.month === currentMonth
         );
-        trackOp?.('read', 1);
-        const querySnapshot = await getDocs(q);
 
-        if (!querySnapshot.empty) {
-          const docs = querySnapshot.docs.map(d => ({ id: d.id, ...d.data() } as FollowupReport));
+        if (docs.length > 0) {
           const match = docs.find(d => d.date === selectedDate) || docs[0];
-          const docData = match;
-          
           setExistingDocId(match.id);
-          setTerlambat(docData.terlambat || 'Tidak Pernah');
-          setPermasalahan(docData.permasalahan || '');
-          setTindakLanjut(docData.tindakLanjut || '');
-          setStatus(docData.status || 'Normal');
+          setTerlambat(match.terlambat || 'Tidak Pernah');
+          setPermasalahan(match.permasalahan || '');
+          setTindakLanjut(match.tindakLanjut || '');
+          setStatus(match.status || 'Normal');
           setIsEditing(false);
         } else {
           resetForm();
         }
       } catch (error) {
-        if (isQuotaError(error)) {
-          console.warn("Quota exceeded while loading student report.");
-          handleFirestoreError(error, OperationType.GET, 'student_followups');
-        } else {
-          console.error("Error loading report:", error);
-        }
+        console.error("Error loading report from Supabase:", error);
       }
     }
     loadStudentReport();
-  }, [selectedStudentId, selectedDate, activeAuth?.currentUser, currentMonth, activeDb, trackOp]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedStudentId, selectedDate, activeAuth?.currentUser?.uid, currentMonth]);
 
   const resetForm = () => {
     setExistingDocId('');
@@ -958,13 +971,12 @@ export default function HomeroomReportView({
       showToast?.('Isi permasalahan utama dan tindak lanjut', 'error');
       return;
     }
-    if (!activeAuth?.currentUser || !activeDb) return;
+    const uid = activeAuth?.currentUser?.uid;
+    if (!uid) return;
 
     setIsSaving(true);
     try {
-      const docId = existingDocId || `${activeAuth.currentUser.uid}_${selectedStudentId}_${selectedDate}`;
-      const docRef = doc(activeDb, 'student_followups', docId);
-      
+      const docId = existingDocId || `${uid}_${selectedStudentId}_${selectedDate}`;
       const payload = {
         studentId: selectedStudentId,
         className: selectedClass,
@@ -974,81 +986,48 @@ export default function HomeroomReportView({
         status,
         month: currentMonth,
         date: selectedDate,
-        userId: activeAuth.currentUser.uid,
-        updatedAt: serverTimestamp()
+        userId: uid,
+        updatedAt: new Date().toISOString()
       };
 
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path: 'student_followups' });
-        showToast?.('Gagal menyimpan ke server cloud karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+      const ok = await saveSupabaseDocument(uid, 'student_followups', docId, payload);
+      if (!ok) {
+        showToast?.('Gagal menyimpan laporan ke Supabase. Periksa koneksi & policy RLS.', 'error');
         return;
       }
 
-      const writeRes = await Promise.race([
-        setDoc(docRef, payload, { merge: true }).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-      ]);
-      trackOp?.('write', 1);
-
-      if (writeRes === 'timeout') {
-        notifyQuotaExceeded({ path: 'student_followups', reason: 'timeout' });
-        showToast?.('Penyimpanan laporan ke server cloud tertunda karena kuota harian database habis atau koneksi sibuk.', 'info');
-        return;
-      }
-      
       setExistingDocId(docId);
       setIsEditing(false);
-      showToast?.('Laporan tindak lanjut berhasil disimpan!', 'success');
+      showToast?.('Laporan tindak lanjut berhasil disimpan ke Supabase!', 'success');
       loadSavedReports();
     } catch (error) {
-      console.error("Error saving report:", error);
-      if (isQuotaError(error)) {
-        notifyQuotaExceeded({ path: 'student_followups' });
-        showToast?.('Gagal menyimpan laporan ke server cloud karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
-      } else {
-        showToast?.('Gagal menyimpan laporan', 'error');
-      }
-      handleFirestoreError(error, OperationType.WRITE, 'student_followups');
+      console.error("Error saving report to Supabase:", error);
+      showToast?.('Gagal menyimpan laporan ke Supabase', 'error');
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleDelete = async (reportId: string) => {
-    if (!activeDb) return;
+    const uid = activeAuth?.currentUser?.uid;
+    if (!uid) return;
     try {
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path: 'student_followups' });
-        showToast?.('Gagal menghapus laporan di server cloud karena kuota harian database habis.', 'error');
+      const ok = await deleteSupabaseDocument(uid, 'student_followups', reportId);
+      if (!ok) {
+        showToast?.('Gagal menghapus laporan dari Supabase. Periksa koneksi & policy RLS.', 'error');
         return;
       }
-      const res = await Promise.race([
-        deleteDoc(doc(activeDb, 'student_followups', reportId)).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-      ]);
-      trackOp?.('write', 1);
-      if (res === 'timeout') {
-        notifyQuotaExceeded({ path: 'student_followups', reason: 'timeout' });
-        showToast?.('Penghapusan di server cloud tertunda karena kuota harian database habis.', 'info');
-        return;
-      }
-      showToast?.('Laporan berhasil dihapus', 'success');
+      showToast?.('Laporan berhasil dihapus dari Supabase', 'success');
       setDeleteConfirmId(null);
       loadSavedReports();
-      
+
       if (existingDocId === reportId) {
         setSelectedStudentId('');
         resetForm();
       }
     } catch (error) {
-      console.error("Error deleting report:", error);
-      if (isQuotaError(error)) {
-        notifyQuotaExceeded({ path: 'student_followups' });
-        showToast?.('Gagal menghapus laporan di server cloud karena kuota harian database habis.', 'error');
-      } else {
-        showToast?.('Gagal menghapus laporan', 'error');
-      }
-      handleFirestoreError(error, OperationType.DELETE, 'student_followups');
+      console.error("Error deleting report from Supabase:", error);
+      showToast?.('Gagal menghapus laporan dari Supabase', 'error');
     }
   };
 
@@ -1096,42 +1075,25 @@ export default function HomeroomReportView({
         return updated;
       });
 
-      // Save to Firestore if available and quota not blocked
-      if (activeAuth?.currentUser && activeDb) {
-        if (isFirestoreQuotaBlocked()) {
-          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
-          showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
-          resetRecapForm();
-          return;
-        }
-        trackOp?.('write', 1);
-        const res = await Promise.race([
-          setDoc(doc(activeDb, 'homeroom_monthly_recaps', id), {
-            ...recapItem,
-            serverUpdatedAt: serverTimestamp()
-          }, { merge: true }).then(() => 'ok' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-        ]);
-        if (res === 'timeout') {
-          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps', reason: 'timeout' });
-          showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).', 'info');
+      // Save to Supabase (primary)
+      const uid = activeAuth?.currentUser?.uid;
+      if (uid) {
+        const ok = await saveSupabaseDocument(uid, 'homeroom_monthly_recaps', id, {
+          ...recapItem,
+          userId: uid
+        } as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast?.('Rekap disimpan di perangkat ini. Gagal menyinkronkan ke Supabase — periksa koneksi & policy RLS.', 'error');
           resetRecapForm();
           return;
         }
       }
 
-      showToast?.(recapEditId ? 'Rekap tindak lanjut berhasil diperbarui!' : 'Rekap tindak lanjut berhasil disimpan!', 'success');
+      showToast?.(recapEditId ? 'Rekap tindak lanjut berhasil diperbarui di Supabase!' : 'Rekap tindak lanjut berhasil disimpan ke Supabase!', 'success');
       resetRecapForm();
     } catch (err) {
-      console.error("Error saving recap:", err);
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
-        showToast?.('Rekap disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-        resetRecapForm();
-      } else {
-        showToast?.('Rekap tersimpan di perangkat ini, namun gagal sinkronisasi ke cloud.', 'error');
-      }
-      handleFirestoreError(err, OperationType.WRITE, 'homeroom_monthly_recaps');
+      console.error("Error saving recap to Supabase:", err);
+      showToast?.('Rekap tersimpan di perangkat ini, namun gagal sinkronisasi ke Supabase.', 'error');
     } finally {
       setIsSavingRecap(false);
     }
@@ -1163,42 +1125,25 @@ export default function HomeroomReportView({
         return updated;
       });
 
-      if (activeAuth?.currentUser && activeDb) {
-        if (isFirestoreQuotaBlocked()) {
-          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
-          showToast?.('Rekap dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-          setDeleteRecapConfirmId(null);
-          if (recapEditId === recapId) resetRecapForm();
-          return;
-        }
-        trackOp?.('write', 1);
-        const res = await Promise.race([
-          deleteDoc(doc(activeDb, 'homeroom_monthly_recaps', recapId)).then(() => 'ok' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-        ]);
-        if (res === 'timeout') {
-          notifyQuotaExceeded({ path: 'homeroom_monthly_recaps', reason: 'timeout' });
-          showToast?.('Rekap dihapus di perangkat ini. Penghapusan di cloud terganggu karena kuota harian database habis.', 'info');
+      const uid = activeAuth?.currentUser?.uid;
+      if (uid) {
+        const ok = await deleteSupabaseDocument(uid, 'homeroom_monthly_recaps', recapId);
+        if (!ok) {
+          showToast?.('Rekap dihapus di perangkat ini. Gagal menghapus dari Supabase.', 'error');
           setDeleteRecapConfirmId(null);
           if (recapEditId === recapId) resetRecapForm();
           return;
         }
       }
 
-      showToast?.('Rekap tindak lanjut berhasil dihapus', 'success');
+      showToast?.('Rekap tindak lanjut berhasil dihapus dari Supabase', 'success');
       setDeleteRecapConfirmId(null);
       if (recapEditId === recapId) {
         resetRecapForm();
       }
     } catch (err) {
-      console.error("Error deleting recap:", err);
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'homeroom_monthly_recaps' });
-        showToast?.('Rekap dihapus di perangkat ini. Penghapusan di cloud terganggu karena kuota harian database habis.', 'info');
-      } else {
-        showToast?.('Gagal menghapus rekap di cloud.', 'error');
-      }
-      handleFirestoreError(err, OperationType.DELETE, 'homeroom_monthly_recaps');
+      console.error("Error deleting recap from Supabase:", err);
+      showToast?.('Gagal menghapus rekap dari Supabase.', 'error');
     }
   };
 

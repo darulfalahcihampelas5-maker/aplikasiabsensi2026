@@ -75,7 +75,6 @@ import {
   getDoc,
   query,
   where,
-  deleteField,
   Firestore,
   DocumentData,
   type QueryDocumentSnapshot
@@ -107,7 +106,22 @@ import {
   processStampImageFile,
   savePegawaiSignatureToFirestore
 } from './signatureUtils';
-import { saveSupabaseDocument } from './supabaseService';
+import {
+  saveSupabaseDocument,
+  mergeSupabaseDocument,
+  getSupabaseDocument,
+  getSupabaseUpdatedAt,
+  getSupabaseCollectionSignature,
+  getCachedSyncSignature,
+  setCachedSyncSignature,
+  hasFirestoreBackfillDone,
+  markFirestoreBackfillDone,
+  querySupabaseCollection,
+  saveSupabaseDocumentsBatch,
+  deleteSupabaseDocument,
+  deleteSupabaseDocumentsBatch,
+  type AppRecordPayload
+} from './supabaseService';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
 
@@ -142,9 +156,7 @@ function AttendanceView({
   attendanceSessions,
   onSessionsChange,
   showToast,
-  activeDb,
-  activeAuth,
-  trackOp
+  activeAuth
 }: {
   classList: string[];
   students: Student[];
@@ -237,18 +249,19 @@ function AttendanceView({
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path: 'attendanceSessions' });
-        showToast('Gagal menghapus presensi di server cloud karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+      const uid = activeAuth.currentUser?.uid;
+      if (!uid) {
+        showToast('Sesi berakhir. Silakan masuk kembali.', 'error');
         return;
       }
-      trackOp('write', 1);
-      await Promise.race([
-        deleteDoc(doc(activeDb, 'attendanceSessions', sessionId)),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000))
-      ]);
-      showToast('Data presensi berhasil dihapus.', 'info');
-      const currentSessionId = existingSession?.id || `${activeAuth.currentUser?.uid}_${date}_${selectedClass}`;
+      const ok = await deleteSupabaseDocument(uid, 'attendanceSessions', sessionId);
+      if (!ok) {
+        showToast('Gagal menghapus presensi di Supabase. Periksa koneksi & policy RLS.', 'error');
+        return;
+      }
+      onSessionsChange?.(prev => prev.filter(s => s.id !== sessionId));
+      showToast('Data presensi berhasil dihapus dari Supabase.', 'info');
+      const currentSessionId = existingSession?.id || `${uid}_${date}_${selectedClass}`;
       if (sessionId === currentSessionId) {
         setExistingSession(null);
         setIsEditing(true);
@@ -256,17 +269,8 @@ function AttendanceView({
         studentsInClass.forEach(s => { initial[s.id] = 'Hadir'; });
         setCurrentRecords(initial);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'timeout' || isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'attendanceSessions' });
-        showToast('Penghapusan presensi di server cloud terganggu karena kuota harian database habis.', 'error');
-      } else {
-        showToast('Gagal menghapus presensi.', 'error');
-      }
-      if (msg !== 'timeout') {
-        handleFirestoreError(err, OperationType.DELETE, 'attendanceSessions');
-      }
+    } catch {
+      showToast('Gagal menghapus presensi.', 'error');
     }
   };
 
@@ -333,39 +337,25 @@ function AttendanceView({
     };
 
     try {
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path: 'attendanceSessions' });
-        upsertLocalSession(newSession);
-        setExistingSession(newSession);
-        setIsEditing(false);
-        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
-        return;
-      }
-      trackOp('write', 1);
-      const res = await Promise.race([
-        setDoc(doc(activeDb, 'attendanceSessions', sessionId), newSession).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-      ]);
+      const uid = activeAuth.currentUser?.uid || '';
       upsertLocalSession(newSession);
       setExistingSession(newSession);
       setIsEditing(false);
-      if (res === 'timeout') {
-        notifyQuotaExceeded({ path: 'attendanceSessions', reason: 'timeout' });
-        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis atau koneksi sibuk.`, 'info');
+
+      const ok = await saveSupabaseDocument(
+        uid,
+        'attendanceSessions',
+        sessionId,
+        newSession as unknown as Record<string, unknown>
+      );
+      if (!ok) {
+        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Gagal menyinkronkan ke Supabase (cek koneksi / RLS).`, 'info');
       } else {
-        showToast(`Presensi ${selectedClass} tanggal ${format(new Date(date), 'dd/MM/yyyy')} berhasil disimpan.`, 'success');
+        showToast(`Presensi ${selectedClass} tanggal ${format(new Date(date), 'dd/MM/yyyy')} berhasil disimpan ke Supabase.`, 'success');
       }
     } catch (err) {
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'attendanceSessions' });
-        upsertLocalSession(newSession);
-        setExistingSession(newSession);
-        setIsEditing(false);
-        showToast(`Presensi ${selectedClass} disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis (jangan hapus cache browser).`, 'info');
-      } else {
-        showToast('Gagal menyimpan presensi.', 'error');
-      }
-      handleFirestoreError(err, OperationType.WRITE, 'attendanceSessions');
+      console.error('Save attendance error:', err);
+      showToast('Gagal menyimpan presensi.', 'error');
     }
   };
 
@@ -1202,26 +1192,102 @@ export default function App() {
     const uid = activeAuth?.currentUser?.uid || 'guest';
     setIsMigratingSupabase(true);
     try {
-      let count = 0;
-      await saveSupabaseDocument(uid, 'iki_profiles', uid, profileData as Record<string, unknown>);
-      count++;
+      const batchItems: AppRecordPayload[] = [];
 
+      // 1. User profile + classList + photoURL
+      batchItems.push({
+        userId: uid,
+        collectionName: 'users',
+        docId: uid,
+        data: {
+          profileData,
+          ...profileData,
+          classList,
+          ...(avatarUrl ? { photoURL: avatarUrl } : {})
+        }
+      });
+
+      // 2. Shared Official Signatures & Stamp (admin only)
       if (isAdmin && officialSignatures) {
-        await saveSupabaseDocument('admin_global', 'school_settings', 'official_signatures', officialSignatures as unknown as Record<string, unknown>);
-        count++;
+        batchItems.push({
+          userId: 'admin_global',
+          collectionName: 'school_settings',
+          docId: 'official_signatures',
+          data: officialSignatures as unknown as Record<string, unknown>
+        });
       }
 
+      // 3. Students & Attendance Sessions currently loaded
       for (const student of students) {
-        await saveSupabaseDocument(uid, 'students', student.id, student as unknown as Record<string, unknown>);
-        count++;
+        batchItems.push({
+          userId: uid,
+          collectionName: 'students',
+          docId: student.id,
+          data: student as unknown as Record<string, unknown>
+        });
       }
-
       for (const session of attendanceSessions) {
-        await saveSupabaseDocument(uid, 'attendanceSessions', session.id, session as unknown as Record<string, unknown>);
-        count++;
+        batchItems.push({
+          userId: uid,
+          collectionName: 'attendanceSessions',
+          docId: session.id,
+          data: session as unknown as Record<string, unknown>
+        });
       }
 
-      showToast(`Berhasil menyalin & memigrasikan ${count} item data ke database Supabase!`, 'success');
+      // 4. Optional one-time pull of legacy Firestore collections (grades, IKI, homeroom recaps)
+      if (!isFirestoreQuotaBlocked() && uid !== 'guest') {
+        try {
+          const [ikiProfSnap, gradeWeightSnap, assignSnap, ikiDraftSnap, followupSnap, recapSnap] = await Promise.all([
+            getDoc(doc(activeDb, 'iki_profiles', uid)).catch(() => null),
+            getDoc(doc(activeDb, 'gradeWeights', uid)).catch(() => null),
+            getDocs(query(collection(activeDb, 'gradeAssignments'), where('userId', '==', uid))).catch(() => null),
+            getDocs(query(collection(activeDb, 'iki_drafts'), where('userId', '==', uid))).catch(() => null),
+            getDocs(query(collection(activeDb, 'student_followups'), where('userId', '==', uid))).catch(() => null),
+            getDocs(query(collection(activeDb, 'homeroom_monthly_recaps'), where('userId', '==', uid))).catch(() => null)
+          ]);
+
+          if (ikiProfSnap && ikiProfSnap.exists()) {
+            batchItems.push({
+              userId: uid,
+              collectionName: 'iki_profiles',
+              docId: uid,
+              data: ikiProfSnap.data()
+            });
+          }
+          if (gradeWeightSnap && gradeWeightSnap.exists()) {
+            batchItems.push({
+              userId: uid,
+              collectionName: 'gradeWeights',
+              docId: uid,
+              data: gradeWeightSnap.data()
+            });
+          }
+          assignSnap?.docs.forEach((d) => {
+            batchItems.push({ userId: uid, collectionName: 'gradeAssignments', docId: d.id, data: d.data() });
+          });
+          ikiDraftSnap?.docs.forEach((d) => {
+            batchItems.push({ userId: uid, collectionName: 'iki_drafts', docId: d.id, data: d.data() });
+          });
+          followupSnap?.docs.forEach((d) => {
+            batchItems.push({ userId: uid, collectionName: 'student_followups', docId: d.id, data: d.data() });
+          });
+          recapSnap?.docs.forEach((d) => {
+            batchItems.push({ userId: uid, collectionName: 'homeroom_monthly_recaps', docId: d.id, data: d.data() });
+          });
+        } catch (pullErr) {
+          console.warn('Optional legacy Firestore pull skipped:', pullErr);
+        }
+      }
+
+      const res = await saveSupabaseDocumentsBatch(batchItems);
+      if (!res.success) {
+        showToast(`Gagal memigrasikan data ke Supabase: ${res.error || 'Periksa tabel app_records dan RLS.'}`, 'error');
+        return;
+      }
+
+      setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
+      showToast(`Berhasil memigrasikan ${res.count} item data ke database Supabase!`, 'success');
     } catch (err) {
       console.error('Migration error:', err);
       showToast('Gagal memigrasikan data ke Supabase.', 'error');
@@ -1339,51 +1405,19 @@ export default function App() {
         });
       }
 
-      // 3. Sync to Firestore (fullname only, NOT namaGuruMapel / profileData)
-      let cloudSyncBlocked = isFirestoreQuotaBlocked();
-      if (!cloudSyncBlocked) {
-        let syncFailedQuota = false;
-        const syncPromises: Promise<unknown>[] = [];
-
-        if (activeAuth.currentUser) {
-          syncPromises.push(
-            setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), {
-              fullname: trimmed,
-              displayName: trimmed
-            }, { merge: true }).catch(err => {
-              if (isQuotaError(err)) syncFailedQuota = true;
-              console.warn('Sync profile to activeDb warning:', err);
-            })
-          );
-        }
-
-        if (activeUserCustomData?.username) {
-          syncPromises.push(
-            setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
-              fullname: trimmed
-            }, { merge: true }).catch(err => {
-              if (isQuotaError(err)) syncFailedQuota = true;
-              console.warn('Sync to custom_accounts warning:', err);
-            })
-          );
-        }
-
-        const raceRes = await Promise.race([
-          Promise.all(syncPromises).then(() => 'done' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000))
-        ]);
-        if (syncFailedQuota || raceRes === 'timeout') {
-          cloudSyncBlocked = true;
-          notifyQuotaExceeded({ path: 'profile_name' });
-        }
-      } else {
-        notifyQuotaExceeded({ path: 'profile_name' });
+      // 3. Save profile display name directly to Supabase (Firebase Auth remains login-only)
+      let supaOk = true;
+      if (activeAuth.currentUser) {
+        supaOk = await mergeSupabaseDocument(activeAuth.currentUser.uid, 'users', activeAuth.currentUser.uid, {
+          fullname: trimmed,
+          displayName: trimmed
+        });
       }
 
-      if (cloudSyncBlocked) {
-        showToast('Nama disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+      if (!supaOk) {
+        showToast('Nama disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
       } else {
-        showToast('Nama di bawah foto profil berhasil disimpan', 'success');
+        showToast('Nama di bawah foto profil berhasil disimpan ke Supabase', 'success');
       }
       setIsEditingPhotoName(false);
     } catch (err) {
@@ -1730,121 +1764,146 @@ export default function App() {
           });
         }
 
-        // Async fetch avatar and classList from Firestore without blocking auth state resolution
-        getDoc(doc(activeDb, 'users', user.uid)).then(userDoc => {
-          if (userDoc.exists()) {
-            const data = userDoc.data();
-            if (data.photoURL) {
-               setAvatarUrl(data.photoURL);
+        // Primary: Load user profile, avatar & classList from Supabase (with one-time silent backfill from Firestore if empty)
+        const applyUserData = (data: Record<string, unknown>) => {
+          if (data.photoURL) {
+            setAvatarUrl(String(data.photoURL));
+          }
+          const nestedProfile = (data.profileData && typeof data.profileData === 'object')
+            ? (data.profileData as Record<string, unknown>)
+            : null;
+          if (nestedProfile) {
+            const mergedPegawaiSig = String(
+              nestedProfile.pegawaiSignatureUrl ||
+              data.pegawaiSignatureUrl ||
+              getCachedPegawaiSignature(user.uid) ||
+              ''
+            );
+            if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
+            setProfileData((prev: typeof profileData) => ({
+              ...prev,
+              ...(nestedProfile as Partial<typeof profileData>),
+              pegawaiSignatureUrl: mergedPegawaiSig
+            }));
+          } else if (data.namaGuruMapel || data.namaKepalaSekolah || data.pegawaiSignatureUrl) {
+            const mergedPegawaiSig = String(
+              data.pegawaiSignatureUrl || getCachedPegawaiSignature(user.uid) || ''
+            );
+            if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
+            const flatProfile = {
+              namaGuruMapel: String(data.namaGuruMapel || ''),
+              namaKepalaSekolah: String(data.namaKepalaSekolah || ''),
+              nipGuruMapel: String(data.nipGuruMapel || ''),
+              nipKepalaSekolah: String(data.nipKepalaSekolah || ''),
+              namaKurikulum: String(data.namaKurikulum || ''),
+              nipKurikulum: String(data.nipKurikulum || ''),
+              jabatanKurikulum: String(data.jabatanKurikulum || 'Wakasek Kurikulum'),
+              namaKesiswaan: String(data.namaKesiswaan || ''),
+              nipKesiswaan: String(data.nipKesiswaan || ''),
+              jabatanKesiswaan: String(data.jabatanKesiswaan || 'Wakasek Kesiswaan'),
+              namaGuruWali: String(data.namaGuruWali || ''),
+              nipGuruWali: String(data.nipGuruWali || ''),
+              jabatanGuruWali: String(data.jabatanGuruWali || 'Guru Wali'),
+              namaBK: String(data.namaBK || ''),
+              nipBK: String(data.nipBK || ''),
+              jabatanBK: String(data.jabatanBK || 'Guru BK'),
+              namaBK2: String(data.namaBK2 || ''),
+              nipBK2: String(data.nipBK2 || ''),
+              namaHumas: String(data.namaHumas || ''),
+              nipHumas: String(data.nipHumas || ''),
+              jabatanHumas: String(data.jabatanHumas || 'Wakasek Humas'),
+              semester: String(data.semester || 'Ganjil'),
+              tahunPelajaran: String(data.tahunPelajaran || ''),
+              mataPelajaran: String(data.mataPelajaran || ''),
+              mataPelajaran2: String(data.mataPelajaran2 || ''),
+              role: String(data.role || 'Guru Mapel'),
+              waliKelasClass: String(data.waliKelasClass || ''),
+              jumlahSiswaLakiLaki: String(data.jumlahSiswaLakiLaki || ''),
+              jumlahSiswaPerempuan: String(data.jumlahSiswaPerempuan || ''),
+              pegawaiSignatureUrl: mergedPegawaiSig
+            };
+            setProfileData((prev: typeof profileData) => ({ ...prev, ...flatProfile }));
+          }
+          if (data.classList && Array.isArray(data.classList)) {
+            setClassList(data.classList as string[]);
+          }
+        };
+
+        getSupabaseDocument(user.uid, 'users', user.uid).then(async (supaUser) => {
+          if (supaUser) {
+            applyUserData(supaUser);
+            setClassListLoaded(true);
+            return;
+          }
+          // One-time fallback from Firestore if Supabase has no profile row yet
+          if (!isFirestoreQuotaBlocked()) {
+            try {
+              const userDoc = await getDoc(doc(activeDb, 'users', user.uid));
+              if (userDoc.exists()) {
+                const data = userDoc.data();
+                applyUserData(data);
+                saveSupabaseDocument(user.uid, 'users', user.uid, data).catch(() => {});
+              }
+            } catch (error) {
+              if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
+              else console.warn('Fallback user doc load warning:', error);
             }
-            // Support both flat format and nested 'profileData' format for utmost reliability!
-             if (data.profileData) {
-               const mergedPegawaiSig =
-                 data.profileData.pegawaiSignatureUrl ||
-                 data.pegawaiSignatureUrl ||
-                 getCachedPegawaiSignature(user.uid) ||
-                 '';
-               if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
-               setProfileData((prev: typeof profileData) => ({
-                 ...prev,
-                 ...data.profileData,
-                 pegawaiSignatureUrl: mergedPegawaiSig
-               }));
-             } else if (data.namaGuruMapel || data.namaKepalaSekolah || data.pegawaiSignatureUrl) {
-               const mergedPegawaiSig =
-                 data.pegawaiSignatureUrl || getCachedPegawaiSignature(user.uid) || '';
-               if (mergedPegawaiSig) cachePegawaiSignature(user.uid, mergedPegawaiSig);
-               const flatProfile = {
-                 namaGuruMapel: data.namaGuruMapel || '',
-                 namaKepalaSekolah: data.namaKepalaSekolah || '',
-                 nipGuruMapel: data.nipGuruMapel || '',
-                 nipKepalaSekolah: data.nipKepalaSekolah || '',
-                 namaKurikulum: data.namaKurikulum || '',
-                 nipKurikulum: data.nipKurikulum || '',
-                 jabatanKurikulum: data.jabatanKurikulum || 'Wakasek Kurikulum',
-                 namaKesiswaan: data.namaKesiswaan || '',
-                 nipKesiswaan: data.nipKesiswaan || '',
-                 jabatanKesiswaan: data.jabatanKesiswaan || 'Wakasek Kesiswaan',
-                 namaGuruWali: data.namaGuruWali || '',
-                 nipGuruWali: data.nipGuruWali || '',
-                 jabatanGuruWali: data.jabatanGuruWali || 'Guru Wali',
-                 namaBK: data.namaBK || '',
-                 nipBK: data.nipBK || '',
-                 jabatanBK: data.jabatanBK || 'Guru BK',
-                 namaBK2: data.namaBK2 || '',
-                 nipBK2: data.nipBK2 || '',
-                 namaHumas: data.namaHumas || '',
-                 nipHumas: data.nipHumas || '',
-                 jabatanHumas: data.jabatanHumas || 'Wakasek Humas',
-                 semester: data.semester || 'Ganjil',
-                 tahunPelajaran: data.tahunPelajaran || '',
-                 mataPelajaran: data.mataPelajaran || '',
-                 mataPelajaran2: data.mataPelajaran2 || '',
-                 role: data.role || 'Guru Mapel',
-                 waliKelasClass: data.waliKelasClass || '',
-                 jumlahSiswaLakiLaki: data.jumlahSiswaLakiLaki || '',
-                 jumlahSiswaPerempuan: data.jumlahSiswaPerempuan || '',
-                 pegawaiSignatureUrl: mergedPegawaiSig
-               };
-               setProfileData((prev: typeof profileData) => ({ ...prev, ...flatProfile }));
-             }
+          }
+          setClassListLoaded(true);
+        }).catch(() => {
+          setClassListLoaded(true);
+        });
 
-             if (data.classList && Array.isArray(data.classList)) {
-               setClassList(data.classList);
-             }
-           }
-           setClassListLoaded(true);
-         }).catch(error => {
-           if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
-           else console.warn('Failed to fetch user document or profile on auth state change:', error);
-           setClassListLoaded(true);
-         });
-
-         // Load shared official signatures (Headmaster TTD & Stamp) + fallback from user's iki_profiles
-         loadOfficialSignaturesFromFirestore(activeDb).then(async (official) => {
-           if (official) {
-             setOfficialSignatures(official);
-           }
-           try {
-             const ikiSnap = await getDoc(doc(activeDb, 'iki_profiles', user.uid));
-             if (ikiSnap.exists()) {
-               const ikiData = ikiSnap.data();
-               const ikiPegawaiSig = String(ikiData.pegawaiSignatureUrl || '');
-               if (ikiPegawaiSig) {
-                 cachePegawaiSignature(user.uid, ikiPegawaiSig);
-                 setProfileData((prev: typeof profileData) =>
-                   prev.pegawaiSignatureUrl
-                     ? prev
-                     : { ...prev, pegawaiSignatureUrl: ikiPegawaiSig }
-                 );
-               }
-               // Migrate legacy admin IKI signatures if official_signatures doc not populated yet
-               const emailLower = (user.email || '').toLowerCase().trim();
-               const customUname = (activeUserCustomDataRef.current?.username || '').toLowerCase().trim();
-               const isLikelyAdmin =
-                 emailLower === 'agan.parta@gmail.com' ||
-                 emailLower === 'admin@kaguci.com' ||
-                 emailLower.includes('agan') ||
-                 customUname === 'admin' ||
-                 customUname.includes('agan');
-               if (
-                 isLikelyAdmin &&
-                 (!official || (!official.kepalaSignatureUrl && !official.schoolStampUrl)) &&
-                 (ikiData.kepalaSignatureUrl || ikiData.schoolStampUrl)
-               ) {
-                 const migrated: OfficialSignaturesData = {
-                   kepalaSignatureUrl: String(official?.kepalaSignatureUrl || ikiData.kepalaSignatureUrl || ''),
-                   schoolStampUrl: String(official?.schoolStampUrl || ikiData.schoolStampUrl || '')
-                 };
-                 setOfficialSignatures(migrated);
-                 saveOfficialSignaturesToFirestore(activeDb, user.uid, migrated).catch(() => {});
-               }
-             }
-           } catch {
-             // ignore optional fallback read error
-           }
-         });
-         setIsAuthLoading(false);
+        // Load shared official signatures (Supabase-first) + fallback pegawai signature from iki_profiles
+        loadOfficialSignaturesFromFirestore(activeDb).then(async (official) => {
+          if (official) {
+            setOfficialSignatures(official);
+          }
+          try {
+            let ikiData: Record<string, unknown> | null = await getSupabaseDocument(user.uid, 'iki_profiles', user.uid);
+            if (!ikiData && !isFirestoreQuotaBlocked()) {
+              const ikiSnap = await getDoc(doc(activeDb, 'iki_profiles', user.uid));
+              if (ikiSnap.exists()) {
+                ikiData = ikiSnap.data();
+                saveSupabaseDocument(user.uid, 'iki_profiles', user.uid, ikiData).catch(() => {});
+              }
+            }
+            if (ikiData) {
+              const ikiPegawaiSig = String(ikiData.pegawaiSignatureUrl || '');
+              if (ikiPegawaiSig) {
+                cachePegawaiSignature(user.uid, ikiPegawaiSig);
+                setProfileData((prev: typeof profileData) =>
+                  prev.pegawaiSignatureUrl
+                    ? prev
+                    : { ...prev, pegawaiSignatureUrl: ikiPegawaiSig }
+                );
+              }
+              const emailLower = (user.email || '').toLowerCase().trim();
+              const customUname = (activeUserCustomDataRef.current?.username || '').toLowerCase().trim();
+              const isLikelyAdmin =
+                emailLower === 'agan.parta@gmail.com' ||
+                emailLower === 'admin@kaguci.com' ||
+                emailLower.includes('agan') ||
+                customUname === 'admin' ||
+                customUname.includes('agan');
+              if (
+                isLikelyAdmin &&
+                (!official || (!official.kepalaSignatureUrl && !official.schoolStampUrl)) &&
+                (ikiData.kepalaSignatureUrl || ikiData.schoolStampUrl)
+              ) {
+                const migrated: OfficialSignaturesData = {
+                  kepalaSignatureUrl: String(official?.kepalaSignatureUrl || ikiData.kepalaSignatureUrl || ''),
+                  schoolStampUrl: String(official?.schoolStampUrl || ikiData.schoolStampUrl || '')
+                };
+                setOfficialSignatures(migrated);
+                saveOfficialSignaturesToFirestore(activeDb, user.uid, migrated).catch(() => {});
+              }
+            }
+          } catch {
+            // ignore optional fallback read error
+          }
+        });
+        setIsAuthLoading(false);
       } else {
         setCurrentUser(null);
         setIsLoggedIn(false);
@@ -2233,195 +2292,181 @@ export default function App() {
       return () => {};
     }
 
-    const activeProjId = activeDb?.app?.options?.projectId;
-    const defaultProjId = dbDefault?.app?.options?.projectId;
-    const isDefaultDb = (activeDb === dbDefault) || 
-      (!!activeProjId && !!defaultProjId && activeProjId === defaultProjId) ||
-      (!activeUserCustomDataRef.current || !activeUserCustomDataRef.current.configText);
-    console.log("Fetching students. isDefaultDb:", isDefaultDb, "userId:", uid);
+    // PRIMARY DATABASE: Supabase (no Firestore onSnapshot listeners!)
+    let cancelled = false;
+    let lastFetchTime = 0;
 
-    const qStudents = query(collection(activeDb, 'students'), where('userId', '==', uid));
-    
-    const unsubscribeStudents = onSnapshot(
-      qStudents, 
-      (snapshot) => {
-        setFirebaseConnected(true);
-        setSyncStatus('active');
-        setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
-        const readCost = snapshot.metadata.fromCache ? 0 : snapshot.docChanges().length;
-        if (readCost > 0) trackOpRef.current('read', readCost);
-        const fetchedStudents = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Student));
-        fetchedStudents.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID'));
-        setStudents(fetchedStudents);
-        setStudentsLoaded(true);
-        safeSetLocalStorage(`kaguci_students_${uid}`, JSON.stringify(fetchedStudents));
+    const loadAllDataFromSupabase = async (allowFirestoreBackfill: boolean) => {
+      if (cancelled) return;
+      const now = Date.now();
+      if (now - lastFetchTime < 5000) return;
+      lastFetchTime = now;
 
-        // Auto-merge classList from fetched students without side-effects inside state updater
-        const extractedClasses = Array.from(new Set(fetchedStudents.map(s => String(s.class || '').trim()).filter(Boolean)));
-        setClassList(prev => {
-           if (isResettingDataRef.current) return [];
-           if (fetchedStudents.length === 0 && studentsLoaded) {
-             return prev;
-           }
+      try {
+        // Lightweight metadata checks (~30-50 bytes each) to skip full downloads when unchanged
+        const [studentsSig, sessionsSig, userTs] = await Promise.all([
+          getSupabaseCollectionSignature(uid, 'students'),
+          getSupabaseCollectionSignature(uid, 'attendanceSessions'),
+          getSupabaseUpdatedAt(uid, 'users', uid)
+        ]);
+        if (cancelled) return;
 
-           const merged = Array.from(new Set([...prev, ...extractedClasses]));
-           merged.sort(compareClasses);
-           if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
-           safeSetLocalStorage(`kaguci_classList_${uid}`, JSON.stringify(merged));
-           return merged;
-         });
-      },
-      (error) => {
-        setStudentsLoaded(true);
-        setFirebaseConnected(false);
-        setSyncStatus('error');
+        const hasLocalStudents = Boolean(localStorage.getItem(`kaguci_students_${uid}`));
+        const hasLocalSessions = Boolean(localStorage.getItem(`kaguci_sessions_${uid}`));
+        const studentsUnchanged = Boolean(studentsSig && hasLocalStudents && getCachedSyncSignature(`students_${uid}`) === studentsSig);
+        const sessionsUnchanged = Boolean(sessionsSig && hasLocalSessions && getCachedSyncSignature(`sessions_${uid}`) === sessionsSig);
+        const userUnchanged = Boolean(userTs && getCachedSyncSignature(`users_${uid}`) === userTs);
 
-        if (isQuotaError(error)) {
-          console.warn("Quota exceeded while fetching students (operating with local cache).");
-          setLastSyncError('Kuota harian database cloud habis. Data ditampilkan dari cache perangkat.');
-          markFirestoreQuotaBlocked(true);
-          return;
+        const [supaStudents, supaSessions, supaUser] = await Promise.all([
+          studentsUnchanged ? Promise.resolve(null) : querySupabaseCollection(uid, 'students'),
+          sessionsUnchanged ? Promise.resolve(null) : querySupabaseCollection(uid, 'attendanceSessions'),
+          userUnchanged ? Promise.resolve(null) : getSupabaseDocument(uid, 'users', uid)
+        ]);
+
+        if (cancelled) return;
+
+        // 1. Students (one-time silent backfill from Firestore ONLY if Supabase is empty and never checked)
+        if (supaStudents !== null) {
+          let finalStudents = supaStudents as unknown as Student[];
+          const backfillKey = `students_${uid}`;
+          if (finalStudents.length === 0 && allowFirestoreBackfill && !hasFirestoreBackfillDone(backfillKey) && !isFirestoreQuotaBlocked()) {
+            try {
+              const snap = await getDocs(query(collection(activeDb, 'students'), where('userId', '==', uid)));
+              markFirestoreBackfillDone(backfillKey);
+              if (!snap.empty) {
+                finalStudents = snap.docs.map(d => ({ id: d.id, ...d.data() } as Student));
+                saveSupabaseDocumentsBatch(
+                  finalStudents.map(s => ({
+                    userId: uid,
+                    collectionName: 'students',
+                    docId: s.id,
+                    data: s as unknown as Record<string, unknown>
+                  }))
+                ).catch(() => {});
+              }
+            } catch (err) {
+              if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            }
+          }
+          finalStudents.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID'));
+          if (!cancelled) {
+            setStudents(finalStudents);
+            setStudentsLoaded(true);
+            safeSetLocalStorage(`kaguci_students_${uid}`, JSON.stringify(finalStudents));
+            if (studentsSig) setCachedSyncSignature(`students_${uid}`, studentsSig);
+
+            const extractedClasses = Array.from(new Set(finalStudents.map(s => String(s.class || '').trim()).filter(Boolean)));
+            setClassList(prev => {
+              if (isResettingDataRef.current) return [];
+              const merged = Array.from(new Set([...prev, ...extractedClasses]));
+              merged.sort(compareClasses);
+              if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+              safeSetLocalStorage(`kaguci_classList_${uid}`, JSON.stringify(merged));
+              return merged;
+            });
+          }
+        } else if (!cancelled) {
+          setStudentsLoaded(true);
         }
 
-        console.error("Error fetching students:", error);
-        setLastSyncError(`Gagal menarik data siswa: ${error.message}`);
-        
-        if (currentUser) {
-          try {
-            handleFirestoreError(error, OperationType.LIST, 'students');
-          } catch(err) {
-             const msg = err instanceof Error ? err.message : String(err);
-             if (msg.toLowerCase().includes('permission')) {
-               showToast('Firestore Rules Error! Data siswa gagal ditarik dari Cloud. Pastikan rules Firebase database mandiri Anda sudah "allow read, write: if request.auth != null;".', 'error');
-             }
+        // 2. Attendance Sessions (one-time silent backfill from Firestore ONLY if Supabase is empty and never checked)
+        if (supaSessions !== null) {
+          let finalSessions = supaSessions as unknown as AttendanceSession[];
+          const backfillKey = `sessions_${uid}`;
+          if (finalSessions.length === 0 && allowFirestoreBackfill && !hasFirestoreBackfillDone(backfillKey) && !isFirestoreQuotaBlocked()) {
+            try {
+              const snap = await getDocs(query(collection(activeDb, 'attendanceSessions'), where('userId', '==', uid)));
+              markFirestoreBackfillDone(backfillKey);
+              if (!snap.empty) {
+                finalSessions = snap.docs.map(d => ({ id: d.id, ...d.data() } as AttendanceSession));
+                saveSupabaseDocumentsBatch(
+                  finalSessions.map(s => ({
+                    userId: uid,
+                    collectionName: 'attendanceSessions',
+                    docId: s.id,
+                    data: s as unknown as Record<string, unknown>
+                  }))
+                ).catch(() => {});
+              }
+            } catch (err) {
+              if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            }
+          }
+          if (!cancelled) {
+            setAttendanceSessions(finalSessions);
+            safeSetLocalStorage(`kaguci_sessions_${uid}`, JSON.stringify(finalSessions));
+            if (sessionsSig) setCachedSyncSignature(`sessions_${uid}`, sessionsSig);
           }
         }
-      }
-    );
 
-    const unsubscribeUser = onSnapshot(doc(activeDb, 'users', uid), (docSnapshot) => {
-      setFirebaseConnected(true);
-      setSyncStatus('active');
-      setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
-      const readCost = docSnapshot.metadata.fromCache ? 0 : 1;
-      if (readCost > 0) trackOpRef.current('read', readCost);
-      console.log("Real-time update received for user:", uid, "Cost:", readCost);
-      if (docSnapshot.exists()) {
-        const data = docSnapshot.data();
-        if (data.photoURL) {
-          setAvatarUrl(data.photoURL);
-        }
-        
-        // Sync Profile Data real-time
-        if (data.profileData) {
-           setProfileData((prev: typeof profileData) => ({ ...prev, ...data.profileData }));
-        } else if (data.namaGuruMapel || data.namaKepalaSekolah) {
-           const flatProfile = {
-             namaGuruMapel: data.namaGuruMapel || '',
-             namaKepalaSekolah: data.namaKepalaSekolah || '',
-             nipGuruMapel: data.nipGuruMapel || '',
-             nipKepalaSekolah: data.nipKepalaSekolah || '',
-             namaKurikulum: data.namaKurikulum || '',
-             nipKurikulum: data.nipKurikulum || '',
-             jabatanKurikulum: data.jabatanKurikulum || 'Wakasek Kurikulum',
-             namaKesiswaan: data.namaKesiswaan || '',
-             nipKesiswaan: data.nipKesiswaan || '',
-             jabatanKesiswaan: data.jabatanKesiswaan || 'Wakasek Kesiswaan',
-             namaGuruWali: data.namaGuruWali || '',
-             nipGuruWali: data.nipGuruWali || '',
-             jabatanGuruWali: data.jabatanGuruWali || 'Guru Wali',
-             namaBK: data.namaBK || '',
-             nipBK: data.nipBK || '',
-             jabatanBK: data.jabatanBK || 'Guru BK',
-             namaBK2: data.namaBK2 || '',
-             nipBK2: data.nipBK2 || '',
-             namaHumas: data.namaHumas || '',
-             nipHumas: data.nipHumas || '',
-             jabatanHumas: data.jabatanHumas || 'Wakasek Humas',
-             semester: data.semester || 'Ganjil',
-             tahunPelajaran: data.tahunPelajaran || '',
-             mataPelajaran: data.mataPelajaran || '',
-             mataPelajaran2: data.mataPelajaran2 || '',
-             role: data.role || 'Guru Mapel',
-             waliKelasClass: data.waliKelasClass || ''
-           };
-           setProfileData((prev: typeof profileData) => ({ ...prev, ...flatProfile }));
-        }
-
-        if (data.classList && Array.isArray(data.classList)) {
-          const newListStr = JSON.stringify(data.classList);
-          setClassList(prev => {
-            if (JSON.stringify(prev) === newListStr) return prev;
-            safeSetLocalStorage(`kaguci_classList_${uid}`, newListStr);
-            return data.classList;
-          });
-        }
-      } else {
-        setAvatarUrl(null);
-        localStorage.removeItem(`kaguci_avatar_${uid}`);
-      }
-      setClassListLoaded(true);
-    }, (error) => {
-      setClassListLoaded(true);
-      setFirebaseConnected(false);
-      setSyncStatus('error');
-
-      if (isQuotaError(error)) {
-        console.warn("Quota exceeded while fetching user doc (operating with local cache).");
-        setLastSyncError('Kuota harian database cloud habis. Profil ditampilkan dari cache perangkat.');
-        markFirestoreQuotaBlocked(true);
-        return;
-      }
-
-      console.error("Error fetching user doc:", error);
-      setLastSyncError(`Gagal sinkronisasi profil: ${error.message}`);
-    });
-
-    const qSessions = query(collection(activeDb, 'attendanceSessions'), where('userId', '==', uid));
-    const unsubscribeSessions = onSnapshot(
-      qSessions, 
-      (snapshot) => {
-        setFirebaseConnected(true);
-        setSyncStatus('active');
-        setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
-        const readCost = snapshot.metadata.fromCache ? 0 : snapshot.docChanges().length;
-        if (readCost > 0) trackOpRef.current('read', readCost);
-        console.log("Real-time update received for sessions:", snapshot.size, "docs. Cost:", readCost);
-        const fetchedSessions = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AttendanceSession));
-        setAttendanceSessions(fetchedSessions);
-        safeSetLocalStorage(`kaguci_sessions_${uid}`, JSON.stringify(fetchedSessions));
-      },
-      (error) => {
-        setFirebaseConnected(false);
-        setSyncStatus('error');
-
-        if (isQuotaError(error)) {
-          console.warn("Quota exceeded while fetching sessions (operating with local cache).");
-          setLastSyncError('Kuota harian database cloud habis. Presensi ditampilkan dari cache perangkat.');
-          markFirestoreQuotaBlocked(true);
-          return;
-        }
-
-        console.error("Error fetching sessions:", error);
-        setLastSyncError(`Gagal menarik data absensi: ${error.message}`);
-        
-        if (currentUser) {
-          try {
-            handleFirestoreError(error, OperationType.LIST, 'attendanceSessions');
-          } catch(err) {
-             const msg = err instanceof Error ? err.message : String(err);
-             if (msg.toLowerCase().includes('permission')) {
-               showToast('Firestore Rules Error! Data sesi gagal ditarik dari Cloud. Pastikan rules Firebase database mandiri Anda sudah "allow read, write: if request.auth != null;".', 'error');
-             }
+        // 3. User Profile & ClassList
+        if (supaUser !== null || !userUnchanged) {
+          let userData = supaUser;
+          const backfillKey = `users_${uid}`;
+          if (!userData && allowFirestoreBackfill && !hasFirestoreBackfillDone(backfillKey) && !isFirestoreQuotaBlocked()) {
+            try {
+              const uSnap = await getDoc(doc(activeDb, 'users', uid));
+              markFirestoreBackfillDone(backfillKey);
+              if (uSnap.exists()) {
+                userData = uSnap.data();
+                saveSupabaseDocument(uid, 'users', uid, userData).catch(() => {});
+              }
+            } catch (err) {
+              if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+            }
+          }
+          if (userData && !cancelled) {
+            if (userTs) setCachedSyncSignature(`users_${uid}`, userTs);
+            if (userData.photoURL) {
+              setAvatarUrl(String(userData.photoURL));
+            }
+            if (userData.profileData && typeof userData.profileData === 'object') {
+              setProfileData((prev: typeof profileData) => ({
+                ...prev,
+                ...(userData!.profileData as Partial<typeof profileData>)
+              }));
+            }
+            if (userData.classList && Array.isArray(userData.classList)) {
+              const newListStr = JSON.stringify(userData.classList);
+              setClassList(prev => {
+                if (JSON.stringify(prev) === newListStr) return prev;
+                safeSetLocalStorage(`kaguci_classList_${uid}`, newListStr);
+                return userData!.classList as string[];
+              });
+            }
           }
         }
+
+        if (!cancelled) {
+          setClassListLoaded(true);
+          setFirebaseConnected(true);
+          setSyncStatus('active');
+          setLastSyncError(null);
+          setCloudLastSync(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStudentsLoaded(true);
+          setClassListLoaded(true);
+          setSyncStatus('error');
+          setLastSyncError(`Gagal menarik data dari Supabase: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
-    );
+    };
+
+    loadAllDataFromSupabase(true);
+
+    // Egress-friendly refresh when returning to the tab (at most once per 5 minutes + metadata check)
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchTime > 300000) {
+        loadAllDataFromSupabase(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      unsubscribeStudents();
-      unsubscribeUser();
-      unsubscribeSessions();
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoggedIn, currentUser?.uid, activeDb, isAuthLoading, activeAuth]);
@@ -2882,53 +2927,35 @@ export default function App() {
       setDeletingStudentId(null); // Clear deleting state to avoid visual lag
       
       try {
-        if (isFirestoreQuotaBlocked()) {
-          notifyQuotaExceeded({ path: 'students' });
-          showToast('Penghapusan data siswa di server cloud terganggu karena kuota harian database habis. Coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
+        const uid = activeAuth.currentUser?.uid;
+        if (!uid) {
+          showToast('Sesi berakhir. Silakan masuk kembali.', 'error');
           return;
         }
-        trackOp('write', 1);
-        // Perform deletion in background with timeout guard
-        const res = await Promise.race([
-          deleteDoc(doc(activeDb, 'students', studentToDelete.id)).then(() => 'ok' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-        ]);
-        if (res === 'timeout') {
-          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
-          showToast('Penghapusan di server cloud tertunda karena kuota harian database habis atau koneksi sibuk.', 'info');
+        const ok = await deleteSupabaseDocument(uid, 'students', studentToDelete.id);
+        if (!ok) {
+          showToast('Penghapusan di Supabase gagal. Cek koneksi & policy RLS.', 'error');
           return;
         }
-        showToast(`Data ${studentToDelete.name} berhasil dihapus dari cloud.`, 'success');
+        showToast(`Data ${studentToDelete.name} berhasil dihapus dari Supabase.`, 'success');
       } catch (err) {
         console.error("Deletion failed:", err);
-        if (isQuotaError(err)) {
-          notifyQuotaExceeded({ path: 'students' });
-          showToast('Gagal menghapus data siswa di server cloud karena kuota harian database habis.', 'error');
-        } else {
-          showToast('Sinkronisasi hapus gagal. Cek koneksi internet Anda.', 'error');
-        }
+        showToast('Sinkronisasi hapus gagal. Cek koneksi internet Anda.', 'error');
       }
     }
   };
 
   const handleResetData = async (type: 'new_semester' | 'new_year' | 'everything' | 'clear_all_students') => {
-    if (!currentUser || !activeDb) return;
-    if (isFirestoreQuotaBlocked()) {
-      notifyQuotaExceeded({ path: 'reset_data' });
-      showToast('Reset data ke server cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
-      return;
-    }
+    if (!currentUser) return;
     setIsResettingData(true);
     setResetProgress(0);
-    
-    // Start an interval to animate the progress smoothly and extremely fast
+
     let currentSimulatedProgress = 0;
     const progressInterval = setInterval(() => {
-      // Fast, human-like fluid steps
       currentSimulatedProgress += Math.random() > 0.4 ? 6 : 4;
       if (currentSimulatedProgress >= 93) {
         clearInterval(progressInterval);
-        currentSimulatedProgress = 93; // hold near 93% until parallel DB writes complete
+        currentSimulatedProgress = 93;
       }
       setResetProgress(currentSimulatedProgress);
     }, 25);
@@ -2936,7 +2963,7 @@ export default function App() {
     const finishUI = async (successType: 'new_semester' | 'new_year' | 'everything' | 'clear_all_students') => {
       clearInterval(progressInterval);
       setResetProgress(100);
-      await new Promise(r => setTimeout(r, 450)); // Allow user to see 100%
+      await new Promise(r => setTimeout(r, 450));
       setResetModalType('none');
       setResetSuccessModal(successType);
       setResetConfirmInput('');
@@ -2947,124 +2974,47 @@ export default function App() {
     };
 
     try {
-      const promises: Promise<void>[] = [];
-      const SAFETY_TIMEOUT_MS = 15000; // 15s absolute limit for UI wait
+      const uid = currentUser.uid;
 
       if (type === 'new_semester' || type === 'new_year') {
-        const sessionsToDelete = [...attendanceSessions];
-        if (sessionsToDelete.length > 0) {
-          let batch = writeBatch(activeDb);
-          let count = 0;
-          for (let i = 0; i < sessionsToDelete.length; i++) {
-            batch.delete(doc(activeDb, 'attendanceSessions', sessionsToDelete[i].id));
-            count++;
-            if (count === 400 || i === sessionsToDelete.length - 1) {
-              trackOp('write', count);
-              promises.push(batch.commit());
-              batch = writeBatch(activeDb);
-              count = 0;
-            }
-          }
+        const sessionIds = attendanceSessions.map(s => s.id);
+        if (sessionIds.length > 0) {
+          await deleteSupabaseDocumentsBatch(uid, 'attendanceSessions', sessionIds);
         }
 
-        const updatedProfile = { 
-          ...profileData, 
+        const updatedProfile = {
+          ...profileData,
           semester: type === 'new_semester' ? newSemesterChoice : profileData.semester,
           ...(type === 'new_semester' && newTahunPelajaran ? { tahunPelajaran: newTahunPelajaran } : {})
         };
         setProfileData(updatedProfile);
-
-        if (activeAuth.currentUser) {
-          trackOp('write', 1);
-          promises.push(setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), {
-            profileData: updatedProfile,
-            semester: updatedProfile.semester,
-            ...(updatedProfile.tahunPelajaran ? { tahunPelajaran: updatedProfile.tahunPelajaran } : {})
-          }, { merge: true }));
-        }
-        
+        await mergeSupabaseDocument(uid, 'users', uid, {
+          profileData: updatedProfile,
+          semester: updatedProfile.semester,
+          ...(updatedProfile.tahunPelajaran ? { tahunPelajaran: updatedProfile.tahunPelajaran } : {})
+        });
         if (activeUserCustomData?.username) {
-            trackOp('write', 1);
-            promises.push(setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), { 
-              attendanceSessions: [],
-              profileData: updatedProfile,
-              semester: updatedProfile.semester,
-              ...(updatedProfile.tahunPelajaran ? { tahunPelajaran: updatedProfile.tahunPelajaran } : {})
-            }, { merge: true }));
-            localStorage.setItem(`kaguci_profile_${activeUserCustomData.username.toLowerCase()}`, JSON.stringify(updatedProfile));
+          localStorage.setItem(`kaguci_profile_${activeUserCustomData.username.toLowerCase()}`, JSON.stringify(updatedProfile));
         }
 
-        if (promises.length > 0) {
-          try {
-            await Promise.race([
-              Promise.all(promises),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Background sync.')), SAFETY_TIMEOUT_MS))
-            ]);
-          } catch (dbErr) {
-            handleFirestoreError(dbErr, OperationType.DELETE, type === 'new_semester' ? 'reset_new_semester' : 'reset_new_year');
-          }
-        }
-        
         setAttendanceSessions([]);
-        localStorage.removeItem(`kaguci_sessions_${currentUser.uid}`);
-        showToast(type === 'new_semester' ? `Semester Baru (${newSemesterChoice}) berhasil disiapkan.` : 'Pembersihan Tahun Ajaran baru telah disiapkan.', 'success');
+        localStorage.removeItem(`kaguci_sessions_${uid}`);
+        showToast(type === 'new_semester' ? `Semester Baru (${newSemesterChoice}) berhasil disiapkan di Supabase.` : 'Pembersihan Tahun Ajaran baru telah disiapkan di Supabase.', 'success');
         await finishUI(type);
 
       } else if (type === 'everything') {
-        const sessionsToDelete = [...attendanceSessions];
-        const studentsToDelete = [...students];
-        const allDeletes = [
-          ...sessionsToDelete.map(s => doc(activeDb, 'attendanceSessions', s.id)),
-          ...studentsToDelete.map(s => doc(activeDb, 'students', s.id))
-        ];
-        
-        if (allDeletes.length > 0) {
-          let batch = writeBatch(activeDb);
-          let count = 0;
-          for (let i = 0; i < allDeletes.length; i++) {
-            batch.delete(allDeletes[i]);
-            count++;
-            if (count === 400 || i === allDeletes.length - 1) {
-              trackOp('write', count);
-              promises.push(batch.commit());
-              batch = writeBatch(activeDb);
-              count = 0;
+        await Promise.all([
+          deleteSupabaseDocumentsBatch(uid, 'attendanceSessions', attendanceSessions.map(s => s.id)),
+          deleteSupabaseDocumentsBatch(uid, 'students', students.map(s => s.id)),
+          saveSupabaseDocument(uid, 'users', uid, {
+            classList: [],
+            profileData: {
+              namaGuruMapel: '', nipGuruMapel: '', mataPelajaran: '',
+              namaKepalaSekolah: '', nipKepalaSekolah: '',
+              semester: 'Ganjil', tahunPelajaran: ''
             }
-          }
-        }
-        
-        trackOp('write', 1);
-        promises.push(setDoc(doc(activeDb, 'users', currentUser.uid), { 
-          classList: [], 
-          photoURL: deleteField(),
-          profileData: {
-            namaGuruMapel: '', nipGuruMapel: '', mataPelajaran: '',
-            namaKepalaSekolah: '', nipKepalaSekolah: '',
-            semester: 'Ganjil', tahunPelajaran: ''
-          }
-        }, { merge: true }));
-
-        if (activeUserCustomData?.username) {
-            trackOp('write', 1);
-            promises.push(setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), { 
-              classList: [], students: [], attendanceSessions: [],
-              photoURL: deleteField(),
-              profileData: {
-                namaGuruMapel: '', nipGuruMapel: '', mataPelajaran: '',
-                namaKepalaSekolah: '', nipKepalaSekolah: '',
-                semester: 'Ganjil', tahunPelajaran: ''
-              }
-            }, { merge: true }));
-        }
-        
-        try {
-          await Promise.race([
-            Promise.all(promises),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Sync background.')), SAFETY_TIMEOUT_MS))
-          ]);
-        } catch (dbErr) {
-          handleFirestoreError(dbErr, OperationType.DELETE, 'reset_everything');
-        }
+          })
+        ]);
 
         setClassList([]);
         setStudents([]);
@@ -3076,57 +3026,26 @@ export default function App() {
           semester: 'Ganjil', tahunPelajaran: '',
           role: 'Guru Mapel', waliKelasClass: ''
         });
-        
-        localStorage.removeItem(`kaguci_students_${currentUser.uid}`);
-        localStorage.removeItem(`kaguci_classList_${currentUser.uid}`);
-        localStorage.removeItem(`kaguci_avatar_${currentUser.uid}`);
-        localStorage.removeItem(`kaguci_sessions_${currentUser.uid}`);
 
-        showToast('Seluruh data berhasil dihapus secara permanen.', 'success');
+        localStorage.removeItem(`kaguci_students_${uid}`);
+        localStorage.removeItem(`kaguci_classList_${uid}`);
+        localStorage.removeItem(`kaguci_avatar_${uid}`);
+        localStorage.removeItem(`kaguci_sessions_${uid}`);
+
+        showToast('Seluruh data berhasil dihapus dari Supabase.', 'success');
         await finishUI('everything');
 
       } else if (type === 'clear_all_students') {
-        const studentsToDelete = [...students];
-        if (studentsToDelete.length > 0) {
-          let batch = writeBatch(activeDb);
-          let count = 0;
-          for (let i = 0; i < studentsToDelete.length; i++) {
-            batch.delete(doc(activeDb, 'students', studentsToDelete[i].id));
-            count++;
-            if (count === 400 || i === studentsToDelete.length - 1) {
-              trackOp('write', count);
-              promises.push(batch.commit());
-              batch = writeBatch(activeDb);
-              count = 0;
-            }
-          }
-        }
-        
-        if (activeUserCustomData?.username) {
-            trackOp('write', 1);
-            promises.push(setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), { 
-              students: [] 
-            }, { merge: true }));
-        }
-        
-        try {
-          await Promise.race([
-            Promise.all(promises),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Sync background.')), SAFETY_TIMEOUT_MS))
-          ]);
-        } catch (dbErr) {
-          handleFirestoreError(dbErr, OperationType.DELETE, 'clear_students');
-        }
-        
+        await deleteSupabaseDocumentsBatch(uid, 'students', students.map(s => s.id));
         setStudents([]);
-        localStorage.removeItem(`kaguci_students_${currentUser.uid}`);
-        showToast('Data siswa berhasil dikosongkan.', 'success');
+        localStorage.removeItem(`kaguci_students_${uid}`);
+        showToast('Data siswa berhasil dikosongkan dari Supabase.', 'success');
         await finishUI('clear_all_students');
       }
     } catch (err) {
       clearInterval(progressInterval);
       console.error("Error resetting data:", err);
-      showToast('Sinkronisasi cloud sedang sibuk. Mohon tunggu sejenak.', 'info');
+      showToast('Gagal mereset data di Supabase. Mohon periksa koneksi Anda.', 'error');
       setIsResettingData(false);
       setResetProgress(0);
     }
@@ -3151,67 +3070,37 @@ export default function App() {
     }
     
     try {
+      const uid = activeAuth.currentUser.uid;
       if (editingStudentId) {
-        const studentData = { ...newStudent, class: studentClass, id: editingStudentId, userId: activeAuth.currentUser.uid };
-        if (isFirestoreQuotaBlocked()) {
-          notifyQuotaExceeded({ path: 'students' });
-          setStudents(prev => prev.map(s => s.id === editingStudentId ? studentData : s));
-          setEditingStudentId(null);
-          setNewStudent({ name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' });
-          showToast('Data siswa diperbarui di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-          return;
-        }
-        // Reset form immediately for fast feel
+        const studentData = { ...newStudent, class: studentClass, id: editingStudentId, userId: uid };
+        setStudents(prev => prev.map(s => s.id === editingStudentId ? studentData : s));
         setEditingStudentId(null);
         setNewStudent({ name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' });
-        
-        const res = await Promise.race([
-          setDoc(doc(activeDb, 'students', editingStudentId), studentData).then(() => 'ok' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-        ]);
-        if (res === 'timeout') {
-          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
-          setStudents(prev => prev.map(s => s.id === editingStudentId ? studentData : s));
-          showToast('Data siswa diperbarui di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+
+        const ok = await saveSupabaseDocument(uid, 'students', editingStudentId, studentData as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast('Data siswa diperbarui di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
           return;
         }
         setStudentSuccessModal('edited');
-        showToast('Data siswa berhasil diperbarui.', 'success');
+        showToast('Data siswa berhasil diperbarui di Supabase.', 'success');
       } else {
         const newId = Date.now().toString();
-        const studentData = { ...newStudent, class: studentClass, id: newId, userId: activeAuth.currentUser.uid };
-        if (isFirestoreQuotaBlocked()) {
-          notifyQuotaExceeded({ path: 'students' });
-          setStudents(prev => [...prev, studentData].sort(compareStudentsByClass));
-          setNewStudent(prev => ({ ...prev, name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' }));
-          showToast('Siswa disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-          return;
-        }
-        // Reset form immediately
+        const studentData = { ...newStudent, class: studentClass, id: newId, userId: uid };
+        setStudents(prev => [...prev, studentData].sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID')));
         setNewStudent(prev => ({ ...prev, name: '', nisn: '', class: (isWaliKelas && profileData.waliKelasClass) ? profileData.waliKelasClass : '' }));
-        
-        const res = await Promise.race([
-          setDoc(doc(activeDb, 'students', newId), studentData).then(() => 'ok' as const),
-          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-        ]);
-        if (res === 'timeout') {
-          notifyQuotaExceeded({ path: 'students', reason: 'timeout' });
-          setStudents(prev => [...prev, studentData].sort(compareStudentsByClass));
-          showToast('Siswa disimpan sementara di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
+
+        const ok = await saveSupabaseDocument(uid, 'students', newId, studentData as unknown as Record<string, unknown>);
+        if (!ok) {
+          showToast('Siswa disimpan sementara di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
           return;
         }
         setStudentSuccessModal('added');
-        showToast('Siswa Berhasil Ditambahkan', 'success');
+        showToast('Siswa berhasil ditambahkan ke Supabase.', 'success');
       }
     } catch (err) {
       const errorObj = err as Error;
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'students' });
-        showToast('Penyimpanan siswa ke cloud terganggu karena kuota harian database habis. Silakan coba lagi setelah reset kuota (±14.00–15.00 WIB).', 'error');
-      } else {
-        showToast('Gagal menyimpan: ' + (errorObj.message || 'Server error'), 'error');
-      }
-      handleFirestoreError(err, OperationType.WRITE, 'students');
+      showToast('Gagal menyimpan: ' + (errorObj.message || 'Server error'), 'error');
     }
   };
 
@@ -3237,7 +3126,14 @@ export default function App() {
       setImportResult,
       showToast,
       excelInputRef,
-      students
+      students,
+      (imported) => {
+        setStudents(prev => {
+          const merged = [...prev, ...imported];
+          merged.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase(), 'id-ID'));
+          return merged;
+        });
+      }
     );
     return;
 
@@ -4008,21 +3904,12 @@ export default function App() {
                             arr.sort(compareClasses);
                             setClassList(arr); 
                             
-                            // Explicit cloud save
+                            // Explicit cloud save (Supabase)
                             if (currentUser) {
-                              if (isFirestoreQuotaBlocked()) {
-                                notifyQuotaExceeded({ path: 'users.classList' });
-                                showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                              } else {
-                                setDoc(doc(activeDb, 'users', currentUser.uid), { classList: arr }, { merge: true })
-                                  .catch(e => {
-                                    console.error("Error saving new class:", e);
-                                    if (isQuotaError(e)) {
-                                      notifyQuotaExceeded({ path: 'users.classList' });
-                                      showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                    }
-                                  });
-                              }
+                              mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { classList: arr })
+                                .then((ok) => {
+                                  if (!ok) showToast('Kelas disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
+                                });
                             }
                             
                             e.currentTarget.value = ''; 
@@ -4041,21 +3928,12 @@ export default function App() {
                           newList.sort(compareClasses);
                           setClassList(newList); 
                           
-                          // Explicit cloud save
+                          // Explicit cloud save (Supabase)
                           if (currentUser) {
-                            if (isFirestoreQuotaBlocked()) {
-                              notifyQuotaExceeded({ path: 'users.classList' });
-                              showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                            } else {
-                              setDoc(doc(activeDb, 'users', currentUser.uid), { classList: newList }, { merge: true })
-                                .catch(e => {
-                                  console.error("Error saving new class:", e);
-                                  if (isQuotaError(e)) {
-                                    notifyQuotaExceeded({ path: 'users.classList' });
-                                    showToast('Kelas disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                  }
-                                });
-                            }
+                            mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { classList: newList })
+                              .then((ok) => {
+                                if (!ok) showToast('Kelas disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
+                              });
                           }
                           
                           input.value = ''; 
@@ -4096,33 +3974,25 @@ export default function App() {
                                   setAttendanceSessions(updatedSessions);
 
                                   if (currentUser) {
-                                    if (isFirestoreQuotaBlocked()) {
-                                      notifyQuotaExceeded({ path: 'users.classList' });
-                                      showToast(`Kelas diubah di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
-                                      return;
-                                    }
-                                    const batch = writeBatch(activeDb);
-                                    batch.set(doc(activeDb, 'users', currentUser.uid), { classList: updatedList }, { merge: true });
-                                    
+                                    const batchItems: AppRecordPayload[] = [];
                                     updatedStudents.forEach(s => {
                                       if (s.class === trimmed) {
-                                        batch.set(doc(activeDb, 'students', s.id), { class: trimmed }, { merge: true });
+                                        batchItems.push({ userId: currentUser.uid, collectionName: 'students', docId: s.id, data: s as unknown as Record<string, unknown> });
                                       }
                                     });
-                                    
                                     updatedSessions.forEach(sess => {
                                       if (sess.className === trimmed) {
-                                        batch.set(doc(activeDb, 'attendanceSessions', sess.id), { className: trimmed }, { merge: true });
+                                        batchItems.push({ userId: currentUser.uid, collectionName: 'attendanceSessions', docId: sess.id, data: sess as unknown as Record<string, unknown> });
                                       }
                                     });
-
-                                    batch.commit().then(() => {
-                                      showToast(`Kelas ${c} berhasil diubah menjadi ${trimmed}`, 'success');
-                                    }).catch(e => {
-                                      console.error(e);
-                                      if (isQuotaError(e)) {
-                                        notifyQuotaExceeded({ path: 'users.classList' });
-                                        showToast(`Kelas diubah di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
+                                    Promise.all([
+                                      mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { classList: updatedList }),
+                                      saveSupabaseDocumentsBatch(batchItems)
+                                    ]).then(([okUser, batchRes]) => {
+                                      if (okUser && batchRes.success) {
+                                        showToast(`Kelas ${c} berhasil diubah menjadi ${trimmed} di Supabase`, 'success');
+                                      } else {
+                                        showToast(`Kelas diubah di perangkat ini. Sebagian gagal tersinkron ke Supabase.`, 'info');
                                       }
                                     });
                                   }
@@ -4142,29 +4012,22 @@ export default function App() {
                                   setStudents(updatedStudents);
 
                                   if (currentUser) {
-                                    if (isFirestoreQuotaBlocked()) {
-                                      notifyQuotaExceeded({ path: 'users.classList' });
-                                      showToast(`Kelas dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
-                                      return;
-                                    }
-                                    const batch = writeBatch(activeDb);
-                                    batch.set(doc(activeDb, 'users', currentUser.uid), { classList: updatedList }, { merge: true });
-                                    
+                                    const batchItems: AppRecordPayload[] = [];
                                     students.forEach(s => {
                                       if (s.class === c) {
-                                        batch.set(doc(activeDb, 'students', s.id), { class: '' }, { merge: true });
+                                        batchItems.push({ userId: currentUser.uid, collectionName: 'students', docId: s.id, data: { ...s, class: '' } as unknown as Record<string, unknown> });
                                       }
                                     });
-
-                                    batch.commit()
-                                      .then(() => showToast(`Kelas ${c} berhasil dihapus`, 'success'))
-                                      .catch(e => {
-                                        console.error(e);
-                                        if (isQuotaError(e)) {
-                                          notifyQuotaExceeded({ path: 'users.classList' });
-                                          showToast(`Kelas dihapus di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.`, 'info');
-                                        }
-                                      });
+                                    Promise.all([
+                                      mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { classList: updatedList }),
+                                      saveSupabaseDocumentsBatch(batchItems)
+                                    ]).then(([okUser, batchRes]) => {
+                                      if (okUser && batchRes.success) {
+                                        showToast(`Kelas ${c} berhasil dihapus dari Supabase`, 'success');
+                                      } else {
+                                        showToast(`Kelas dihapus di perangkat ini. Gagal menyinkronkan ke Supabase.`, 'info');
+                                      }
+                                    });
                                   }
                                 }
                               }}
@@ -4531,69 +4394,19 @@ export default function App() {
                              setAvatarUrl(compressedBase64);
                              setIsUploadingPhoto(false);
 
-                             if (isFirestoreQuotaBlocked()) {
-                               notifyQuotaExceeded({ path: 'photoURL' });
-                               showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                             } else {
-                               showToast('Poto Profil Berhasil di simpan', 'success');
-                               updateProfile(currentUser, { photoURL: compressedBase64 })
-                                 .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
-                               
-                               if (activeUserCustomData?.username) {
-                                 setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
-                                   photoURL: compressedBase64
-                                 }, { merge: true }).catch(err => {
-                                   if (isQuotaError(err)) {
-                                     notifyQuotaExceeded({ path: 'custom_accounts.photoURL' });
-                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                   }
-                                   console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err);
-                                 });
-                               }
-                               
-                               setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: compressedBase64 }, { merge: true })
-                                 .catch(err => {
-                                   if (isQuotaError(err)) {
-                                     notifyQuotaExceeded({ path: 'users.photoURL' });
-                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                   }
-                                   console.warn('Mencadangkan foto profil ke database mandiri gagal:', err);
-                                 });
-                             }
+                             mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { photoURL: compressedBase64 })
+                               .then((ok) => {
+                                 if (ok) showToast('Foto Profil berhasil disimpan ke Supabase', 'success');
+                                 else showToast('Foto profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
+                               });
                            } else {
-                             // Fallback if canvas context extraction fails
                              setAvatarUrl(rawBase64);
                              setIsUploadingPhoto(false);
-
-                             if (isFirestoreQuotaBlocked()) {
-                               notifyQuotaExceeded({ path: 'photoURL' });
-                               showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                             } else {
-                               showToast('Poto Profil Berhasil di simpan', 'success');
-                               updateProfile(currentUser, { photoURL: rawBase64 })
-                                 .catch(authErr => console.warn('Gagal memperbarui foto profil auth:', authErr));
-                               
-                               if (activeUserCustomData?.username) {
-                                 setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData?.username?.toLowerCase().trim() || ''), {
-                                   photoURL: rawBase64
-                                 }, { merge: true }).catch(err => {
-                                   if (isQuotaError(err)) {
-                                     notifyQuotaExceeded({ path: 'custom_accounts.photoURL' });
-                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                   }
-                                   console.warn('Mencadangkan foto profil ke tabel pusat gagal:', err);
-                                 });
-                               }
-                               
-                               setDoc(doc(activeDb, 'users', currentUser.uid), { photoURL: rawBase64 }, { merge: true })
-                                 .catch(err => {
-                                   if (isQuotaError(err)) {
-                                     notifyQuotaExceeded({ path: 'users.photoURL' });
-                                     showToast('Foto profil disimpan di perangkat ini. Penyimpanan ke cloud terganggu karena kuota harian database habis.', 'info');
-                                   }
-                                   console.warn('Mencadangkan foto profil ke database mandiri gagal:', err);
-                                 });
-                             }
+                             mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { photoURL: rawBase64 })
+                               .then((ok) => {
+                                 if (ok) showToast('Foto Profil berhasil disimpan ke Supabase', 'success');
+                                 else showToast('Foto profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
+                               });
                            }
                          } catch (err) {
                            console.error('Error compressing image:', err);
@@ -5512,70 +5325,26 @@ export default function App() {
                             ...cleanProfileData
                           };
                           
-                          // 3. Sync to Firestore in activeDb and central custom_accounts if available and quota not blocked
-                          let profileQuotaBlocked = isFirestoreQuotaBlocked();
-                          if (!profileQuotaBlocked) {
-                            let syncQuotaErr = false;
-                            const syncPromises: Promise<unknown>[] = [];
-
-                            if (activeAuth.currentUser) {
-                              syncPromises.push(
-                                setDoc(doc(activeDb, 'users', activeAuth.currentUser.uid), savePayload, { merge: true })
-                                  .catch(err => {
-                                    if (isQuotaError(err)) syncQuotaErr = true;
-                                    console.warn('Sync profile to activeDb users warning:', err);
-                                  })
-                              );
-                              if (isAdmin) {
-                                syncPromises.push(
-                                  saveOfficialSignaturesToFirestore(activeDb, activeAuth.currentUser.uid, officialSignatures)
-                                    .then((res) => {
-                                      if (res === 'quota' || res === 'timeout') syncQuotaErr = true;
-                                    })
-                                    .catch(err => {
-                                      if (isQuotaError(err)) syncQuotaErr = true;
-                                      console.warn('Sync official signatures warning:', err);
-                                    })
-                                );
-                              }
-                            }
-
-                            if (activeUserCustomData?.username) {
-                              const { pegawaiSignatureUrl: _omitSig, ...centralProfileCopy } = cleanProfileData;
-                              void _omitSig;
-                              syncPromises.push(
-                                setDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()), {
-                                  profileData: centralProfileCopy,
-                                  ...(cleanProfileData.namaGuruMapel ? { fullname: cleanProfileData.namaGuruMapel } : {})
-                                }, { merge: true })
-                                  .catch(err => {
-                                    if (isQuotaError(err)) syncQuotaErr = true;
-                                    console.warn('Sync profile to central custom_accounts warning:', err);
-                                  })
-                              );
-                            }
-                            
-                            const timeoutPromise = new Promise<'timeout'>((resolve) => 
-                              setTimeout(() => resolve('timeout'), 4000)
+                          // 3. Save profile & official signatures directly to Supabase (no Firestore writes!)
+                          const syncTasks: Promise<boolean>[] = [];
+                          if (activeAuth.currentUser) {
+                            syncTasks.push(
+                              mergeSupabaseDocument(activeAuth.currentUser.uid, 'users', activeAuth.currentUser.uid, savePayload)
                             );
-                            
-                            const raceResult = await Promise.race([
-                              Promise.all(syncPromises).then(() => 'done' as const),
-                              timeoutPromise
-                            ]);
-
-                            if (syncQuotaErr || raceResult === 'timeout') {
-                              profileQuotaBlocked = true;
-                              notifyQuotaExceeded({ path: 'profile' });
+                            if (isAdmin) {
+                              syncTasks.push(
+                                saveOfficialSignaturesToFirestore(activeDb, activeAuth.currentUser.uid, officialSignatures)
+                                  .then((res) => res === 'ok')
+                                  .catch(() => false)
+                              );
                             }
-                          } else {
-                            notifyQuotaExceeded({ path: 'profile' });
                           }
-                          
-                          if (profileQuotaBlocked) {
-                            showToast(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+                          const results = await Promise.all(syncTasks);
+                          const allOk = results.every(Boolean);
+                          if (!allOk) {
+                            showToast('Profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase (cek koneksi / RLS).', 'info');
                           } else {
-                            showToast('Profil Berhasil Disimpan', 'success');
+                            showToast('Profil berhasil disimpan ke Supabase', 'success');
                           }
                           setIsProfileEditing(false);
                         } catch (err) {
