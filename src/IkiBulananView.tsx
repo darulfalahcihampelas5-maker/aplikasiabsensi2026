@@ -1558,7 +1558,7 @@ export default function IkiBulananView({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file, 360, 0.85);
+      const compressed = await compressImageFile(file, 320, 0.75);
       setProfileKop((prev) => ({ ...prev, [field]: compressed }));
       showToast?.('Logo berhasil diperbarui. Jangan lupa klik Simpan agar tersimpan permanen.', 'success');
     } catch (err) {

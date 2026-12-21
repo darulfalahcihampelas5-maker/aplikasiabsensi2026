@@ -67,10 +67,7 @@ import { id as idLocale } from 'date-fns/locale';
 import { 
   collection, 
   doc, 
-  setDoc, 
-  deleteDoc, 
   writeBatch,
-  onSnapshot,
   getDocs,
   getDoc,
   query,
@@ -88,7 +85,7 @@ import {
   updateProfile,
   Auth
 } from 'firebase/auth';
-import { dbDefault, auth, OperationType, handleFirestoreError, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
+import { dbDefault, auth, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
 import * as XLSX from 'xlsx';
 import { importExcelHelper } from './importExcelHelper';
 
@@ -120,6 +117,8 @@ import {
   saveSupabaseDocumentsBatch,
   deleteSupabaseDocument,
   deleteSupabaseDocumentsBatch,
+  flushSupabaseRetryQueue,
+  subscribePendingSupabaseSync,
   type AppRecordPayload
 } from './supabaseService';
 
@@ -890,6 +889,14 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<'dashboard' | 'students' | 'attendance' | 'reports' | 'homeroom_report' | 'iki_bulanan' | 'profile'>('dashboard');
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
+  const [isFlushingSync, setIsFlushingSync] = useState<boolean>(false);
+
+  useEffect(() => {
+    const unsub = subscribePendingSupabaseSync(setPendingSyncCount);
+    void flushSupabaseRetryQueue();
+    return unsub;
+  }, []);
 
   // Live WIB Cycle Information & 14:00 WIB Clock
   const [cycleInfo, setCycleInfo] = useState<WibCycleInfo>(() => getWibCycleInfo());
@@ -1471,40 +1478,25 @@ export default function App() {
       return;
     }
     setIsSavingUser(true);
-    const path = `custom_accounts/${userToEdit.username.toLowerCase().trim()}`;
+    const usernameKey = userToEdit.username.toLowerCase().trim();
     try {
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path });
-        showToast('Gagal memperbarui user di cloud karena kuota harian database habis.', 'error');
-        return;
-      }
-      trackOp('write', 1);
-      const userDocRef = doc(dbDefault, 'custom_accounts', userToEdit.username.toLowerCase().trim());
       const updatedData = {
         fullname: editFullname.trim(),
-        password: editPassword.trim()
+        password: editPassword.trim(),
+        username: usernameKey,
+        updatedAt: new Date().toISOString()
       };
-      const res = await Promise.race([
-        setDoc(userDocRef, updatedData, { merge: true }).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-      ]);
-      if (res === 'timeout') {
-        notifyQuotaExceeded({ path, reason: 'timeout' });
-        showToast('Pembaruan user ke cloud terganggu karena kuota harian database habis.', 'error');
+      const ok = await mergeSupabaseDocument('admin_global', 'custom_accounts', usernameKey, updatedData);
+      if (!ok) {
+        showToast('Gagal memperbarui user di Supabase. Perubahan dimasukkan ke antrean sinkronisasi.', 'error');
         return;
       }
-      showToast(`User "${editFullname}" berhasil diperbarui.`, 'success');
+      showToast(`User "${editFullname}" berhasil diperbarui di Supabase.`, 'success');
       setUserToEdit(null);
       fetchAllUsers();
     } catch (err) {
       console.error('Error saving edited user:', err);
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path });
-        showToast('Gagal memperbarui user di cloud karena kuota harian database habis.', 'error');
-      } else {
-        showToast('Gagal memperbarui user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
-      }
-      handleFirestoreError(err, OperationType.WRITE, path);
+      showToast('Gagal memperbarui user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
     } finally {
       setIsSavingUser(false);
     }
@@ -1523,26 +1515,41 @@ export default function App() {
       createdAt: new Date().toISOString()
     }];
 
-    if (isFirestoreQuotaBlocked()) {
-      setAllUsers(fallbackUserList);
-      setIsLoadingUsers(false);
-      return;
-    }
-
     try {
-      trackOp('read', 1);
-      const qSnapshot = await getDocs(collection(dbDefault, 'custom_accounts'));
-      const list: CustomUser[] = [];
-      qSnapshot.forEach((docSnap) => {
-        const u = docSnap.data();
-        list.push({
-          id: docSnap.id,
-          fullname: u.fullname || docSnap.id,
-          username: u.username || docSnap.id,
-          password: u.password || '••••••••',
-          createdAt: u.createdAt || ''
-        });
-      });
+      let supaRows = await querySupabaseCollection('admin_global', 'custom_accounts');
+      const bfKey = 'admin_global_custom_accounts';
+      if (supaRows.length === 0 && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
+        try {
+          const qSnapshot = await getDocs(collection(dbDefault, 'custom_accounts'));
+          markFirestoreBackfillDone(bfKey);
+          const batchItems: AppRecordPayload[] = [];
+          const fallbackRows: Array<{ id: string; [key: string]: unknown }> = [];
+          qSnapshot.forEach((docSnap) => {
+            const u = docSnap.data() as Record<string, unknown>;
+            fallbackRows.push({ id: docSnap.id, ...u });
+            batchItems.push({
+              userId: 'admin_global',
+              collectionName: 'custom_accounts',
+              docId: docSnap.id,
+              data: u
+            });
+          });
+          if (batchItems.length > 0) {
+            void saveSupabaseDocumentsBatch(batchItems);
+            supaRows = fallbackRows;
+          }
+        } catch (err) {
+          if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
+        }
+      }
+
+      const list: CustomUser[] = supaRows.map((u) => ({
+        id: u.id,
+        fullname: String(u.fullname || u.id),
+        username: String(u.username || u.id),
+        password: String(u.password || '••••••••'),
+        createdAt: String(u.createdAt || '')
+      }));
 
       const exists = list.some(u => u.username.toLowerCase().trim() === activeUn.toLowerCase().trim());
       if (!exists) {
@@ -1552,17 +1559,12 @@ export default function App() {
       list.sort((a, b) => (a.fullname || '').localeCompare(b.fullname || ''));
       setAllUsers(list);
     } catch (err) {
-      if (isQuotaError(err)) {
-        markFirestoreQuotaBlocked(true);
-        console.warn('Firestore quota exhausted while fetching users (using local fallback).');
-      } else {
-        console.error('Error fetching users:', err);
-      }
+      console.error('Error fetching users from Supabase:', err);
       setAllUsers(fallbackUserList);
     } finally {
       setIsLoadingUsers(false);
     }
-  }, [isAdmin, activeUserCustomData, profileData.namaGuruMapel, trackOp]);
+  }, [isAdmin, activeUserCustomData, profileData.namaGuruMapel]);
 
   useEffect(() => {
     document.title = 'My Kaguci App';
@@ -1587,32 +1589,18 @@ export default function App() {
     if (!userToDelete) return;
     setIsDeletingUser(true);
     try {
-      if (isFirestoreQuotaBlocked()) {
-        notifyQuotaExceeded({ path: 'custom_accounts' });
-        showToast('Gagal menghapus user di cloud karena kuota harian database habis.', 'error');
+      const usernameKey = userToDelete.username.toLowerCase().trim();
+      const ok = await deleteSupabaseDocument('admin_global', 'custom_accounts', usernameKey);
+      if (!ok) {
+        showToast('Gagal menghapus user di Supabase. Permintaan dimasukkan ke antrean sinkronisasi.', 'error');
         return;
       }
-      trackOp('write', 1);
-      const res = await Promise.race([
-        deleteDoc(doc(dbDefault, 'custom_accounts', userToDelete.username.toLowerCase().trim())).then(() => 'ok' as const),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 4000))
-      ]);
-      if (res === 'timeout') {
-        notifyQuotaExceeded({ path: 'custom_accounts', reason: 'timeout' });
-        showToast('Penghapusan user di cloud terganggu karena kuota harian database habis.', 'error');
-        return;
-      }
-      showToast(`User "${userToDelete.fullname}" berhasil dihapus secara permanen.`, 'success');
+      showToast(`User "${userToDelete.fullname}" berhasil dihapus secara permanen dari Supabase.`, 'success');
       setUserToDelete(null);
       fetchAllUsers();
     } catch (err) {
       console.error('Error deleting user:', err);
-      if (isQuotaError(err)) {
-        notifyQuotaExceeded({ path: 'custom_accounts' });
-        showToast('Gagal menghapus user di cloud karena kuota harian database habis.', 'error');
-      } else {
-        showToast('Gagal menghapus user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
-      }
+      showToast('Gagal menghapus user: ' + (err instanceof Error ? err.message : 'Server error'), 'error');
     } finally {
       setIsDeletingUser(false);
     }
@@ -1748,20 +1736,15 @@ export default function App() {
           return;
         }
         
-        // Fetch central account mapping for metadata lookup (configText, fullname)
+        // Fetch central account mapping from Supabase first (no Firestore read when cached/present)
         const currentCustomUsername = activeUserCustomDataRef.current?.username;
         if (currentCustomUsername) {
-          getDoc(doc(dbDefault, 'custom_accounts', currentCustomUsername.toLowerCase().trim())).then(centralDoc => {
-            if (centralDoc.exists()) {
-              const centralData = centralDoc.data();
-              if (centralData.photoURL && !avatarUrlRef.current) {
-                setAvatarUrl(centralData.photoURL);
-              }
+          const unameKey = currentCustomUsername.toLowerCase().trim();
+          getSupabaseDocument('admin_global', 'custom_accounts', unameKey).then(centralData => {
+            if (centralData && centralData.photoURL && !avatarUrlRef.current) {
+              setAvatarUrl(String(centralData.photoURL));
             }
-          }).catch(err => {
-            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
-            else console.warn('Gagal membaca sinkronisasi metadata dari portal pusat:', err);
-          });
+          }).catch(() => {});
         }
 
         // Primary: Load user profile, avatar & classList from Supabase (with one-time silent backfill from Firestore if empty)
@@ -2173,59 +2156,58 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, isLoggedIn, cycleInfo.cycleKey, activeDb, currentUser?.uid]);
 
-  // Monitor account deletion for custom generated accounts only
+  // Monitor account deletion via lightweight Supabase check on login (zero Firestore onSnapshot listeners!)
   useEffect(() => {
-    if (!isLoggedIn || isAuthLoading || isFirestoreQuotaBlocked()) return;
-    
-    // Only monitor if this is specifically a custom local account created through the system
+    if (!isLoggedIn || isAuthLoading) return;
+
     const customUserData = activeUserCustomDataRef.current;
     let usernameKey = customUserData?.username;
     const isCustomSystemEmail = currentUser?.email && currentUser.email.endsWith('@kaguci.admin.system.local');
-    
-    if (!usernameKey && isCustomSystemEmail) {
-       usernameKey = currentUser.email!.split('@')[0];
-    }
-    
-    // If not a custom system account, do not attach custom_accounts snapshot
-    if (!usernameKey || (!customUserData && !isCustomSystemEmail)) return;
-    
-    usernameKey = usernameKey.toLowerCase().trim();
-    const centralRef = doc(dbDefault, 'custom_accounts', usernameKey);
-    
-    // Listen for changes to the user's account document
-    const unsubscribe = onSnapshot(centralRef, (docSnap) => {
-      if (!docSnap.metadata.fromCache) {
-         trackOpRef.current('read', 1);
-      }
-      
-      if (!docSnap.exists()) {
-         console.warn("User account no longer exists in database! Forcing logout.");
-         
-         // 1. Cleared all stored credentials
-         localStorage.removeItem(`kaguci_profile_${usernameKey}`);
-         localStorage.removeItem(`kaguci_avatar_${usernameKey}`);
-         sessionStorage.removeItem(`kaguci_welcomed_${usernameKey}`);
-         localStorage.removeItem('kaguci_active_custom_user');
-         localStorage.removeItem('kaguci_saved_credentials');
-         localStorage.removeItem('kaguci_has_logged_in');
-         
-         try { window.history.replaceState(null, '', window.location.pathname + window.location.search); } 
-         catch { window.location.hash = ''; }
-         
-         setActiveUserCustomData(null);
-         setCurrentUser(null);
-         setIsLoggedIn(false);
-         
-         try { signOut(activeAuth); } catch { /* ignore */ }
-         
-         setAccountDeletedAlert(true);
-      }
-    }, (error) => {
-      if (isQuotaError(error)) markFirestoreQuotaBlocked(true);
-      console.warn("Account monitor snapshot warning:", error);
-    });
 
-    return () => unsubscribe();
+    if (!usernameKey && isCustomSystemEmail) {
+      usernameKey = currentUser.email!.split('@')[0];
+    }
+
+    if (!usernameKey || (!customUserData && !isCustomSystemEmail)) return;
+    usernameKey = usernameKey.toLowerCase().trim();
+
+    let cancelled = false;
+    const checkAccountStillExists = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const supaAcc = await getSupabaseDocument('admin_global', 'custom_accounts', usernameKey!);
+        if (cancelled) return;
+        // If present in Supabase, account is active — nothing to do
+        if (supaAcc) return;
+        // Only treat missing record as deleted if admin already migrated accounts to Supabase
+        const allSupa = await querySupabaseCollection('admin_global', 'custom_accounts');
+        if (cancelled || allSupa.length === 0) return;
+
+        localStorage.removeItem(`kaguci_profile_${usernameKey}`);
+        localStorage.removeItem(`kaguci_avatar_${usernameKey}`);
+        sessionStorage.removeItem(`kaguci_welcomed_${usernameKey}`);
+        localStorage.removeItem('kaguci_active_custom_user');
+        localStorage.removeItem('kaguci_saved_credentials');
+        localStorage.removeItem('kaguci_has_logged_in');
+
+        try { window.history.replaceState(null, '', window.location.pathname + window.location.search); }
+        catch { window.location.hash = ''; }
+
+        setActiveUserCustomData(null);
+        setCurrentUser(null);
+        setIsLoggedIn(false);
+
+        try { signOut(activeAuth); } catch { /* ignore */ }
+        setAccountDeletedAlert(true);
+      } catch {
+        // Ignore transient network errors — never force-logout offline
+      }
+    };
+
+    void checkAccountStillExists();
+    return () => {
+      cancelled = true;
+    };
   }, [isLoggedIn, isAuthLoading, activeUserCustomData?.username, currentUser?.email, activeAuth]);
 
   const [students, setStudents] = useState<Student[]>([]);
@@ -2824,8 +2806,8 @@ export default function App() {
         }
       }
 
-      // 2. Map directory entry centrally to support login routing & forgot password lookups
-      await setDoc(doc(dbDefault, 'custom_accounts', resolvedUsername), {
+      // 2. Map directory entry centrally in Supabase to support login routing & forgot password lookups
+      await saveSupabaseDocument('admin_global', 'custom_accounts', resolvedUsername, {
         fullname: configData.fullname,
         username: resolvedUsername,
         password: configData.password,
@@ -4378,7 +4360,7 @@ export default function App() {
                        img.onload = () => {
                          try {
                            const canvas = document.createElement('canvas');
-                           const size = 256; // Standard avatar resolution
+                           const size = 224; // Compact avatar resolution to minimize JSONB base64 egress
                            canvas.width = size;
                            canvas.height = size;
                            const ctx = canvas.getContext('2d');
@@ -4388,7 +4370,7 @@ export default function App() {
                              const sy = (img.height - minDim) / 2;
                              ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
                              
-                             const compressedBase64 = canvas.toDataURL('image/jpeg', 0.85);
+                             const compressedBase64 = canvas.toDataURL('image/jpeg', 0.72);
                              
                              // Update local state and cache immediately
                              setAvatarUrl(compressedBase64);
@@ -5494,16 +5476,19 @@ export default function App() {
                           const token = Math.random().toString(36).substring(2, 10).toUpperCase();
                           setGeneratedToken(token);
                           try {
-                            await setDoc(doc(dbDefault, 'register_tokens', token), {
+                            const ok = await saveSupabaseDocument('admin_global', 'register_tokens', token, {
                               createdAt: new Date().toISOString(),
                               createdBy: activeAuth.currentUser?.uid || 'admin',
                               used: false
                             });
-                            showToast('Token berhasil dibuat dan disimpan.', 'success');
+                            if (ok) {
+                              showToast('Token berhasil dibuat dan disimpan ke Supabase.', 'success');
+                            } else {
+                              showToast('Token dibuat dan masuk antrean sinkronisasi Supabase.', 'info');
+                            }
                           } catch (err) {
                             console.error('Gagal menyimpan token:', err);
-                            showToast('Gagal menyimpan token ke database pusat.', 'error');
-                            try { handleFirestoreError(err, OperationType.WRITE, 'register_tokens'); } catch { /* ignore */ }
+                            showToast('Gagal menyimpan token ke Supabase.', 'error');
                           }
                         }}
                         className="px-4 py-2 flex gap-2 items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all self-start sm:self-center"
@@ -5948,10 +5933,18 @@ export default function App() {
 
                     try {
                       if (recoverySearchType === 'username') {
-                        // Look up password from Username/Email
-                        const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', recoverySearchVal.toLowerCase().trim()));
-                        if (lookupDoc.exists()) {
-                          setRecoveryResult([lookupDoc.data()]);
+                        // Look up password from Username/Email (Supabase primary, Firestore fallback)
+                        const uname = recoverySearchVal.toLowerCase().trim();
+                        let accData = await getSupabaseDocument('admin_global', 'custom_accounts', uname);
+                        if (!accData && !isFirestoreQuotaBlocked()) {
+                          const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', uname));
+                          if (lookupDoc.exists()) {
+                            accData = lookupDoc.data() as Record<string, unknown>;
+                            void saveSupabaseDocument('admin_global', 'custom_accounts', uname, accData);
+                          }
+                        }
+                        if (accData) {
+                          setRecoveryResult([accData]);
                           showToast('Siswa/Akun Ditemukan', 'success');
                         } else {
                           setRecoveryResult([]);
@@ -5959,12 +5952,22 @@ export default function App() {
                         }
                       } else {
                         // Look up Username/Email from Password!
-                        const q = query(collection(dbDefault, 'custom_accounts'), where('password', '==', recoverySearchVal.trim()));
-                        const qSnap = await getDocs(q);
-                        if (!qSnap.empty) {
-                          const results = qSnap.docs.map(d => d.data());
-                          setRecoveryResult(results);
+                        const allSupa = await querySupabaseCollection('admin_global', 'custom_accounts');
+                        const supaMatches = allSupa.filter(d => String(d.password || '') === recoverySearchVal.trim());
+                        if (supaMatches.length > 0) {
+                          setRecoveryResult(supaMatches);
                           showToast('Siswa/Akun Ditemukan', 'success');
+                        } else if (!isFirestoreQuotaBlocked()) {
+                          const q = query(collection(dbDefault, 'custom_accounts'), where('password', '==', recoverySearchVal.trim()));
+                          const qSnap = await getDocs(q);
+                          if (!qSnap.empty) {
+                            const results = qSnap.docs.map(d => d.data());
+                            setRecoveryResult(results);
+                            showToast('Siswa/Akun Ditemukan', 'success');
+                          } else {
+                            setRecoveryResult([]);
+                            showToast('Gagal menemukan data dengan kata sandi tersebut.', 'error');
+                          }
                         } else {
                           setRecoveryResult([]);
                           showToast('Gagal menemukan data dengan kata sandi tersebut.', 'error');
@@ -6110,16 +6113,23 @@ export default function App() {
 
                       if (!lookupSkippedOrOffline) {
                         try {
-                          const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', authEmail.toLowerCase().trim()));
-                          if (lookupDoc.exists()) {
-                            const d = lookupDoc.data();
+                          const loginKey = authEmail.toLowerCase().trim();
+                          let d = await getSupabaseDocument('admin_global', 'custom_accounts', loginKey);
+                          if (!d && !isFirestoreQuotaBlocked()) {
+                            const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', loginKey));
+                            if (lookupDoc.exists()) {
+                              d = lookupDoc.data() as Record<string, unknown>;
+                              void saveSupabaseDocument('admin_global', 'custom_accounts', loginKey, d);
+                            }
+                          }
+                          if (d) {
                             accData = {
-                              fullname: d.fullname,
-                              username: d.username,
-                              configText: d.configText || ''
+                              fullname: String(d.fullname || ''),
+                              username: String(d.username || loginKey),
+                              configText: String(d.configText || '')
                             };
                           } else {
-                            // Confirmed absent in reachable Firestore: check if deleted
+                            // Confirmed absent in reachable Firestore/Supabase: check if deleted
                             try {
                               await signInWithEmailAndPassword(auth, toAuthEmail(authEmail), authPassword);
                               await signOut(auth);
@@ -6470,12 +6480,16 @@ export default function App() {
                           
                           if (resolvedToken) {
                             try {
-                              const tokenDoc = await getDoc(doc(dbDefault, 'register_tokens', resolvedToken));
-                              if (tokenDoc.exists()) {
-                                const tokenData = tokenDoc.data();
-                                if (tokenData?.used) {
-                                  console.log('Token sudah terpakai, melanjutkan tanpa kendala.');
+                              let tokenData = await getSupabaseDocument('admin_global', 'register_tokens', resolvedToken);
+                              if (!tokenData && !isFirestoreQuotaBlocked()) {
+                                const tokenDoc = await getDoc(doc(dbDefault, 'register_tokens', resolvedToken));
+                                if (tokenDoc.exists()) {
+                                  tokenData = tokenDoc.data() as Record<string, unknown>;
+                                  void saveSupabaseDocument('admin_global', 'register_tokens', resolvedToken, tokenData);
                                 }
+                              }
+                              if (tokenData?.used) {
+                                console.log('Token sudah terpakai, melanjutkan tanpa kendala.');
                               }
                             } catch (err) {
                               console.error('Gagal mengecek token:', err);
@@ -6487,13 +6501,19 @@ export default function App() {
                           let usernameExists = false;
                           let usernameOwnerName = '';
 
-                          // 1. Periksa apakah Username sudah terdaftar di database sistem pusat (STRICT BLOCK)
+                          // 1. Periksa apakah Username sudah terdaftar di Supabase (fallback sekali ke Firestore)
                           try {
-                            const lookupUsernameDoc = await getDoc(doc(dbDefault, 'custom_accounts', resolvedUsername));
-                            if (lookupUsernameDoc.exists()) {
-                              const data = lookupUsernameDoc.data();
+                            let existingAcc = await getSupabaseDocument('admin_global', 'custom_accounts', resolvedUsername);
+                            if (!existingAcc && !isFirestoreQuotaBlocked()) {
+                              const lookupUsernameDoc = await getDoc(doc(dbDefault, 'custom_accounts', resolvedUsername));
+                              if (lookupUsernameDoc.exists()) {
+                                existingAcc = lookupUsernameDoc.data() as Record<string, unknown>;
+                                void saveSupabaseDocument('admin_global', 'custom_accounts', resolvedUsername, existingAcc);
+                              }
+                            }
+                            if (existingAcc) {
                               usernameExists = true;
-                              usernameOwnerName = data.fullname || 'N/A';
+                              usernameOwnerName = String(existingAcc.fullname || 'N/A');
                             }
                           } catch (err) {
                             console.error('Kendala saat melacak username:', err);
@@ -6509,13 +6529,12 @@ export default function App() {
                             return;
                           }
 
-                          // 2. Buat akun native di database pusat
+                          // 2. Buat akun native di Firebase Auth
                           try {
                             await createUserWithEmailAndPassword(auth, toAuthEmail(regUsername), regPassword);
                           } catch (authError) {
                             const errObj = authError as { message?: string; code?: string };
                             if (errObj.message?.includes('email-already-in-use') || errObj.code === 'auth/email-already-in-use') {
-                              // Mencoba login untuk pembuktian kepemilikan
                               try {
                                 await signInWithEmailAndPassword(auth, toAuthEmail(regUsername), regPassword);
                               } catch {
@@ -6526,8 +6545,8 @@ export default function App() {
                             }
                           }
 
-                          // 3. Simpan data registrasi ke Firestore terpusat
-                          await setDoc(doc(dbDefault, 'custom_accounts', resolvedUsername), {
+                          // 3. Simpan data registrasi ke Supabase terpusat
+                          await saveSupabaseDocument('admin_global', 'custom_accounts', resolvedUsername, {
                             fullname: regFullName,
                             username: resolvedUsername,
                             password: regPassword,
@@ -6535,14 +6554,14 @@ export default function App() {
                             createdAt: new Date().toISOString()
                           });
 
-                          // 4. Mark token as used
-                          if (resolvedToken !== 'SUPERADMINTOKEN') {
+                          // 4. Mark token as used in Supabase
+                          if (resolvedToken && resolvedToken !== 'SUPERADMINTOKEN') {
                             try {
-                              await setDoc(doc(dbDefault, 'register_tokens', resolvedToken), {
+                              await mergeSupabaseDocument('admin_global', 'register_tokens', resolvedToken, {
                                 used: true,
                                 usedAt: new Date().toISOString(),
                                 usedBy: resolvedUsername
-                              }, { merge: true });
+                              });
                             } catch (err) {
                               console.error('Gagal menandai token sebagai terpakai:', err);
                             }
@@ -6932,6 +6951,31 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* Subtle pending sync retry button (ONLY visible when offline writes are queued) */}
+        {pendingSyncCount > 0 && (
+          <button
+            type="button"
+            disabled={isFlushingSync}
+            onClick={async () => {
+              setIsFlushingSync(true);
+              try {
+                const res = await flushSupabaseRetryQueue();
+                if (res.remaining === 0) {
+                  showToast(`${res.flushed} perubahan tertunda berhasil disinkronkan ke Supabase.`, 'success');
+                } else {
+                  showToast(`${res.flushed} terkirim, ${res.remaining} masih menunggu koneksi.`, 'info');
+                }
+              } finally {
+                setIsFlushingSync(false);
+              }
+            }}
+            className="fixed bottom-20 right-4 z-40 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-lg flex items-center gap-2 border border-amber-400 transition-all disabled:opacity-70"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isFlushingSync ? 'animate-spin' : ''}`} />
+            <span>{pendingSyncCount} perubahan belum tersinkron</span>
+          </button>
+        )}
         
         {/* Confirmation Modal */}
         <AnimatePresence>
@@ -7198,8 +7242,16 @@ export default function App() {
 
                         if (!isMatch && activeUserCustomData?.username) {
                           try {
-                            const snap = await getDoc(doc(dbDefault, 'custom_accounts', activeUserCustomData.username.toLowerCase().trim()));
-                            if (snap.exists() && snap.data()?.password === resetPasswordInput.trim()) {
+                            const unameKey = activeUserCustomData.username.toLowerCase().trim();
+                            let d = await getSupabaseDocument('admin_global', 'custom_accounts', unameKey);
+                            if (!d && !isFirestoreQuotaBlocked()) {
+                              const snap = await getDoc(doc(dbDefault, 'custom_accounts', unameKey));
+                              if (snap.exists()) {
+                                d = snap.data() as Record<string, unknown>;
+                                void saveSupabaseDocument('admin_global', 'custom_accounts', unameKey, d);
+                              }
+                            }
+                            if (d && d.password === resetPasswordInput.trim()) {
                               isMatch = true;
                             }
                           } catch (err) {

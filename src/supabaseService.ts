@@ -9,6 +9,181 @@ export interface AppRecordPayload {
 
 const BATCH_CHUNK_SIZE = 200;
 const PAGE_SIZE = 1000;
+const RETRY_QUEUE_KEY = 'kaguci_supa_retry_queue_v1';
+const MAX_RETRY_QUEUE_ITEMS = 120;
+
+export interface SupabaseRetryOp {
+  key: string;
+  type: 'upsert' | 'delete' | 'delete_batch' | 'delete_collection';
+  userId: string;
+  collectionName: string;
+  docId?: string;
+  docIds?: string[];
+  data?: Record<string, unknown>;
+  createdAt: number;
+}
+
+const pendingListeners = new Set<(count: number) => void>();
+let isFlushingQueue = false;
+
+function isPermanentSupabaseError(error?: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  if (code === '42501' || code === '401' || code === '403' || code === '22P02') return true;
+  if (msg.includes('row-level security') || msg.includes('permission denied') || msg.includes('jwt expired')) {
+    return true;
+  }
+  return false;
+}
+
+function readRetryQueue(): SupabaseRetryOp[] {
+  try {
+    const raw = localStorage.getItem(RETRY_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SupabaseRetryOp[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function notifyPendingListeners(count: number): void {
+  pendingListeners.forEach((fn) => {
+    try {
+      fn(count);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+function writeRetryQueue(queue: SupabaseRetryOp[]): void {
+  try {
+    localStorage.setItem(RETRY_QUEUE_KEY, JSON.stringify(queue.slice(-MAX_RETRY_QUEUE_ITEMS)));
+  } catch {
+    // ignore storage quota errors
+  }
+  notifyPendingListeners(queue.length);
+}
+
+function enqueueRetryOp(op: Omit<SupabaseRetryOp, 'createdAt'>): void {
+  const existing = readRetryQueue();
+  const filtered = existing.filter((item) => item.key !== op.key);
+  filtered.push({ ...op, createdAt: Date.now() });
+  writeRetryQueue(filtered);
+}
+
+function removeRetryOp(key: string): void {
+  const existing = readRetryQueue();
+  if (existing.length === 0) return;
+  const filtered = existing.filter((item) => item.key !== key);
+  if (filtered.length !== existing.length) {
+    writeRetryQueue(filtered);
+  }
+}
+
+export function getPendingSupabaseSyncCount(): number {
+  return readRetryQueue().length;
+}
+
+export function subscribePendingSupabaseSync(cb: (count: number) => void): () => void {
+  pendingListeners.add(cb);
+  cb(readRetryQueue().length);
+  return () => {
+    pendingListeners.delete(cb);
+  };
+}
+
+export async function flushSupabaseRetryQueue(): Promise<{ flushed: number; remaining: number }> {
+  if (isFlushingQueue) {
+    return { flushed: 0, remaining: readRetryQueue().length };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { flushed: 0, remaining: readRetryQueue().length };
+  }
+  const queue = readRetryQueue();
+  if (queue.length === 0) {
+    return { flushed: 0, remaining: 0 };
+  }
+
+  isFlushingQueue = true;
+  let flushed = 0;
+  const remaining: SupabaseRetryOp[] = [];
+
+  try {
+    for (const op of queue) {
+      try {
+        if (op.type === 'upsert' && op.docId && op.data) {
+          const { error } = await supabase
+            .from('app_records')
+            .upsert(
+              {
+                user_id: op.userId,
+                collection_name: op.collectionName,
+                doc_id: op.docId,
+                data: sanitizeJsonObject(op.data),
+                updated_at: new Date().toISOString()
+              },
+              { onConflict: 'user_id,collection_name,doc_id' }
+            );
+          if (!error) {
+            flushed++;
+          } else if (!isPermanentSupabaseError(error)) {
+            remaining.push(op);
+          }
+        } else if (op.type === 'delete' && op.docId) {
+          const { error } = await supabase
+            .from('app_records')
+            .delete()
+            .eq('user_id', op.userId)
+            .eq('collection_name', op.collectionName)
+            .eq('doc_id', op.docId);
+          if (!error) {
+            flushed++;
+          } else if (!isPermanentSupabaseError(error)) {
+            remaining.push(op);
+          }
+        } else if (op.type === 'delete_batch' && Array.isArray(op.docIds) && op.docIds.length > 0) {
+          const { error } = await supabase
+            .from('app_records')
+            .delete()
+            .eq('user_id', op.userId)
+            .eq('collection_name', op.collectionName)
+            .in('doc_id', op.docIds);
+          if (!error) {
+            flushed++;
+          } else if (!isPermanentSupabaseError(error)) {
+            remaining.push(op);
+          }
+        } else if (op.type === 'delete_collection') {
+          const { error } = await supabase
+            .from('app_records')
+            .delete()
+            .eq('user_id', op.userId)
+            .eq('collection_name', op.collectionName);
+          if (!error) {
+            flushed++;
+          } else if (!isPermanentSupabaseError(error)) {
+            remaining.push(op);
+          }
+        }
+      } catch {
+        remaining.push(op);
+      }
+    }
+    writeRetryQueue(remaining);
+    return { flushed, remaining: remaining.length };
+  } finally {
+    isFlushingQueue = false;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    void flushSupabaseRetryQueue();
+  });
+}
 
 /**
  * Strip undefined values so JSONB upserts match Firestore semantics cleanly
@@ -54,6 +229,8 @@ export async function saveSupabaseDocument(
   data: Record<string, unknown>
 ): Promise<boolean> {
   if (!userId || !collectionName || !docId) return false;
+  const cleanData = sanitizeJsonObject(data);
+  const opKey = `doc|${userId}|${collectionName}|${docId}`;
   try {
     const { error } = await supabase
       .from('app_records')
@@ -62,7 +239,7 @@ export async function saveSupabaseDocument(
           user_id: userId,
           collection_name: collectionName,
           doc_id: docId,
-          data: sanitizeJsonObject(data),
+          data: cleanData,
           updated_at: new Date().toISOString()
         },
         { onConflict: 'user_id,collection_name,doc_id' }
@@ -70,11 +247,16 @@ export async function saveSupabaseDocument(
 
     if (error) {
       console.warn(`Supabase save error [${collectionName}/${docId}]:`, error.message);
+      if (!isPermanentSupabaseError(error)) {
+        enqueueRetryOp({ key: opKey, type: 'upsert', userId, collectionName, docId, data: cleanData });
+      }
       return false;
     }
+    removeRetryOp(opKey);
     return true;
   } catch (err) {
     console.warn(`Supabase save exception [${collectionName}/${docId}]:`, err);
+    enqueueRetryOp({ key: opKey, type: 'upsert', userId, collectionName, docId, data: cleanData });
     return false;
   }
 }
@@ -334,6 +516,7 @@ export async function deleteSupabaseDocument(
   docId: string
 ): Promise<boolean> {
   if (!userId || !collectionName || !docId) return false;
+  const opKey = `doc|${userId}|${collectionName}|${docId}`;
   try {
     const { error } = await supabase
       .from('app_records')
@@ -344,11 +527,16 @@ export async function deleteSupabaseDocument(
 
     if (error) {
       console.warn(`Supabase delete error [${collectionName}/${docId}]:`, error.message);
+      if (!isPermanentSupabaseError(error)) {
+        enqueueRetryOp({ key: opKey, type: 'delete', userId, collectionName, docId });
+      }
       return false;
     }
+    removeRetryOp(opKey);
     return true;
   } catch (err) {
     console.warn(`Supabase delete exception [${collectionName}/${docId}]:`, err);
+    enqueueRetryOp({ key: opKey, type: 'delete', userId, collectionName, docId });
     return false;
   }
 }
@@ -363,6 +551,7 @@ export async function deleteSupabaseDocumentsBatch(
 ): Promise<boolean> {
   const validIds = docIds.filter(Boolean);
   if (!userId || !collectionName || validIds.length === 0) return true;
+  const opKey = `batch_del|${userId}|${collectionName}|${validIds.slice(0, 5).join(',')}_${validIds.length}`;
   try {
     for (let i = 0; i < validIds.length; i += BATCH_CHUNK_SIZE) {
       const chunk = validIds.slice(i, i + BATCH_CHUNK_SIZE);
@@ -375,12 +564,17 @@ export async function deleteSupabaseDocumentsBatch(
 
       if (error) {
         console.warn(`Supabase batch delete error [${collectionName}]:`, error.message);
+        if (!isPermanentSupabaseError(error)) {
+          enqueueRetryOp({ key: opKey, type: 'delete_batch', userId, collectionName, docIds: validIds });
+        }
         return false;
       }
     }
+    removeRetryOp(opKey);
     return true;
   } catch (err) {
     console.warn(`Supabase batch delete exception [${collectionName}]:`, err);
+    enqueueRetryOp({ key: opKey, type: 'delete_batch', userId, collectionName, docIds: validIds });
     return false;
   }
 }
@@ -393,6 +587,7 @@ export async function deleteSupabaseCollection(
   collectionName: string
 ): Promise<boolean> {
   if (!userId || !collectionName) return false;
+  const opKey = `col_del|${userId}|${collectionName}`;
   try {
     const { error } = await supabase
       .from('app_records')
@@ -402,11 +597,16 @@ export async function deleteSupabaseCollection(
 
     if (error) {
       console.warn(`Supabase delete collection error [${collectionName}]:`, error.message);
+      if (!isPermanentSupabaseError(error)) {
+        enqueueRetryOp({ key: opKey, type: 'delete_collection', userId, collectionName });
+      }
       return false;
     }
+    removeRetryOp(opKey);
     return true;
   } catch (err) {
     console.warn(`Supabase delete collection exception [${collectionName}]:`, err);
+    enqueueRetryOp({ key: opKey, type: 'delete_collection', userId, collectionName });
     return false;
   }
 }
