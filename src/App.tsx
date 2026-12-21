@@ -86,7 +86,7 @@ import {
   Auth
 } from 'firebase/auth';
 import { dbDefault, auth, isFirestoreQuotaBlocked, markFirestoreQuotaBlocked, clearFirestoreQuotaBlock, isQuotaError, notifyQuotaExceeded, QUOTA_EXCEEDED_SAVE_MESSAGE } from './firebase';
-import * as XLSX from 'xlsx';
+import * as XLSX from 'xlsx-js-style';
 import { importExcelHelper } from './importExcelHelper';
 
 import ReportsView from './ReportsView';
@@ -1435,25 +1435,41 @@ export default function App() {
     }
   };
 
-  // States & helper for Admin (Kumpulan User) - Custom Requested
+  // Strict Admin Allowlist (exact email/username/role match — never match display name/gelar like "S.Kom" or substrings)
+  const isStrictAdminAccount = useCallback((emailRaw: string, usernameRaw: string, roleRaw?: string) => {
+    const email = (emailRaw || '').toLowerCase().trim();
+    const username = (usernameRaw || '').toLowerCase().trim();
+    const role = (roleRaw || '').toLowerCase().trim();
+
+    if (role === 'admin') return true;
+
+    const adminEmails = new Set([
+      'agan.parta@gmail.com',
+      'admin@kaguci.com',
+      'agan.parta@kaguci.com',
+      'aganparta@kaguci.com',
+      'aganparta92@kaguci.com',
+      'admin@kaguci.admin.system.local',
+      'agan.parta@kaguci.admin.system.local'
+    ]);
+    const adminUsernames = new Set([
+      'admin',
+      'agan.parta',
+      'aganparta',
+      'aganparta92'
+    ]);
+
+    return adminEmails.has(email) || adminUsernames.has(username);
+  }, []);
+
+  // States & helper for Admin (Kumpulan User & Generator Token)
   const isAdmin = useMemo(() => {
-    const email = (activeAuth.currentUser?.email || '').toLowerCase().trim();
-    const username = (activeUserCustomData?.username || '').toLowerCase().trim();
-    const fullname = (activeUserCustomData?.fullname || profileData.namaGuruMapel || '').toLowerCase().trim();
-
-    const isMatch = 
-      email.includes('agan') || 
-      username.includes('agan') || 
-      fullname.includes('agan') ||
-      username.includes('parta') ||
-      fullname.includes('parta') ||
-      fullname.includes('s.kom') ||
-      username === 'admin' ||
-      email === 'admin@kaguci.com' ||
-      email === 'agan.parta@gmail.com';
-
-    return isMatch;
-  }, [activeAuth.currentUser, activeUserCustomData, profileData.namaGuruMapel]);
+    return isStrictAdminAccount(
+      activeAuth.currentUser?.email || '',
+      activeUserCustomData?.username || '',
+      activeUserCustomData?.role
+    );
+  }, [activeAuth.currentUser, activeUserCustomData?.username, activeUserCustomData?.role, isStrictAdminAccount]);
 
   const [allUsers, setAllUsers] = useState<CustomUser[]>([]);
   const [isLoadingUsers, setIsLoadingUsers] = useState<boolean>(false);
@@ -1472,7 +1488,7 @@ export default function App() {
   };
 
   const handleSaveEditedUser = async () => {
-    if (!userToEdit) return;
+    if (!isAdmin || !userToEdit) return;
     if (!editFullname.trim()) {
       showToast('Nama Lengkap tidak boleh kosong.', 'error');
       return;
@@ -1586,7 +1602,7 @@ export default function App() {
   };
 
   const handleConfirmDeleteUser = async () => {
-    if (!userToDelete) return;
+    if (!isAdmin || !userToDelete) return;
     setIsDeletingUser(true);
     try {
       const usernameKey = userToDelete.username.toLowerCase().trim();
@@ -1861,14 +1877,11 @@ export default function App() {
                     : { ...prev, pegawaiSignatureUrl: ikiPegawaiSig }
                 );
               }
-              const emailLower = (user.email || '').toLowerCase().trim();
-              const customUname = (activeUserCustomDataRef.current?.username || '').toLowerCase().trim();
-              const isLikelyAdmin =
-                emailLower === 'agan.parta@gmail.com' ||
-                emailLower === 'admin@kaguci.com' ||
-                emailLower.includes('agan') ||
-                customUname === 'admin' ||
-                customUname.includes('agan');
+              const isLikelyAdmin = isStrictAdminAccount(
+                user.email || '',
+                activeUserCustomDataRef.current?.username || '',
+                activeUserCustomDataRef.current?.role
+              );
               if (
                 isLikelyAdmin &&
                 (!official || (!official.kepalaSignatureUrl && !official.schoolStampUrl)) &&
@@ -5473,6 +5486,10 @@ export default function App() {
                       </div>
                       <button
                         onClick={async () => {
+                          if (!isAdmin) {
+                            showToast('Akses ditolak. Generator Token hanya untuk Administrator.', 'error');
+                            return;
+                          }
                           const token = Math.random().toString(36).substring(2, 10).toUpperCase();
                           setGeneratedToken(token);
                           try {

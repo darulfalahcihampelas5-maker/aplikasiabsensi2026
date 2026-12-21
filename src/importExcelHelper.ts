@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import * as XLSX from 'xlsx-js-style';
 import { Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import { compareClasses } from './classSortUtils';

@@ -8,7 +8,14 @@ import { VitePWA } from 'vite-plugin-pwa'
 export default defineConfig({
   plugins: [
     react(),
-    nodePolyfills(),
+    nodePolyfills({
+      include: ['stream', 'buffer'],
+      globals: {
+        Buffer: false,
+        global: false,
+        process: false
+      }
+    }),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['school_logo.png', 'school_logo-192.png', 'pwa-icon-192.png', 'pwa-icon-512.png', 'kop-surat.png'],
