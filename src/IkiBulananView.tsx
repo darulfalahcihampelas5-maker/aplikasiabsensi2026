@@ -73,6 +73,7 @@ import {
   ensureTransparentStampPng,
   savePegawaiSignatureToFirestore,
   trimSignatureWhitespace,
+  enhanceSignatureClarity,
   drawKepalaSignatureAndStampPdf,
   drawPegawaiSignaturePdf,
   getImageDimensions,
@@ -510,7 +511,7 @@ export default function IkiBulananView({
       setTrimmedKepalaSigUrl('');
       return;
     }
-    trimSignatureWhitespace(raw).then((clean) => {
+    enhanceSignatureClarity(raw).then((clean) => {
       if (!cancelled) setTrimmedKepalaSigUrl(clean);
     });
     return () => {
@@ -2335,16 +2336,16 @@ export default function IkiBulananView({
 
     const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
 
-    // Kepala Sekolah + Stempel: stempel di kiri, TTD Kepala Sekolah digeser ke kiri & sedikit menempel stempel
+    // Kepala Sekolah + Stempel: mengikuti posisi referensi (stempel besar di kiri dari baris pertama hingga nama, TTD menyilang sisi kanan stempel)
     await drawKepalaSignatureAndStampPdf(doc, {
       x: leftSigX,
       sigImageY,
       kepalaSignatureUrl: profileKop.kepalaSignatureUrl,
       schoolStampUrl: profileKop.schoolStampUrl,
-      maxSigWidth: 40,
-      maxSigHeight: 19,
-      stampWidth: 25,
-      stampMaxHeight: 22
+      maxSigWidth: 48,
+      maxSigHeight: 20,
+      stampWidth: 29,
+      stampMaxHeight: 29
     });
 
     // Pegawai yang Melaporkan: TTD PNG tepat di tengah-tengah simetris dengan teks di atas & bawahnya
@@ -5018,9 +5019,16 @@ export default function IkiBulananView({
 
                 {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Di Dalam Batas A4) */}
                 <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-6 text-[11px] sm:text-[11.5px] leading-snug">
-                  <div className="flex justify-start pl-4 sm:pl-6 min-w-0">
+                  <div className="flex justify-start pl-16 sm:pl-24 min-w-0">
                     <div className="w-full max-w-[235px] text-left flex flex-col relative">
-                      <div className="min-h-[38px]">
+                      {(transparentStampUrl || profileKop.schoolStampUrl) && (
+                        <img
+                          src={transparentStampUrl || profileKop.schoolStampUrl}
+                          alt="Stempel Sekolah"
+                          className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                        />
+                      )}
+                      <div className="min-h-[38px] relative z-10">
                         <p>Mengetahui,</p>
                         <p className="font-bold break-words">
                           {profileKop.jabatanAtasan || 'Kepala Sekolah'}
@@ -5031,21 +5039,14 @@ export default function IkiBulananView({
                           <img
                             src={trimmedKepalaSigUrl}
                             alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-[64px] max-w-[140px] object-contain absolute left-7 bottom-0.5 z-10"
-                          />
-                        )}
-                        {(transparentStampUrl || profileKop.schoolStampUrl) && (
-                          <img
-                            src={transparentStampUrl || profileKop.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="max-h-20 max-w-[88px] object-contain absolute -left-6 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
+                            className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
                           />
                         )}
                       </div>
-                      <p className="font-bold underline underline-offset-2 decoration-1 break-words">
+                      <p className="font-bold underline underline-offset-2 decoration-1 break-words relative z-10">
                         {profileKop.namaAtasan || '(__________________________________)'}
                       </p>
-                      <p className="tabular-nums mt-0.5 break-words">
+                      <p className="tabular-nums mt-0.5 break-words relative z-10">
                         NIP. {profileKop.nipAtasan || '__________________________'}
                       </p>
                     </div>

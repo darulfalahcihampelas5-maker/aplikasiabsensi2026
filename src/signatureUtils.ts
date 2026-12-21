@@ -300,12 +300,143 @@ export const trimSignatureWhitespace = (dataUrl: string): Promise<string> => {
   });
 };
 
+const enhancedSignatureCache = new Map<string, string>();
+
+/**
+ * Mempertegas garis tanda tangan (khususnya Kepala Sekolah):
+ * - Menghapus sisa background putih tipis tanpa memotong tinta warna
+ * - Menaikkan ketegasan/opasitas goresan yang tipis atau semi-transparan
+ * - Memperkuat kontras & kedalaman warna tinta (biru tetap biru tegas, hitam tetap hitam pekat)
+ * - Menebalkan garis halus secara mulus via sub-pixel multi-pass rendering
+ */
+export const enhanceSignatureClarity = (dataUrl: string): Promise<string> => {
+  if (!dataUrl) return Promise.resolve('');
+  const cached = enhancedSignatureCache.get(dataUrl);
+  if (cached) return Promise.resolve(cached);
+
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      try {
+        const rawW = img.naturalWidth || img.width;
+        const rawH = img.naturalHeight || img.height;
+        if (!rawW || !rawH) {
+          resolve(dataUrl);
+          return;
+        }
+
+        // Upscale gambar kecil (hingga 2x, maks 960px) agar garis tetap tajam di PDF maupun preview
+        const maxDim = Math.max(rawW, rawH);
+        const scale = maxDim < 420 ? Math.min(2, 560 / maxDim) : maxDim > 960 ? 960 / maxDim : 1;
+        const w = Math.max(1, Math.round(rawW * scale));
+        const h = Math.max(1, Math.round(rawH * scale));
+
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = w;
+        srcCanvas.height = h;
+        const srcCtx = srcCanvas.getContext('2d');
+        if (!srcCtx) {
+          resolve(dataUrl);
+          return;
+        }
+        srcCtx.imageSmoothingEnabled = true;
+        srcCtx.imageSmoothingQuality = 'high';
+        srcCtx.drawImage(img, 0, 0, w, h);
+
+        const imgData = srcCtx.getImageData(0, 0, w, h);
+        const data = imgData.data;
+
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          const a = data[i + 3];
+          if (a < 8) continue;
+
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          const sat = maxC - minC;
+
+          // Bersihkan hanya sisa background putih/abu-abu sangat terang tanpa menyentuh tinta biru/warna
+          if (a > 235 && minC > 220 && sat < 24) {
+            data[i + 3] = 0;
+            continue;
+          }
+
+          // Naikkan ketegasan opasitas goresan yang pudar / tipis
+          const boostedAlpha =
+            a < 22
+              ? Math.min(255, Math.round(a * 2.2))
+              : Math.min(255, Math.round(a * 1.9 + 68));
+
+          // Perdalam warna tinta sambil menjaga karakter warna aslinya
+          const isBlueInk = b > r + 18 && b > g + 12;
+          if (isBlueInk) {
+            data[i] = Math.round(r * 0.55);
+            data[i + 1] = Math.round(g * 0.62);
+            data[i + 2] = Math.min(255, Math.round(b * 0.96));
+          } else {
+            data[i] = Math.round(r * 0.72);
+            data[i + 1] = Math.round(g * 0.72);
+            data[i + 2] = Math.round(b * 0.72);
+          }
+          data[i + 3] = boostedAlpha;
+        }
+        srcCtx.putImageData(imgData, 0, 0);
+
+        // Penebalan garis halus secara mulus (sub-pixel multi-pass, tidak bergerigi)
+        const pad = 2;
+        const boldCanvas = document.createElement('canvas');
+        boldCanvas.width = w + pad * 2;
+        boldCanvas.height = h + pad * 2;
+        const boldCtx = boldCanvas.getContext('2d');
+        if (!boldCtx) {
+          const fallbackOut = cropCanvasToVisiblePixels(srcCanvas, dataUrl);
+          enhancedSignatureCache.set(dataUrl, fallbackOut);
+          resolve(fallbackOut);
+          return;
+        }
+
+        const rOff = Math.max(0.55, Math.min(1.1, maxDim / 520));
+        const dOff = rOff * 0.72;
+        const offsets: Array<[number, number, number]> = [
+          [-rOff, 0, 0.42],
+          [rOff, 0, 0.42],
+          [0, -rOff, 0.42],
+          [0, rOff, 0.42],
+          [-dOff, -dOff, 0.3],
+          [dOff, -dOff, 0.3],
+          [-dOff, dOff, 0.3],
+          [dOff, dOff, 0.3],
+          [0, 0, 1]
+        ];
+
+        boldCtx.imageSmoothingEnabled = true;
+        boldCtx.imageSmoothingQuality = 'high';
+        for (const [ox, oy, alpha] of offsets) {
+          boldCtx.globalAlpha = alpha;
+          boldCtx.drawImage(srcCanvas, pad + ox, pad + oy);
+        }
+        boldCtx.globalAlpha = 1;
+
+        const out = cropCanvasToVisiblePixels(boldCanvas, srcCanvas.toDataURL('image/png'));
+        enhancedSignatureCache.set(dataUrl, out);
+        resolve(out);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+};
+
 const transparentStampCache = new Map<string, string>();
 
 const stripNearWhiteToTransparentCanvas = (
   img: HTMLImageElement,
   dim: number,
-  threshold = 212
+  threshold = 218
 ): { canvas: HTMLCanvasElement; dataUrl: string } => {
   const canvas = document.createElement('canvas');
   let { width, height } = img;
@@ -324,6 +455,8 @@ const stripNearWhiteToTransparentCanvas = (
   if (!ctx) {
     return { canvas, dataUrl: '' };
   }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   try {
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -332,7 +465,10 @@ const stripNearWhiteToTransparentCanvas = (
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
-      if (r > threshold && g > threshold && b > threshold) {
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const sat = maxC - minC;
+      if (r > threshold && g > threshold && b > threshold && sat < 26) {
         data[i + 3] = 0;
       }
     }
@@ -344,6 +480,13 @@ const stripNearWhiteToTransparentCanvas = (
   return { canvas, dataUrl: cropCanvasToVisiblePixels(canvas, rawPng) };
 };
 
+/**
+ * Mempertajam & memperjelas teks serta garis stempel sekolah:
+ * - Upscale gambar resolusi rendah agar huruf melingkar kecil tetap tajam di PDF & pratinjau
+ * - Menghapus latar putih/abu tipis secara chroma-aware tanpa memotong huruf tipis
+ * - Unsharp mask (sharpening 3x3) agar teks stempel tegas dan tidak buram (tanpa menebalkan huruf)
+ * - Memperdalam kontras & saturasi tinta stempel
+ */
 export const ensureTransparentStampPng = (dataUrl: string): Promise<string> => {
   if (!dataUrl) return Promise.resolve('');
   const cached = transparentStampCache.get(dataUrl);
@@ -353,10 +496,155 @@ export const ensureTransparentStampPng = (dataUrl: string): Promise<string> => {
     const img = new window.Image();
     img.onload = () => {
       try {
-        const w = img.naturalWidth || img.width || 400;
-        const h = img.naturalHeight || img.height || 400;
-        const { dataUrl: out } = stripNearWhiteToTransparentCanvas(img, Math.max(w, h), 212);
-        const result = out || dataUrl;
+        const rawW = img.naturalWidth || img.width || 400;
+        const rawH = img.naturalHeight || img.height || 400;
+        const maxDim = Math.max(rawW, rawH);
+
+        // Jaga resolusi tinggi (target 720–960px) agar teks melingkar kecil pada stempel tajam
+        const scale = maxDim < 680 ? Math.min(2.2, 760 / maxDim) : maxDim > 960 ? 960 / maxDim : 1;
+        const w = Math.max(1, Math.round(rawW * scale));
+        const h = Math.max(1, Math.round(rawH * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, w, h);
+
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const src = new Uint8ClampedArray(imgData.data);
+        const out = imgData.data;
+
+        // 1. Chroma-aware background removal & per-pixel color deepening
+        const pre = new Uint8ClampedArray(src.length);
+        for (let i = 0; i < src.length; i += 4) {
+          const r = src[i];
+          const g = src[i + 1];
+          const b = src[i + 2];
+          const a = src[i + 3];
+          if (a < 8) {
+            pre[i + 3] = 0;
+            continue;
+          }
+
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          const sat = maxC - minC;
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+          // Hapus latar kertas putih/abu tipis sepenuhnya
+          if (minC > 218 && sat < 24) {
+            pre[i + 3] = 0;
+            continue;
+          }
+
+          // Bersihkan halo putih buram di tepi huruf stempel
+          let nextA = a;
+          if (minC > 186 && sat < 36 && luma > 192) {
+            const darkness = Math.max(0, (224 - luma) / 38);
+            const chromaBoost = Math.max(0, sat / 36);
+            const keepRatio = Math.min(1, Math.max(darkness, chromaBoost));
+            if (keepRatio < 0.18) {
+              pre[i + 3] = 0;
+              continue;
+            }
+            nextA = Math.round(a * keepRatio);
+          }
+
+          // Perdalam kontras & ketegasan tinta (ungu/violet tetap ungu cerah-tegas, warna lain dipergelap)
+          const isPurple = b > g + 8 && r > g + 4;
+          const isBlue = b > r + 18 && b > g + 12;
+          if (isPurple) {
+            pre[i] = Math.round(r * 0.78);
+            pre[i + 1] = Math.round(g * 0.52);
+            pre[i + 2] = Math.min(255, Math.round(b * 0.9));
+          } else if (isBlue) {
+            pre[i] = Math.round(r * 0.55);
+            pre[i + 1] = Math.round(g * 0.62);
+            pre[i + 2] = Math.min(255, Math.round(b * 0.94));
+          } else {
+            pre[i] = Math.round(r * 0.72);
+            pre[i + 1] = Math.round(g * 0.72);
+            pre[i + 2] = Math.round(b * 0.72);
+          }
+          pre[i + 3] = Math.min(255, Math.round(nextA * 1.4 + 28));
+        }
+
+        // 2. Unsharp mask sharpening (3x3 convolution) pada RGB & Alpha
+        //    Membuat teks melingkar kecil tajam dan tegas tanpa menebalkan huruf
+        const sharpAmount = 0.62;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const idx = (y * w + x) * 4;
+            if (x === 0 || y === 0 || x === w - 1 || y === h - 1) {
+              out[idx] = pre[idx];
+              out[idx + 1] = pre[idx + 1];
+              out[idx + 2] = pre[idx + 2];
+              out[idx + 3] = pre[idx + 3];
+              continue;
+            }
+
+            const aC = pre[idx + 3];
+            if (aC === 0) {
+              out[idx + 3] = 0;
+              continue;
+            }
+
+            const up = idx - w * 4;
+            const dn = idx + w * 4;
+            const lf = idx - 4;
+            const rt = idx + 4;
+
+            // Rata-rata tetangga yang memiliki tinta agar tepi tidak terkena halo hitam
+            const nA = (pre[up + 3] + pre[dn + 3] + pre[lf + 3] + pre[rt + 3]) / 4;
+            const sharpA = Math.max(0, Math.min(255, Math.round(aC + (aC - nA) * sharpAmount)));
+
+            if (sharpA < 30) {
+              out[idx + 3] = 0;
+              continue;
+            }
+
+            // Sharpen RGB hanya terhadap tetangga yang opaque agar tidak timbul fringe warna
+            let wSum = 0;
+            let rSum = 0;
+            let gSum = 0;
+            let bSum = 0;
+            const neighbors = [up, dn, lf, rt];
+            for (const nIdx of neighbors) {
+              const alphaN = pre[nIdx + 3];
+              if (alphaN > 40) {
+                wSum += 1;
+                rSum += pre[nIdx];
+                gSum += pre[nIdx + 1];
+                bSum += pre[nIdx + 2];
+              }
+            }
+
+            if (wSum > 0) {
+              const rN = rSum / wSum;
+              const gN = gSum / wSum;
+              const bN = bSum / wSum;
+              out[idx] = Math.max(0, Math.min(255, Math.round(pre[idx] + (pre[idx] - rN) * sharpAmount)));
+              out[idx + 1] = Math.max(0, Math.min(255, Math.round(pre[idx + 1] + (pre[idx + 1] - gN) * sharpAmount)));
+              out[idx + 2] = Math.max(0, Math.min(255, Math.round(pre[idx + 2] + (pre[idx + 2] - bN) * sharpAmount)));
+            } else {
+              out[idx] = pre[idx];
+              out[idx + 1] = pre[idx + 1];
+              out[idx + 2] = pre[idx + 2];
+            }
+            out[idx + 3] = sharpA;
+          }
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+        const rawPng = canvas.toDataURL('image/png');
+        const result = cropCanvasToVisiblePixels(canvas, rawPng) || dataUrl;
         transparentStampCache.set(dataUrl, result);
         resolve(result);
       } catch {
@@ -370,7 +658,7 @@ export const ensureTransparentStampPng = (dataUrl: string): Promise<string> => {
 
 export const processStampImageFile = (
   file: File,
-  maxDimension = 400
+  maxDimension = 720
 ): Promise<string> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -380,16 +668,19 @@ export const processStampImageFile = (
       img.onerror = () => reject(new Error('Format gambar stempel tidak valid.'));
       img.onload = () => {
         const renderStamp = (dim: number): string => {
-          const { dataUrl } = stripNearWhiteToTransparentCanvas(img, dim, 212);
+          const { dataUrl } = stripNearWhiteToTransparentCanvas(img, dim, 218);
           return dataUrl || (reader.result as string);
         };
 
         let dataUrl = renderStamp(maxDimension);
         if (dataUrl.length > MAX_FIRESTORE_IMAGE_LENGTH) {
-          dataUrl = renderStamp(300);
+          dataUrl = renderStamp(560);
         }
         if (dataUrl.length > MAX_FIRESTORE_IMAGE_LENGTH) {
-          dataUrl = renderStamp(220);
+          dataUrl = renderStamp(440);
+        }
+        if (dataUrl.length > MAX_FIRESTORE_IMAGE_LENGTH) {
+          dataUrl = renderStamp(340);
         }
         resolve(dataUrl);
       };
@@ -516,27 +807,33 @@ export const drawKepalaSignatureAndStampPdf = async (
     sigImageY,
     kepalaSignatureUrl,
     schoolStampUrl,
-    maxSigWidth = 40,
-    maxSigHeight = 17.5,
-    stampWidth = 24,
-    stampMaxHeight = 22
+    maxSigWidth = 48,
+    maxSigHeight = 20,
+    stampWidth = 29,
+    stampMaxHeight = 29
   } = opts;
 
-  // 1. Layer Bawah: Tanda Tangan Kepala Sekolah (posisi diturunkan sedikit mendekati nama)
+  // Hitung posisi stempel agar sejajar referensi:
+  // - Bagian kiri stempel menjorok ~76% lebarnya ke kiri kolom teks
+  // - Bagian kanan stempel menimpa ~24% awal teks ("Kep"/"Saepul")
+  // - Bagian atas stempel sejajar baris "Mengetahui," dan bawahnya mendekati baris nama
+  const stampX = Math.max(2, x - stampWidth * 0.76);
+  const stampTopY = sigImageY - 10;
+
+  // 1. Layer Bawah: Tanda Tangan Kepala Sekolah (dipertegas & dimulai dari dalam kanan stempel, memanjang melewati nama)
   if (kepalaSignatureUrl) {
     try {
-      const cleanSigUrl = await trimSignatureWhitespace(kepalaSignatureUrl);
+      const cleanSigUrl = await enhanceSignatureClarity(kepalaSignatureUrl);
       const dims = await getImageDimensions(cleanSigUrl);
-      const effectiveMaxH = Math.min(maxSigHeight, 16.5);
-      const scale = Math.min(maxSigWidth / dims.width, effectiveMaxH / dims.height);
+      const scale = Math.min(maxSigWidth / dims.width, maxSigHeight / dims.height);
       const drawW = dims.width * scale;
       const drawH = dims.height * scale;
-      const drawY = Math.max(sigImageY + 1.5, sigImageY + 18 - drawH);
-      // TTD Kepala Sekolah digeser lebih ke kiri sehingga sedikit menempel dengan stempel
+      const drawX = stampX + stampWidth * 0.42;
+      const drawY = sigImageY + Math.max(-0.5, 19.5 - drawH);
       doc.addImage(
         cleanSigUrl,
         detectPdfImageFormat(cleanSigUrl),
-        x + 7,
+        drawX,
         drawY,
         drawW,
         drawH
@@ -546,7 +843,7 @@ export const drawKepalaSignatureAndStampPdf = async (
     }
   }
 
-  // 2. Layer Atas: Stempel Sekolah transparan (digeser ke kiri & berada di atas layer TTD Kepala Sekolah)
+  // 2. Layer Atas: Stempel Sekolah transparan (besar, di kiri, dari baris pertama hingga baris nama)
   if (schoolStampUrl) {
     try {
       const cleanStampUrl = await ensureTransparentStampPng(schoolStampUrl);
@@ -555,8 +852,8 @@ export const drawKepalaSignatureAndStampPdf = async (
       doc.addImage(
         cleanStampUrl,
         detectPdfImageFormat(cleanStampUrl),
-        x - 6,
-        sigImageY - 1.5,
+        stampX,
+        stampTopY,
         stampWidth,
         stampH
       );

@@ -77,7 +77,8 @@ import {
   where,
   deleteField,
   Firestore,
-  DocumentData
+  DocumentData,
+  type QueryDocumentSnapshot
 } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword,
@@ -106,6 +107,7 @@ import {
   processStampImageFile,
   savePegawaiSignatureToFirestore
 } from './signatureUtils';
+import { saveSupabaseDocument } from './supabaseService';
 
 type Status = 'Hadir' | 'Sakit' | 'Izin' | 'Alpa' | 'Dispen' | '';
 
@@ -1194,6 +1196,39 @@ export default function App() {
   );
 
   const [showIkiMobileWarningModal, setShowIkiMobileWarningModal] = useState(false);
+  const [isMigratingSupabase, setIsMigratingSupabase] = useState(false);
+
+  const handleMigrateToSupabase = async () => {
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    setIsMigratingSupabase(true);
+    try {
+      let count = 0;
+      await saveSupabaseDocument(uid, 'iki_profiles', uid, profileData as Record<string, unknown>);
+      count++;
+
+      if (isAdmin && officialSignatures) {
+        await saveSupabaseDocument('admin_global', 'school_settings', 'official_signatures', officialSignatures as unknown as Record<string, unknown>);
+        count++;
+      }
+
+      for (const student of students) {
+        await saveSupabaseDocument(uid, 'students', student.id, student as unknown as Record<string, unknown>);
+        count++;
+      }
+
+      for (const session of attendanceSessions) {
+        await saveSupabaseDocument(uid, 'attendanceSessions', session.id, session as unknown as Record<string, unknown>);
+        count++;
+      }
+
+      showToast(`Berhasil menyalin & memigrasikan ${count} item data ke database Supabase!`, 'success');
+    } catch (err) {
+      console.error('Migration error:', err);
+      showToast('Gagal memigrasikan data ke Supabase.', 'error');
+    } finally {
+      setIsMigratingSupabase(false);
+    }
+  };
 
   const handleOpenHomeroomReport = useCallback(() => {
     setActiveTab('homeroom_report');
@@ -1658,6 +1693,8 @@ export default function App() {
   avatarUrlRef.current = avatarUrl;
   const trackOpRef = useRef(trackOp);
   trackOpRef.current = trackOp;
+  const sessionUsageRef = useRef(sessionUsage);
+  sessionUsageRef.current = sessionUsage;
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(activeAuth, (user) => {
@@ -1866,8 +1903,8 @@ export default function App() {
           setAllUsersUsage([{
             username: activeKey,
             fullname: activeUserCustomDataRef.current?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
-            reads: dailyUsageReads || 0,
-            writes: dailyUsageWrites || 0,
+            reads: sessionUsageRef.current?.reads || 0,
+            writes: sessionUsageRef.current?.writes || 0,
             date: 'Mode Offline (Kuota Habis)',
             time: '',
             isCurrentCycle: true,
@@ -1893,8 +1930,8 @@ export default function App() {
           // Photo map indexed strictly by specific unique keys (docId, username, UID, email)
           const userPhotosMap: Record<string, string> = {};
 
-          const recordUserDoc = (uDoc: { id?: string; data?: () => Record<string, unknown> } & Record<string, unknown>) => {
-            const data = (typeof uDoc.data === 'function' ? uDoc.data() : uDoc) as Record<string, unknown>;
+          const recordUserDoc = (uDoc: QueryDocumentSnapshot<DocumentData, DocumentData>) => {
+            const data = uDoc.data();
             const profileData = (data.profileData || {}) as Record<string, unknown>;
             
             const photo = (data.photoURL || data.avatarUrl || data.photo || data.profilePhoto || data.foto || data.poto || data.picture || data.image ||
@@ -2038,8 +2075,8 @@ export default function App() {
               usages.push({
                 username: activeKey,
                 fullname: activeUserCustomData?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
-                reads: dailyUsageReads || 0,
-                writes: dailyUsageWrites || 0,
+                reads: sessionUsageRef.current?.reads || 0,
+                writes: sessionUsageRef.current?.writes || 0,
                 date: 'Siklus Aktif',
                 time: '',
                 isCurrentCycle: true,
@@ -5053,6 +5090,50 @@ export default function App() {
                         <div className="text-[11px] font-black text-slate-800 font-mono tracking-wide">{cycleInfo.currentTimeStr}</div>
                         <div className="text-[9px] font-bold text-slate-500 uppercase tracking-wider">Waktu Indonesia Barat</div>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Banner Informasi 2 Database & Migrasi Supabase */}
+                  <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-sky-50 border-2 border-emerald-300 rounded-2xl p-5 space-y-4 shadow-sm">
+                    <div className="flex items-start gap-3">
+                      <div className="p-2 bg-emerald-600 text-white rounded-xl shrink-0 mt-0.5 shadow-xs">
+                        <Database className="w-5 h-5" />
+                      </div>
+                      <div className="space-y-1.5">
+                        <h5 className="text-xs sm:text-sm font-black text-emerald-950 uppercase tracking-wide">
+                          Informasi Sistem Database Ganda (Firebase &amp; Supabase)
+                        </h5>
+                        <p className="text-xs text-emerald-900 leading-relaxed font-medium">
+                          Aplikasi ini menggunakan 2 database sekaligus: <strong className="text-emerald-950">Firebase</strong> khusus untuk sistem login/autentikasi akun, dan <strong className="text-emerald-950">Supabase</strong> sebagai pusat penyimpanan utama seluruh data (Siswa, Presensi, Nilai, Profil, dan Laporan IKI).
+                        </p>
+                        <p className="text-[11px] text-emerald-800 font-semibold bg-emerald-100/70 px-2.5 py-1 rounded-lg inline-block">
+                          💡 Mohon Bapak/Ibu Guru melakukan migrasi data ke Supabase agar catatan aman dan bebas dari batas kuota.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <span className="text-xs font-bold text-emerald-800">
+                        Status Integrasi: <span className="text-emerald-950 font-black">Supabase Terhubung Aktif</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleMigrateToSupabase}
+                        disabled={isMigratingSupabase}
+                        className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {isMigratingSupabase ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Memigrasikan Data...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-4 h-4" />
+                            <span>Integrasikan Data ke Supabase Sekarang</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                   </div>
 

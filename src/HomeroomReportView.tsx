@@ -1532,7 +1532,7 @@ export default function HomeroomReportView({
     
     if (is3Signers) {
       // Format 3 Tanda Tangan: Kiri (Mengetahui 1), Tengah (Mengetahui 2), Kanan (Wali Kelas)
-      const leftX = 14;
+      const leftX = 25;
       const midX = (pageWidth / 2) - 25;
       const rightX = pageWidth - 65;
       
@@ -1570,7 +1570,11 @@ export default function HomeroomReportView({
 
       // Kanan (Wali Kelas) - Diambil langsung dari Nama Guru di profil
       const rightTeacherName = (profileData?.namaGuruMapel || profileData?.namaGuruWali || '').trim() || '(________________________)';
-      const rightTeacherNIP = (profileData?.nipGuruMapel || '').trim() ? `NIP. ${profileData.nipGuruMapel.trim()}` : ((profileData?.nipGuruWali || '').trim() ? `NIP. ${profileData.nipGuruWali.trim()}` : '');
+      const rightTeacherNIP = profileData?.nipGuruMapel?.trim()
+        ? `NIP. ${profileData.nipGuruMapel.trim()}`
+        : profileData?.nipGuruWali?.trim()
+          ? `NIP. ${profileData.nipGuruWali.trim()}`
+          : '';
 
       doc.text(dateStrNow, rightX, sigY);
       doc.text(`Wali Kelas ${selectedClass || profileData?.waliKelasClass || ''}`, rightX, sigY + 5);
@@ -1589,24 +1593,29 @@ export default function HomeroomReportView({
       const activeLeftRole = leftSig.enabled ? leftSignerRole : (midSig.enabled ? midSignerRole : 'none');
       const rightSigX = pageWidth - 80;
       const rightTeacherName = (profileData?.namaGuruMapel || profileData?.namaGuruWali || '').trim() || '(________________________)';
-      const rightTeacherNIP = (profileData?.nipGuruMapel || '').trim() ? `NIP. ${profileData.nipGuruMapel.trim()}` : ((profileData?.nipGuruWali || '').trim() ? `NIP. ${profileData.nipGuruWali.trim()}` : '');
+      const rightTeacherNIP = profileData?.nipGuruMapel?.trim()
+        ? `NIP. ${profileData.nipGuruMapel.trim()}`
+        : profileData?.nipGuruWali?.trim()
+          ? `NIP. ${profileData.nipGuruWali.trim()}`
+          : '';
 
       if (activeLeft) {
-        doc.text('Mengetahui,', 20, sigY);
-        doc.text(activeLeft.title, 20, sigY + 5);
+        const leftX = 26;
+        doc.text('Mengetahui,', leftX, sigY);
+        doc.text(activeLeft.title, leftX, sigY + 5);
         if (activeLeftRole === 'kepala_sekolah') {
           await drawKepalaSignatureAndStampPdf(doc, {
-            x: 20,
+            x: leftX,
             sigImageY,
             kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
             schoolStampUrl: effectiveOfficialSig.schoolStampUrl
           });
         }
         doc.setFont("helvetica", "bold");
-        doc.text(activeLeft.name, 20, nameY);
+        doc.text(activeLeft.name, leftX, nameY);
         doc.setFont("helvetica", "normal");
         if (activeLeft.nip) {
-          doc.text(activeLeft.nip, 20, nipY);
+          doc.text(activeLeft.nip, leftX, nipY);
         }
       }
       

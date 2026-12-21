@@ -516,7 +516,11 @@ export default function ReportsView({
     if (midSigner.enabled) {
       row7[midCol] = midSigner.nip;
     }
-    const rightExcelNIP = (profileData.nipGuruMapel || '').trim() ? `NIP. ${profileData.nipGuruMapel.trim()}` : ((profileData.nipGuruWali || '').trim() ? `NIP. ${profileData.nipGuruWali.trim()}` : '');
+    const rightExcelNIP = profileData.nipGuruMapel?.trim()
+      ? `NIP. ${profileData.nipGuruMapel.trim()}`
+      : profileData.nipGuruWali?.trim()
+        ? `NIP. ${profileData.nipGuruWali.trim()}`
+        : '';
     row7[rightCol] = rightExcelNIP;
 
     XLSX.utils.sheet_add_aoa(worksheet, [[], [], row1, row2, row3, row4, row5, row6, row7], { origin: -1 });
@@ -1076,7 +1080,11 @@ export default function ReportsView({
         const is3Signers = leftSigner.enabled && midSigner.enabled;
 
         const teacherName = (profileData?.namaGuruMapel || profileData?.namaGuruWali || '').trim() || '(________________________)';
-        const teacherNIP = (profileData?.nipGuruMapel || '').trim() ? `NIP. ${profileData.nipGuruMapel.trim()}` : ((profileData?.nipGuruWali || '').trim() ? `NIP. ${profileData.nipGuruWali.trim()}` : '');
+        const teacherNIP = profileData?.nipGuruMapel?.trim()
+          ? `NIP. ${profileData.nipGuruMapel.trim()}`
+          : profileData?.nipGuruWali?.trim()
+            ? `NIP. ${profileData.nipGuruWali.trim()}`
+            : '';
 
         const activeMapel = (selectedMapelForSign || profileData?.mataPelajaran || '').trim();
         const teacherLabel = profileData?.role === 'Wali Kelas'
@@ -1093,7 +1101,7 @@ export default function ReportsView({
         
         if (is3Signers) {
           // Format 3 Tanda Tangan: Kiri (Mengetahui 1), Tengah (Mengetahui 2), Kanan (Wali Kelas / Guru Mapel)
-          const leftX = 14;
+          const leftX = 25;
           const midX = (pageWidth / 2) - 25;
           const rightX = pageWidth - 65;
 
@@ -1142,18 +1150,19 @@ export default function ReportsView({
           const rightX = pageWidth - 80;
 
           if (activeLeft) {
-            doc.text('Mengetahui,', 20, sigY);
-            doc.text(activeLeft.title, 20, sigY + 5);
+            const leftX = 26;
+            doc.text('Mengetahui,', leftX, sigY);
+            doc.text(activeLeft.title, leftX, sigY + 5);
             if (activeLeftRole === 'kepala_sekolah') {
               await drawKepalaSignatureAndStampPdf(doc, {
-                x: 20,
+                x: leftX,
                 sigImageY,
                 kepalaSignatureUrl: effectiveOfficialSig.kepalaSignatureUrl,
                 schoolStampUrl: effectiveOfficialSig.schoolStampUrl
               });
             }
-            doc.text(activeLeft.name, 20, nameY);
-            if (activeLeft.nip) doc.text(activeLeft.nip, 20, nipY);
+            doc.text(activeLeft.name, leftX, nameY);
+            if (activeLeft.nip) doc.text(activeLeft.nip, leftX, nipY);
           }
 
           doc.text(dateStr, rightX, sigY);

@@ -32,7 +32,8 @@ import {
   drawPegawaiSignaturePdf,
   processSignatureImageFile,
   savePegawaiSignatureToFirestore,
-  ensureTransparentStampPng
+  ensureTransparentStampPng,
+  enhanceSignatureClarity
 } from './signatureUtils';
 
 export interface StudentRecapItem {
@@ -127,6 +128,22 @@ export default function StudentAttendanceRecapView({
       cancelled = true;
     };
   }, [effectiveOfficialSig.schoolStampUrl]);
+
+  const [enhancedKepalaSigUrl, setEnhancedKepalaSigUrl] = useState<string>(effectiveOfficialSig.kepalaSignatureUrl || '');
+  useEffect(() => {
+    let cancelled = false;
+    const raw = effectiveOfficialSig.kepalaSignatureUrl || '';
+    if (!raw) {
+      setEnhancedKepalaSigUrl('');
+      return;
+    }
+    enhanceSignatureClarity(raw).then((clean) => {
+      if (!cancelled) setEnhancedKepalaSigUrl(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveOfficialSig.kepalaSignatureUrl]);
 
   const pegawaiSigUrl = localPegawaiSigUrl;
   const pegawaiSigUploadRef = useRef<HTMLInputElement>(null);
@@ -769,7 +786,7 @@ export default function StudentAttendanceRecapView({
 
     // Left signer
     if (leftSigner.enabled) {
-      const leftX = 14;
+      const leftX = 25;
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSigner.title, leftX, sigY + 5);
       if (leftSignerRole === 'kepala_sekolah') {
@@ -1564,53 +1581,57 @@ export default function StudentAttendanceRecapView({
                 <div className="pt-5 sm:pt-6 flex justify-between items-start text-xs sm:text-sm gap-6">
                   {/* Left Signer */}
                   {leftSigner.enabled ? (
-                    <div className="space-y-1 text-center min-w-[210px]">
-                      <p className="text-black">Mengetahui,</p>
-                      <p className="font-medium text-black">{leftSigner.title}</p>
-                      <div className="h-20 relative flex items-end justify-center my-1">
-                        {leftSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
-                          <img
-                            src={effectiveOfficialSig.kepalaSignatureUrl}
-                            alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
-                          />
-                        )}
+                    <div className={leftSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
+                      <div className="relative inline-block space-y-1">
                         {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                           <img
                             src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                             alt="Stempel Sekolah"
-                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
+                            className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                           />
                         )}
+                        <p className="text-black relative z-10">Mengetahui,</p>
+                        <p className="font-medium text-black relative z-10">{leftSigner.title}</p>
+                        <div className="h-20 relative flex items-end my-1">
+                          {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
+                            <img
+                              src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
+                              alt="Tanda Tangan Kepala Sekolah"
+                              className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                            />
+                          )}
+                        </div>
+                        <p className="font-bold underline text-black relative z-10">{leftSigner.name}</p>
+                        {leftSigner.nip && <p className="text-[11px] text-slate-700 relative z-10">{leftSigner.nip}</p>}
                       </div>
-                      <p className="font-bold underline text-black">{leftSigner.name}</p>
-                      {leftSigner.nip && <p className="text-[11px] text-slate-700">{leftSigner.nip}</p>}
                     </div>
                   ) : null}
 
                   {/* Mid Signer (if enabled) */}
                   {is3Signers ? (
-                    <div className="space-y-1 text-center min-w-[210px]">
-                      <p className="text-black">Mengetahui,</p>
-                      <p className="font-medium text-black">{midSigner.title}</p>
-                      <div className="h-20 relative flex items-end justify-center my-1">
-                        {midSignerRole === 'kepala_sekolah' && effectiveOfficialSig.kepalaSignatureUrl && (
-                          <img
-                            src={effectiveOfficialSig.kepalaSignatureUrl}
-                            alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-[66px] max-w-[150px] object-contain relative left-2.5 translate-y-1 z-10"
-                          />
-                        )}
+                    <div className={midSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
+                      <div className="relative inline-block space-y-1">
                         {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                           <img
                             src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                             alt="Stempel Sekolah"
-                            className="max-h-24 max-w-[90px] object-contain absolute -left-3 top-0 mix-blend-multiply opacity-95 z-20 pointer-events-none"
+                            className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                           />
                         )}
+                        <p className="text-black relative z-10">Mengetahui,</p>
+                        <p className="font-medium text-black relative z-10">{midSigner.title}</p>
+                        <div className="h-20 relative flex items-end my-1">
+                          {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
+                            <img
+                              src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
+                              alt="Tanda Tangan Kepala Sekolah"
+                              className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                            />
+                          )}
+                        </div>
+                        <p className="font-bold underline text-black relative z-10">{midSigner.name}</p>
+                        {midSigner.nip && <p className="text-[11px] text-slate-700 relative z-10">{midSigner.nip}</p>}
                       </div>
-                      <p className="font-bold underline text-black">{midSigner.name}</p>
-                      {midSigner.nip && <p className="text-[11px] text-slate-700">{midSigner.nip}</p>}
                     </div>
                   ) : null}
 
