@@ -73,8 +73,7 @@ import {
   query,
   where,
   Firestore,
-  DocumentData,
-  type QueryDocumentSnapshot
+  DocumentData
 } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword,
@@ -114,6 +113,7 @@ import {
   hasFirestoreBackfillDone,
   markFirestoreBackfillDone,
   querySupabaseCollection,
+  querySupabaseCollectionGlobal,
   saveSupabaseDocumentsBatch,
   deleteSupabaseDocument,
   deleteSupabaseDocumentsBatch,
@@ -1415,10 +1415,24 @@ export default function App() {
       // 3. Save profile display name directly to Supabase (Firebase Auth remains login-only)
       let supaOk = true;
       if (activeAuth.currentUser) {
-        supaOk = await mergeSupabaseDocument(activeAuth.currentUser.uid, 'users', activeAuth.currentUser.uid, {
+        const uid = activeAuth.currentUser.uid;
+        const unameKey = (
+          activeUserCustomData?.username ||
+          (activeAuth.currentUser.email?.endsWith('@kaguci.admin.system.local')
+            ? activeAuth.currentUser.email.split('@')[0]
+            : '')
+        ).toLowerCase().trim();
+        supaOk = await mergeSupabaseDocument(uid, 'users', uid, {
           fullname: trimmed,
-          displayName: trimmed
+          displayName: trimmed,
+          ...(unameKey ? { username: unameKey } : {})
         });
+        if (unameKey) {
+          void mergeSupabaseDocument('admin_global', 'custom_accounts', unameKey, {
+            fullname: trimmed,
+            username: unameKey
+          });
+        }
       }
 
       if (!supaOk) {
@@ -1746,14 +1760,20 @@ export default function App() {
           setAvatarUrl(user.photoURL);
         }
 
-        if (isFirestoreQuotaBlocked()) {
-          setClassListLoaded(true);
-          setIsAuthLoading(false);
-          return;
+        // Load cached avatar by UID if present (useful when active_custom_user is absent)
+        try {
+          const uidAvatar = localStorage.getItem(`kaguci_avatar_${user.uid}`);
+          if (uidAvatar && !avatarUrlRef.current) {
+            setAvatarUrl(uidAvatar);
+          }
+        } catch {
+          // ignore storage error
         }
-        
-        // Fetch central account mapping from Supabase first (no Firestore read when cached/present)
-        const currentCustomUsername = activeUserCustomDataRef.current?.username;
+
+        // Fetch central account mapping from Supabase FIRST (even if Firestore quota is blocked)
+        const currentCustomUsername =
+          activeUserCustomDataRef.current?.username ||
+          (user.email?.endsWith('@kaguci.admin.system.local') ? user.email.split('@')[0] : '');
         if (currentCustomUsername) {
           const unameKey = currentCustomUsername.toLowerCase().trim();
           getSupabaseDocument('admin_global', 'custom_accounts', unameKey).then(centralData => {
@@ -1947,227 +1967,264 @@ export default function App() {
   const [allUsersUsage, setAllUsersUsage] = useState<UserUsage[]>([]);
   const [isLoadingUsage, setIsLoadingUsage] = useState(false);
   const [selectedUserPhoto, setSelectedUserPhoto] = useState<{ fullname: string; username: string; photoURL: string | null } | null>(null);
+  const lastUsersUsageFetchRef = useRef<number>(0);
+
+  const loadAllUsersUsage = useCallback(async (forceRefresh = false) => {
+    const now = Date.now();
+    if (!forceRefresh && lastUsersUsageFetchRef.current > 0 && now - lastUsersUsageFetchRef.current < 3 * 60 * 1000) {
+      return;
+    }
+    setIsLoadingUsage(true);
+    const currentCycle = getWibCycleInfo().cycleKey;
+
+    try {
+      // PRIMARY: Read accounts & user profiles (including Supabase-stored profile photos) from Supabase
+      const [supaCustomRows, supaUserRows, legacyCustomSnap, legacyUsersSnap, legacyDefaultUsersSnap] = await Promise.all([
+        querySupabaseCollection('admin_global', 'custom_accounts').catch(() => [] as Array<{ id: string; [key: string]: unknown }>),
+        querySupabaseCollectionGlobal('users').catch(() => [] as Array<{ userId: string; id: string; [key: string]: unknown }>),
+        !isFirestoreQuotaBlocked() ? getDocs(collection(dbDefault, 'custom_accounts')).catch(() => null) : Promise.resolve(null),
+        !isFirestoreQuotaBlocked() ? getDocs(collection(activeDb, 'users')).catch(() => null) : Promise.resolve(null),
+        !isFirestoreQuotaBlocked() && dbDefault !== activeDb ? getDocs(collection(dbDefault, 'users')).catch(() => null) : Promise.resolve(null)
+      ]);
+
+      // Build photo map from Supabase users FIRST, then fill gaps from legacy Firestore users
+      const userPhotosMap: Record<string, string> = {};
+
+      const extractPhoto = (data: Record<string, unknown>, nested: Record<string, unknown>): string | null => {
+        const candidate = (
+          data.photoURL || data.avatarUrl || data.photo || data.profilePhoto || data.foto || data.poto || data.picture || data.image ||
+          nested.photoURL || nested.avatarUrl || nested.photo || nested.foto || nested.poto
+        );
+        return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : null;
+      };
+
+      const indexPhotoRecord = (docId: string, data: Record<string, unknown>, overwrite: boolean) => {
+        const nested = (data.profileData && typeof data.profileData === 'object' ? data.profileData : {}) as Record<string, unknown>;
+        const photo = extractPhoto(data, nested);
+        if (!photo) return;
+
+        const keys: string[] = [];
+        const addKey = (val: unknown) => {
+          if (typeof val === 'string' && val.trim()) {
+            keys.push(val.toLowerCase().trim());
+          }
+        };
+
+        addKey(docId);
+        addKey(data.userId);
+        addKey(data.uid);
+        addKey(data.username);
+        addKey(nested.username);
+        addKey(data.email);
+        addKey(nested.email);
+        if (typeof data.email === 'string' && data.email.includes('@')) {
+          addKey(data.email.split('@')[0]);
+        }
+
+        const fname = (data.fullname || data.displayName || data.namaGuruMapel || nested.namaGuruMapel || nested.fullname) as string | undefined;
+        if (fname) {
+          const cleaned = fname.toString().toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (cleaned.length > 3) {
+            keys.push(`fname_${cleaned}`);
+          }
+        }
+
+        keys.forEach((k) => {
+          if (overwrite || !userPhotosMap[k]) {
+            userPhotosMap[k] = photo;
+          }
+        });
+      };
+
+      // Legacy Firestore first (lower priority)
+      if (legacyUsersSnap) legacyUsersSnap.docs.forEach((uDoc) => indexPhotoRecord(uDoc.id, uDoc.data(), false));
+      if (legacyDefaultUsersSnap) legacyDefaultUsersSnap.docs.forEach((uDoc) => indexPhotoRecord(uDoc.id, uDoc.data(), false));
+      // Supabase users overwrite (primary source of truth!)
+      supaUserRows.forEach((row) => indexPhotoRecord(row.id || row.userId, row, true));
+      // Also index any photo directly saved on custom_accounts in Supabase
+      supaCustomRows.forEach((row) => indexPhotoRecord(row.id, row, false));
+
+      // Merge account list: Supabase custom_accounts (primary) + legacy Firestore custom_accounts (fallback for missing docs)
+      const mergedAccountsMap = new Map<string, Record<string, unknown>>();
+      if (legacyCustomSnap) {
+        legacyCustomSnap.docs.forEach((d) => {
+          mergedAccountsMap.set(d.id.toLowerCase().trim(), { id: d.id, ...d.data() });
+        });
+      }
+      supaCustomRows.forEach((row) => {
+        const key = row.id.toLowerCase().trim();
+        const prev = mergedAccountsMap.get(key) || {};
+        mergedAccountsMap.set(key, { ...prev, ...row, id: row.id });
+      });
+
+      const resolvePhotoForAccount = (
+        docIdKey: string,
+        usernameKey: string,
+        uidKey: string,
+        emailKey: string,
+        cleanedFullname: string,
+        directPhoto: string | null
+      ): string | null => {
+        const emailPrefix = emailKey && emailKey.includes('@') ? emailKey.split('@')[0] : '';
+        let photoURL: string | null =
+          directPhoto ||
+          userPhotosMap[docIdKey] ||
+          userPhotosMap[usernameKey] ||
+          (uidKey ? userPhotosMap[uidKey] : null) ||
+          (emailKey ? userPhotosMap[emailKey] : null) ||
+          (emailPrefix ? userPhotosMap[emailPrefix] : null) ||
+          (cleanedFullname.length > 3 ? userPhotosMap[`fname_${cleanedFullname}`] : null) ||
+          null;
+
+        if (!photoURL) {
+          const localCached =
+            localStorage.getItem(`kaguci_avatar_${usernameKey}`) ||
+            localStorage.getItem(`kaguci_avatar_${docIdKey}`) ||
+            (uidKey ? localStorage.getItem(`kaguci_avatar_${uidKey}`) : null);
+          if (localCached) photoURL = localCached;
+        }
+
+        const activeUname = activeUserCustomDataRef.current?.username?.toLowerCase().trim() || '';
+        const isCurrentUserRow =
+          (activeUname && (activeUname === usernameKey || activeUname === docIdKey)) ||
+          (currentUser && uidKey && currentUser.uid.toLowerCase().trim() === uidKey);
+        if (isCurrentUserRow && avatarUrlRef.current) {
+          photoURL = avatarUrlRef.current;
+        }
+        return photoURL;
+      };
+
+      const usages: UserUsage[] = Array.from(mergedAccountsMap.values()).map((data) => {
+        const docId = String(data.id || data.username || '');
+        const docIdKey = docId.toLowerCase().trim();
+        const usernameKey = String(data.username || docId).toLowerCase().trim();
+        const uidKey = String(data.uid || '').toLowerCase().trim();
+        const emailKey = String(data.email || '').toLowerCase().trim();
+
+        const userCycle = typeof data.dailyUsageCycle === 'string' ? data.dailyUsageCycle : undefined;
+        const isCurrentCycle = Boolean(userCycle && userCycle === currentCycle);
+        const fullnameStr = String(data.fullname || docId);
+        const cleanedFullname = fullnameStr.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const directPhoto = extractPhoto(data, {});
+
+        return {
+          username: docId,
+          fullname: fullnameStr,
+          reads: isCurrentCycle ? Number(data.dailyUsageReads || 0) : 0,
+          writes: isCurrentCycle ? Number(data.dailyUsageWrites || 0) : 0,
+          date: isCurrentCycle ? String(data.dailyUsageDate || '-') : 'Telah Reset (14:00 WIB)',
+          time: isCurrentCycle ? String(data.dailyUsageTime || '') : '',
+          cycleKey: userCycle,
+          isCurrentCycle,
+          photoURL: resolvePhotoForAccount(docIdKey, usernameKey, uidKey, emailKey, cleanedFullname, directPhoto)
+        };
+      });
+
+      // Add named users from Supabase/legacy users collections that aren't in custom_accounts yet
+      const existingUsernames = new Set(usages.map((u) => u.username.toLowerCase().trim()));
+      const existingFullnames = new Set(usages.map((u) => u.fullname.toLowerCase().trim().replace(/[^a-z0-9]/g, '')));
+
+      const appendExtraUsers = (rows: Array<{ id: string; data: Record<string, unknown> }>) => {
+        rows.forEach(({ id: docId, data: uData }) => {
+          const pData = (uData.profileData && typeof uData.profileData === 'object' ? uData.profileData : {}) as Record<string, unknown>;
+          const fname = (uData.fullname || uData.displayName || uData.namaGuruMapel || pData.namaGuruMapel || pData.fullname) as string | undefined;
+          const uname = (uData.username || pData.username || (typeof uData.email === 'string' && uData.email.includes('@') ? uData.email.split('@')[0] : null)) as string | undefined;
+
+          if (!fname && !uname) return;
+
+          const targetName = String(fname || uname || docId);
+          const normalizedFname = targetName.toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+          const unameKey = uname ? uname.toLowerCase().trim() : '';
+
+          if (existingFullnames.has(normalizedFname) || (unameKey && existingUsernames.has(unameKey))) {
+            // Even if user already exists in usages, backfill photo if missing
+            const existing = usages.find(
+              (u) =>
+                u.fullname.toLowerCase().trim().replace(/[^a-z0-9]/g, '') === normalizedFname ||
+                (unameKey && u.username.toLowerCase().trim() === unameKey)
+            );
+            if (existing && !existing.photoURL) {
+              const candidatePhoto = extractPhoto(uData, pData) || userPhotosMap[docId.toLowerCase().trim()] || null;
+              if (candidatePhoto) existing.photoURL = candidatePhoto;
+            }
+            return;
+          }
+
+          const photo = extractPhoto(uData, pData) || userPhotosMap[docId.toLowerCase().trim()] || null;
+          const uCycle = typeof uData.dailyUsageCycle === 'string' ? uData.dailyUsageCycle : undefined;
+          const isCurrCycle = Boolean(uCycle && uCycle === currentCycle);
+
+          usages.push({
+            username: uname || docId,
+            fullname: targetName,
+            reads: isCurrCycle ? Number(uData.dailyUsageReads || 0) : 0,
+            writes: isCurrCycle ? Number(uData.dailyUsageWrites || 0) : 0,
+            date: isCurrCycle ? String(uData.dailyUsageDate || '-') : 'Telah Reset (14:00 WIB)',
+            time: isCurrCycle ? String(uData.dailyUsageTime || '') : '',
+            cycleKey: uCycle,
+            isCurrentCycle: isCurrCycle,
+            photoURL: photo
+          });
+
+          existingUsernames.add((uname || docId).toLowerCase().trim());
+          existingFullnames.add(normalizedFname);
+        });
+      };
+
+      appendExtraUsers(supaUserRows.map((r) => ({ id: r.id || r.userId, data: r })));
+      if (legacyUsersSnap) appendExtraUsers(legacyUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })));
+      if (legacyDefaultUsersSnap) appendExtraUsers(legacyDefaultUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })));
+
+      // Ensure active logged-in user is ALWAYS present with live avatarUrl
+      if (currentUser) {
+        const activeKey = (activeUserCustomDataRef.current?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
+        const activeUserUsage = usages.find((u) => u.username.toLowerCase().trim() === activeKey);
+        if (!activeUserUsage) {
+          usages.push({
+            username: activeKey,
+            fullname: activeUserCustomDataRef.current?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
+            reads: sessionUsageRef.current?.reads || 0,
+            writes: sessionUsageRef.current?.writes || 0,
+            date: 'Siklus Aktif',
+            time: '',
+            isCurrentCycle: true,
+            photoURL: avatarUrlRef.current || currentUser.photoURL || null
+          });
+        } else if (avatarUrlRef.current) {
+          activeUserUsage.photoURL = avatarUrlRef.current;
+        }
+      }
+
+      // Filter out unwanted/unregistered test accounts as requested
+      const excludedList = ['irwan', 'adelia', 'administrator', 'indri nopiandi', 'muhamad sugih mukti'];
+      const filteredUsages = usages.filter((u) => {
+        const uName = u.username.toLowerCase().trim();
+        const fName = u.fullname.toLowerCase().trim();
+        return !excludedList.some((ex) => uName === ex || uName.includes(ex) || fName === ex || fName.includes(ex));
+      });
+
+      filteredUsages.sort((a, b) => b.reads - a.reads);
+      setAllUsersUsage(filteredUsages);
+      lastUsersUsageFetchRef.current = Date.now();
+    } catch (err) {
+      if (isQuotaError(err)) {
+        markFirestoreQuotaBlocked(true);
+      } else {
+        console.warn('Failed loading users usage from Supabase:', err);
+      }
+    } finally {
+      setIsLoadingUsage(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDb, currentUser?.uid, currentUser?.email, currentUser?.displayName, currentUser?.photoURL]);
 
   // Background mount-time custom_accounts auto-write removed to avoid unnecessary daily write quota consumption.
 
   useEffect(() => {
     if (activeTab === 'profile' && isLoggedIn) {
-      if (isFirestoreQuotaBlocked()) {
-        if (currentUser) {
-          const activeKey = (activeUserCustomDataRef.current?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
-          setAllUsersUsage([{
-            username: activeKey,
-            fullname: activeUserCustomDataRef.current?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
-            reads: sessionUsageRef.current?.reads || 0,
-            writes: sessionUsageRef.current?.writes || 0,
-            date: 'Mode Offline (Kuota Habis)',
-            time: '',
-            isCurrentCycle: true,
-            photoURL: avatarUrlRef.current || currentUser.photoURL || null
-          }]);
-        }
-        setIsLoadingUsage(false);
-        return;
-      }
-
-      setIsLoadingUsage(true);
-      const currentCycle = getWibCycleInfo().cycleKey;
-      
-      Promise.all([
-        getDocs(collection(dbDefault, 'custom_accounts')),
-        getDocs(collection(activeDb, 'users')).catch(() => null),
-        dbDefault !== activeDb ? getDocs(collection(dbDefault, 'users')).catch(() => null) : Promise.resolve(null)
-      ])
-        .then(([customSnap, activeUsersSnap, defaultUsersSnap]) => {
-          const totalCount = (customSnap.size || 1) + (activeUsersSnap ? activeUsersSnap.size : 0);
-          trackOp('read', totalCount);
-          
-          // Photo map indexed strictly by specific unique keys (docId, username, UID, email)
-          const userPhotosMap: Record<string, string> = {};
-
-          const recordUserDoc = (uDoc: QueryDocumentSnapshot<DocumentData, DocumentData>) => {
-            const data = uDoc.data();
-            const profileData = (data.profileData || {}) as Record<string, unknown>;
-            
-            const photo = (data.photoURL || data.avatarUrl || data.photo || data.profilePhoto || data.foto || data.poto || data.picture || data.image ||
-                           profileData.photoURL || profileData.avatarUrl || profileData.photo || profileData.foto || profileData.poto) as string | undefined;
-            if (!photo || typeof photo !== 'string' || !photo.trim()) return;
-
-            const uname = (data.username || profileData.username) as string | undefined;
-            const uemail = (data.email || profileData.email) as string | undefined;
-            const uidVal = (data.uid || uDoc.id) as string | undefined;
-            const fname = (data.namaGuruMapel || profileData.namaGuruMapel || data.fullname || profileData.fullname) as string | undefined;
-
-            if (uDoc.id) {
-              userPhotosMap[uDoc.id.toString().toLowerCase().trim()] = photo;
-            }
-            if (uname) {
-              userPhotosMap[uname.toString().toLowerCase().trim()] = photo;
-            }
-            if (uemail) {
-              userPhotosMap[uemail.toString().toLowerCase().trim()] = photo;
-            }
-            if (uidVal) {
-              userPhotosMap[uidVal.toString().toLowerCase().trim()] = photo;
-            }
-            if (fname) {
-              const cleaned = fname.toString().toLowerCase().replace(/[^a-z0-9]/g, '');
-              if (cleaned.length > 3) {
-                userPhotosMap[`fname_${cleaned}`] = photo;
-              }
-            }
-          };
-
-          if (activeUsersSnap) activeUsersSnap.docs.forEach(recordUserDoc);
-          if (defaultUsersSnap) defaultUsersSnap.docs.forEach(recordUserDoc);
-
-          // Build usage items for genuine custom_accounts documents
-          const usages: UserUsage[] = customSnap.docs.map(doc => {
-            const data = doc.data();
-            const docIdKey = doc.id.toLowerCase().trim();
-            const usernameKey = (data.username || doc.id).toString().toLowerCase().trim();
-            const uidKey = (data.uid || '').toString().toLowerCase().trim();
-            const emailKey = (data.email || '').toString().toLowerCase().trim();
-
-            const userCycle = data.dailyUsageCycle;
-            const isCurrentCycle = Boolean(userCycle && userCycle === currentCycle);
-            
-            const cleanedFullname = (data.fullname || doc.id).toString().toLowerCase().replace(/[^a-z0-9]/g, '');
-
-            // Photo lookup order: custom_accounts photo -> users map (docId/username/UID/email/normalized name) -> localStorage -> active session avatarUrl
-            let photoURL: string | null = data.photoURL || 
-                                          data.avatarUrl || 
-                                          data.photo || 
-                                          userPhotosMap[docIdKey] || 
-                                          userPhotosMap[usernameKey] || 
-                                          (uidKey ? userPhotosMap[uidKey] : null) || 
-                                          (emailKey ? userPhotosMap[emailKey] : null) || 
-                                          (cleanedFullname.length > 3 ? userPhotosMap[`fname_${cleanedFullname}`] : null) ||
-                                          null;
-
-            if (!photoURL) {
-              const localCached = localStorage.getItem(`kaguci_avatar_${usernameKey}`) ||
-                                  localStorage.getItem(`kaguci_avatar_${docIdKey}`) ||
-                                  (uidKey ? localStorage.getItem(`kaguci_avatar_${uidKey}`) : null);
-              if (localCached) {
-                photoURL = localCached;
-              }
-            }
-
-            if (activeUserCustomData?.username && (
-              activeUserCustomData.username.toLowerCase().trim() === usernameKey ||
-              activeUserCustomData.username.toLowerCase().trim() === docIdKey
-            ) && avatarUrl) {
-              photoURL = avatarUrl;
-            }
-
-            return {
-              username: doc.id,
-              fullname: data.fullname || doc.id,
-              reads: isCurrentCycle ? (data.dailyUsageReads || 0) : 0,
-              writes: isCurrentCycle ? (data.dailyUsageWrites || 0) : 0,
-              date: isCurrentCycle ? (data.dailyUsageDate || '-') : 'Telah Reset (14:00 WIB)',
-              time: isCurrentCycle ? (data.dailyUsageTime || '') : '',
-              cycleKey: userCycle,
-              isCurrentCycle,
-              photoURL: photoURL || null
-            };
-          });
-
-          // Check if there are valid named users in users collections who are not in custom_accounts yet
-          const existingUsernames = new Set(usages.map(u => u.username.toLowerCase().trim()));
-          const existingFullnames = new Set(usages.map(u => u.fullname.toLowerCase().trim().replace(/[^a-z0-9]/g, '')));
-
-          const processExtraUserSnap = (snap: { docs: Array<{ id: string; data: () => Record<string, unknown> }> } | null) => {
-            if (!snap || !snap.docs) return;
-            snap.docs.forEach((uDoc) => {
-              const uData = (typeof uDoc.data === 'function' ? uDoc.data() : uDoc) as Record<string, unknown>;
-              const pData = (uData.profileData || {}) as Record<string, unknown>;
-              const fname = (uData.namaGuruMapel || pData.namaGuruMapel || uData.fullname || pData.fullname || uData.displayName) as string | undefined;
-              const uname = (uData.username || pData.username || (uData.email && typeof uData.email === 'string' ? uData.email.split('@')[0] : null)) as string | undefined;
-
-              if (!fname && !uname) return; // Skip raw documents without any human name or username
-
-              const targetName = fname || uname || uDoc.id;
-              const normalizedFname = targetName.toString().toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-
-              // Skip if already present in usages
-              if (existingFullnames.has(normalizedFname) || (uname && existingUsernames.has(uname.toLowerCase().trim()))) {
-                return;
-              }
-
-              const photo = (uData.photoURL || uData.avatarUrl || uData.photo || uData.profilePhoto || uData.foto || uData.poto ||
-                             pData.photoURL || pData.avatarUrl || pData.photo || pData.foto || pData.poto) as string | undefined;
-
-              const uCycle = uData.dailyUsageCycle as string | undefined;
-              const isCurrCycle = Boolean(uCycle && uCycle === currentCycle);
-
-              usages.push({
-                username: uname || uDoc.id,
-                fullname: targetName,
-                reads: isCurrCycle ? ((uData.dailyUsageReads as number) || 0) : 0,
-                writes: isCurrCycle ? ((uData.dailyUsageWrites as number) || 0) : 0,
-                date: isCurrCycle ? ((uData.dailyUsageDate as string) || '-') : 'Telah Reset (14:00 WIB)',
-                time: isCurrCycle ? ((uData.dailyUsageTime as string) || '') : '',
-                cycleKey: uCycle,
-                isCurrentCycle: isCurrCycle,
-                photoURL: (photo && typeof photo === 'string' && photo.trim() ? photo : null) || userPhotosMap[uDoc.id.toLowerCase().trim()] || null
-              });
-
-              existingUsernames.add((uname || uDoc.id).toLowerCase().trim());
-              existingFullnames.add(normalizedFname);
-            });
-          };
-
-          processExtraUserSnap(activeUsersSnap);
-          processExtraUserSnap(defaultUsersSnap);
-
-          // Ensure current active logged-in user is ALWAYS present in the usage list
-          if (currentUser) {
-            const activeKey = (activeUserCustomData?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
-            const exists = usages.some(u => u.username.toLowerCase().trim() === activeKey);
-            if (!exists) {
-              usages.push({
-                username: activeKey,
-                fullname: activeUserCustomData?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
-                reads: sessionUsageRef.current?.reads || 0,
-                writes: sessionUsageRef.current?.writes || 0,
-                date: 'Siklus Aktif',
-                time: '',
-                isCurrentCycle: true,
-                photoURL: avatarUrl || currentUser.photoURL || null
-              });
-            } else {
-              // Update photo for active user in usages if state avatarUrl is present
-              const activeUserUsage = usages.find(u => u.username.toLowerCase().trim() === activeKey);
-              if (activeUserUsage && avatarUrl) {
-                activeUserUsage.photoURL = avatarUrl;
-              }
-            }
-          }
-
-          // Filter out unwanted/unregistered test accounts as requested
-          const excludedList = ['irwan', 'adelia', 'administrator', 'indri nopiandi', 'muhamad sugih mukti'];
-          const filteredUsages = usages.filter(u => {
-            const uName = u.username.toLowerCase().trim();
-            const fName = u.fullname.toLowerCase().trim();
-            return !excludedList.some(ex => uName === ex || uName.includes(ex) || fName === ex || fName.includes(ex));
-          });
-
-          filteredUsages.sort((a, b) => b.reads - a.reads);
-          setAllUsersUsage(filteredUsages);
-        })
-        .catch(err => {
-          if (isQuotaError(err)) {
-            markFirestoreQuotaBlocked(true);
-          } else {
-            console.warn("Failed caching usage", err);
-          }
-        })
-        .finally(() => setIsLoadingUsage(false));
+      void loadAllUsersUsage(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, isLoggedIn, cycleInfo.cycleKey, activeDb, currentUser?.uid]);
+  }, [activeTab, isLoggedIn, cycleInfo.cycleKey, loadAllUsersUsage]);
 
   // Monitor account deletion via lightweight Supabase check on login (zero Firestore onSnapshot listeners!)
   useEffect(() => {
@@ -4360,13 +4417,76 @@ export default function App() {
 
               <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = '';
                   const currentUser = activeAuth.currentUser;
                   if (file && currentUser) {
                     setIsUploadingPhoto(true);
+                    const saveAvatarToSupabase = async (photoDataUrl: string) => {
+                      const unameKey = (
+                        activeUserCustomData?.username ||
+                        (currentUser.email?.endsWith('@kaguci.admin.system.local')
+                          ? currentUser.email.split('@')[0]
+                          : currentUser.email?.split('@')[0] || '')
+                      ).toLowerCase().trim();
+                      const displayFullname =
+                        activeUserCustomData?.fullname ||
+                        profileData.namaGuruMapel ||
+                        currentUser.displayName ||
+                        '';
+
+                      // Cache locally by UID and username for instant reload
+                      safeSetLocalStorage(`kaguci_avatar_${currentUser.uid}`, photoDataUrl);
+                      if (unameKey) {
+                        safeSetLocalStorage(`kaguci_avatar_${unameKey}`, photoDataUrl);
+                      }
+
+                      // Update visible user list immediately in memory
+                      setAllUsersUsage((prev) =>
+                        prev.map((u) => {
+                          const uk = u.username.toLowerCase().trim();
+                          if (unameKey && uk === unameKey) {
+                            return { ...u, photoURL: photoDataUrl };
+                          }
+                          return u;
+                        })
+                      );
+
+                      // Save strictly to Supabase: users/{uid} (with identity keys for matching) + admin_global/custom_accounts/{unameKey}
+                      const userPayload: Record<string, unknown> = {
+                        photoURL: photoDataUrl,
+                        uid: currentUser.uid,
+                        email: currentUser.email || '',
+                        ...(unameKey ? { username: unameKey } : {}),
+                        ...(displayFullname ? { fullname: displayFullname, namaGuruMapel: displayFullname } : {})
+                      };
+
+                      const tasks: Promise<boolean>[] = [
+                        mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, userPayload)
+                      ];
+                      if (unameKey && activeUserCustomData?.username) {
+                        tasks.push(
+                          mergeSupabaseDocument('admin_global', 'custom_accounts', unameKey, {
+                            photoURL: photoDataUrl,
+                            uid: currentUser.uid,
+                            username: unameKey,
+                            ...(displayFullname ? { fullname: displayFullname } : {})
+                          })
+                        );
+                      }
+
+                      const results = await Promise.all(tasks);
+                      if (results[0]) {
+                        lastUsersUsageFetchRef.current = 0; // force refresh on next list view
+                        showToast('Foto Profil berhasil disimpan ke Supabase', 'success');
+                      } else {
+                        showToast('Foto profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
+                      }
+                    };
+
                     const reader = new FileReader();
                     reader.onload = (event) => {
                        const rawBase64 = event.target?.result as string;
-                       // Optmistic preview
+                       // Optimistic preview
                        setAvatarUrl(rawBase64);
                        
                        const img = new Image();
@@ -4384,24 +4504,13 @@ export default function App() {
                              ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
                              
                              const compressedBase64 = canvas.toDataURL('image/jpeg', 0.72);
-                             
-                             // Update local state and cache immediately
                              setAvatarUrl(compressedBase64);
                              setIsUploadingPhoto(false);
-
-                             mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { photoURL: compressedBase64 })
-                               .then((ok) => {
-                                 if (ok) showToast('Foto Profil berhasil disimpan ke Supabase', 'success');
-                                 else showToast('Foto profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
-                               });
+                             void saveAvatarToSupabase(compressedBase64);
                            } else {
                              setAvatarUrl(rawBase64);
                              setIsUploadingPhoto(false);
-                             mergeSupabaseDocument(currentUser.uid, 'users', currentUser.uid, { photoURL: rawBase64 })
-                               .then((ok) => {
-                                 if (ok) showToast('Foto Profil berhasil disimpan ke Supabase', 'success');
-                                 else showToast('Foto profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase.', 'info');
-                               });
+                             void saveAvatarToSupabase(rawBase64);
                            }
                          } catch (err) {
                            console.error('Error compressing image:', err);
@@ -5075,9 +5184,21 @@ export default function App() {
                       <h3 className="text-lg font-black text-slate-800">Rekapitulasi Penggunaan Limit Harian Semua Akun</h3>
                       <p className="text-xs text-slate-500 font-medium">Statistik pemakaian limit per user dalam siklus harian berjalan (Reset setiap 14.00 WIB).</p>
                     </div>
-                    <span className="self-start sm:self-auto text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200/70 px-2.5 py-1 rounded-lg">
-                      Siklus: 14:00 WIB
-                    </span>
+                    <div className="flex items-center gap-2 self-start sm:self-auto">
+                      <button
+                        type="button"
+                        onClick={() => void loadAllUsersUsage(true)}
+                        disabled={isLoadingUsage}
+                        className="inline-flex items-center gap-1.5 text-[10px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 px-2.5 py-1 rounded-lg transition-all cursor-pointer disabled:opacity-60"
+                        title="Muat ulang daftar & foto profil dari Supabase"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingUsage ? 'animate-spin' : ''}`} />
+                        <span>Muat Ulang</span>
+                      </button>
+                      <span className="text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200/70 px-2.5 py-1 rounded-lg">
+                        Siklus: 14:00 WIB
+                      </span>
+                    </div>
                   </div>
 
                   <div className="bg-white rounded-2xl border-2 border-slate-400 shadow-sm overflow-hidden">

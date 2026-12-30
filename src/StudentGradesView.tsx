@@ -23,7 +23,11 @@ import {
   AlertCircle,
   FileSpreadsheet,
   Upload,
-  Lock
+  Lock,
+  MessageCircle,
+  Copy,
+  Check,
+  Send
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
@@ -320,6 +324,13 @@ export default function StudentGradesView({
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
   const [printOrientationOption, setPrintOrientationOption] = useState<'auto' | 'portrait' | 'landscape'>('auto');
   const [printTargetSubTab, setPrintTargetSubTab] = useState<'preview' | 'input'>('preview');
+
+  // WhatsApp Incomplete Tasks Notification Modal state
+  const [isWaModalOpen, setIsWaModalOpen] = useState<boolean>(false);
+  const [waScope, setWaScope] = useState<'selected' | 'all'>('all');
+  const [waSourceTab, setWaSourceTab] = useState<'input' | 'preview'>('input');
+  const [waCustomMessage, setWaCustomMessage] = useState<string>('');
+  const [waCopied, setWaCopied] = useState<boolean>(false);
 
   // Helper: Retrieve details for a given signer role
   const getSignerDetails = (role: SignerRoleType) => {
@@ -1395,6 +1406,173 @@ export default function StudentGradesView({
     if (excelPreviewFilter === 'incomplete') return incompleteStudentsPreview;
     return studentsInPreviewClass;
   }, [excelPreviewFilter, studentsInPreviewClass, completeStudentsPreview, incompleteStudentsPreview]);
+
+  // Compute incomplete students list for WhatsApp notification (supports live scoresInput on Input tab)
+  const computeWaIncompleteData = (scope: 'selected' | 'all', sourceTab: 'input' | 'preview') => {
+    const className = sourceTab === 'input' ? selectedClassInput : selectedClassPreview;
+    const baseStudents =
+      sourceTab === 'input'
+        ? studentsInInputClass
+        : students.filter((s) => s.class === selectedClassPreview).slice().sort(compareStudentsByClass);
+    const classAssignments =
+      sourceTab === 'input'
+        ? currentClassAssignmentsInput
+        : classAssignmentsPreview;
+
+    const isScoreMissing = (rawVal: unknown): boolean => {
+      const strVal = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
+      const numVal = Number(strVal);
+      return strVal === '' || strVal === '-' || isNaN(numVal) || numVal <= 0;
+    };
+
+    const getEffectiveScore = (assign: StudentAssignment, studentId: string): unknown => {
+      if (sourceTab === 'input' && assign.id === selectedAssignmentId && scoresInput[studentId] !== undefined) {
+        return scoresInput[studentId];
+      }
+      return assign.scores?.[studentId];
+    };
+
+    const singleAssign =
+      sourceTab === 'input'
+        ? selectedAssignmentObj
+        : assignmentFilterPreview !== 'all'
+        ? classAssignments.find((a) => a.id === assignmentFilterPreview)
+        : classAssignments[0];
+
+    let targetAssignments: StudentAssignment[] = [];
+    if (scope === 'selected' && singleAssign) {
+      targetAssignments = [singleAssign];
+    } else {
+      const activeOnes = classAssignments.filter((assign) => {
+        const upperTitle = assign.title.trim().toUpperCase();
+        if (upperTitle !== 'PTS' && upperTitle !== 'ASAS') return true;
+        return baseStudents.some((st) => !isScoreMissing(getEffectiveScore(assign, st.id)));
+      });
+      targetAssignments = activeOnes.length > 0 ? activeOnes : classAssignments;
+    }
+
+    const incompleteItems: Array<{ student: Student; missingTitles: string[] }> = [];
+    baseStudents.forEach((student) => {
+      if (targetAssignments.length === 0) return;
+      const missingTitles: string[] = [];
+      targetAssignments.forEach((assign) => {
+        if (isScoreMissing(getEffectiveScore(assign, student.id))) {
+          missingTitles.push(assign.title);
+        }
+      });
+      if (missingTitles.length > 0) {
+        incompleteItems.push({ student, missingTitles });
+      }
+    });
+
+    return {
+      className,
+      singleAssign,
+      targetAssignments,
+      incompleteItems,
+      totalStudents: baseStudents.length
+    };
+  };
+
+  const buildWaFormalMessage = (scope: 'selected' | 'all', sourceTab: 'input' | 'preview'): string => {
+    const { className, singleAssign, targetAssignments, incompleteItems } = computeWaIncompleteData(scope, sourceTab);
+    const { teacherName, teacherTitle } = getTeacherSignerInfo();
+    const mapelLabel = (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
+    const todayFormatted = format(new Date(), 'EEEE, dd MMMM yyyy', { locale: id });
+
+    const scopeLabel =
+      scope === 'selected' && singleAssign
+        ? `${singleAssign.title}${singleAssign.date ? ` (${singleAssign.date})` : ''}`
+        : `Semua Tugas / Penilaian (${targetAssignments.length} tugas)`;
+
+    const lines: string[] = [
+      'Bismillah',
+      "Assalamu'alaikum Warahmatullahi Wabarakatuh.",
+      '',
+      'Yth. Bapak/Ibu Orang Tua/Wali Siswa serta Ananda sekalian,',
+      'Dengan hormat, bersama ini kami sampaikan informasi rekapitulasi siswa yang *belum melengkapi tugas/penilaian* sebagai berikut:',
+      '',
+      `*Kelas:* ${className || '-'}`
+    ];
+
+    if (mapelLabel) {
+      lines.push(`*Mata Pelajaran:* ${mapelLabel}`);
+    }
+    lines.push(`*Cakupan Tugas:* ${scopeLabel}`);
+    lines.push(`*Tanggal Informasi:* ${todayFormatted}`);
+    lines.push('');
+
+    if (targetAssignments.length === 0) {
+      lines.push('_Belum ada tugas yang dibuat untuk kelas ini._');
+    } else if (incompleteItems.length === 0) {
+      lines.push('_Alhamdulillah, seluruh siswa pada kelas ini telah melengkapi tugas/penilaian._');
+    } else {
+      lines.push(`*Daftar Siswa Belum Lengkap (${incompleteItems.length} siswa):*`);
+      incompleteItems.forEach((item, idx) => {
+        if (scope === 'selected') {
+          lines.push(`${idx + 1}. ${item.student.name}`);
+        } else {
+          lines.push(`${idx + 1}. ${item.student.name} — (${item.missingTitles.join(', ')})`);
+        }
+      });
+    }
+
+    lines.push('');
+    lines.push('Mohon kiranya Ananda yang tercantum di atas dapat segera melengkapi dan mengumpulkan tugas/penilaian tersebut. Atas perhatian, kerja sama, dan dukungan Bapak/Ibu sekalian, kami ucapkan terima kasih.');
+    lines.push('');
+    lines.push("Wassalamu'alaikum Warahmatullahi Wabarakatuh.");
+
+    const cleanTeacherName = teacherName && !teacherName.startsWith('(') ? teacherName : '';
+    if (cleanTeacherName || teacherTitle) {
+      lines.push('');
+      lines.push('Hormat kami,');
+      if (cleanTeacherName) lines.push(cleanTeacherName);
+      if (teacherTitle) lines.push(teacherTitle);
+    }
+
+    return lines.join('\n');
+  };
+
+  const handleOpenWaModal = (sourceTab: 'input' | 'preview') => {
+    const className = sourceTab === 'input' ? selectedClassInput : selectedClassPreview;
+    if (!className) {
+      showToast?.('Mohon pilih kelas terlebih dahulu.', 'error');
+      return;
+    }
+    const hasSelected =
+      sourceTab === 'input'
+        ? Boolean(selectedAssignmentObj)
+        : assignmentFilterPreview !== 'all';
+    const defaultScope: 'selected' | 'all' = hasSelected ? 'selected' : 'all';
+    setWaSourceTab(sourceTab);
+    setWaScope(defaultScope);
+    setWaCustomMessage(buildWaFormalMessage(defaultScope, sourceTab));
+    setWaCopied(false);
+    setIsWaModalOpen(true);
+  };
+
+  const handleChangeWaScope = (nextScope: 'selected' | 'all') => {
+    setWaScope(nextScope);
+    setWaCustomMessage(buildWaFormalMessage(nextScope, waSourceTab));
+    setWaCopied(false);
+  };
+
+  const handleCopyWaMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(waCustomMessage);
+      setWaCopied(true);
+      showToast?.('Pesan WhatsApp berhasil disalin.', 'success');
+      setTimeout(() => setWaCopied(false), 2500);
+    } catch {
+      showToast?.('Tidak dapat menyalin otomatis. Silakan blok dan salin teks secara manual.', 'info');
+    }
+  };
+
+  const waModalSummary = useMemo(() => {
+    if (!isWaModalOpen) return null;
+    return computeWaIncompleteData(waScope, waSourceTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isWaModalOpen, waScope, waSourceTab, students, assignments, scoresInput, selectedClassInput, selectedClassPreview, selectedAssignmentId, assignmentFilterPreview]);
 
   // Helper: Calculate attendance percentage (rounded integer, no '%' symbol, no decimals)
   const getStudentAttendanceScore = (studentId: string, className: string): number => {
@@ -2695,6 +2873,18 @@ export default function StudentGradesView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {/* WhatsApp Incomplete Tasks Button */}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWaModal('input')}
+                    disabled={studentsInInputClass.length === 0 || currentClassAssignmentsInput.length === 0}
+                    className="px-4 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
+                    title="Kirim informasi WhatsApp siswa yang tugasnya belum lengkap"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Info WA Belum Lengkap</span>
+                  </button>
+
                   {/* Import Excel Grades Button */}
                   <label className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md active:scale-95" title="Impor Nilai dari File Excel dengan format: Nama Lengkap Siswa, NIS, Nilai">
                     <Download className="w-4 h-4 text-white rotate-180" />
@@ -2877,6 +3067,18 @@ export default function StudentGradesView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                  {/* WhatsApp Incomplete Tasks Button */}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWaModal('preview')}
+                    disabled={studentsInPreviewClass.length === 0 || classAssignmentsPreview.length === 0}
+                    className="flex-1 md:flex-none px-4 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
+                    title="Kirim informasi WhatsApp siswa yang tugasnya belum lengkap"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Info WA</span>
+                  </button>
+
                   {/* Export Excel Button (opens Preview Modal first) */}
                   <button
                     type="button"
@@ -4300,6 +4502,142 @@ export default function StudentGradesView({
                     </span>
                   </button>
                 </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* WhatsApp Formal Notification Modal (Siswa Belum Lengkap Tugas) */}
+      <AnimatePresence>
+        {isWaModalOpen && (
+          <div
+            className="fixed inset-0 z-[999] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto"
+            onClick={() => setIsWaModalOpen(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.18 }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-3xl p-5 sm:p-7 max-w-2xl w-full shadow-2xl border-2 border-slate-300 space-y-5 max-h-[92vh] flex flex-col"
+            >
+              {/* Header */}
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-[#25D366]/15 text-[#128C7E] flex items-center justify-center shrink-0">
+                    <MessageCircle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base sm:text-lg font-black text-slate-800">
+                      Informasi WhatsApp — Tugas Belum Lengkap
+                    </h3>
+                    <p className="text-xs text-slate-500 font-medium">
+                      Kelas {waModalSummary?.className || '-'} · Format formal diawali Bismillah (dapat diedit sebelum dikirim).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsWaModalOpen(false)}
+                  className="p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer shrink-0"
+                  title="Tutup"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Scope Selector & Summary */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+                <div className="inline-flex bg-slate-100 p-1 rounded-xl gap-1">
+                  {Boolean(waModalSummary?.singleAssign) && (
+                    <button
+                      type="button"
+                      onClick={() => handleChangeWaScope('selected')}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                        waScope === 'selected'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Tugas Dipilih Saja
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleChangeWaScope('all')}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                      waScope === 'all'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Semua Tugas Kelas
+                  </button>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold self-start sm:self-auto ${
+                    (waModalSummary?.incompleteItems.length || 0) > 0
+                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  }`}
+                >
+                  {(waModalSummary?.incompleteItems.length || 0) > 0 ? (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      <span>{waModalSummary?.incompleteItems.length} siswa belum lengkap</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Semua siswa lengkap</span>
+                    </>
+                  )}
+                </span>
+              </div>
+
+              {/* Editable Message Preview */}
+              <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
+                <label className="text-xs font-extrabold text-slate-700">
+                  Preview Pesan WhatsApp
+                </label>
+                <textarea
+                  value={waCustomMessage}
+                  onChange={(e) => setWaCustomMessage(e.target.value)}
+                  rows={12}
+                  className="w-full flex-1 min-h-[220px] p-4 bg-slate-50 border-2 border-slate-200 rounded-2xl text-xs sm:text-sm font-medium text-slate-800 leading-relaxed focus:outline-none focus:border-[#25D366] focus:ring-2 focus:ring-[#25D366]/20 resize-y"
+                />
+              </div>
+
+              {/* Footer Actions */}
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2 border-t border-slate-200 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsWaModalOpen(false)}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all cursor-pointer"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyWaMessage()}
+                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                >
+                  {waCopied ? <Check className="w-4 h-4 text-[#8dc63f]" /> : <Copy className="w-4 h-4" />}
+                  <span>{waCopied ? 'Tersalin!' : 'Salin Pesan'}</span>
+                </button>
+                <a
+                  href={`https://wa.me/?text=${encodeURIComponent(waCustomMessage)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => showToast?.('Membuka WhatsApp dengan pesan yang telah disiapkan...', 'info')}
+                  className="px-5 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md shadow-[#25D366]/30 flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>Kirim ke WhatsApp</span>
+                </a>
               </div>
             </motion.div>
           </div>
