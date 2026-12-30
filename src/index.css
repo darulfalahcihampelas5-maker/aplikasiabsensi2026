@@ -11,6 +11,33 @@
   }
 }
 
+/* Menyembunyikan badge / drawer Powered by Netlify */
+a[href*="netlify.com"],
+a[href*="netlify.app"][target="_blank"],
+.netlify-badge,
+#netlify-badge,
+#__netlify-drawer,
+netlify-drawer,
+netlify-badge,
+[id*="netlify-badge"],
+[id*="netlify-drawer"],
+[class*="netlify-badge"],
+[class*="netlify-identity"],
+[class*="netlify-drawer"],
+[data-netlify-badge],
+iframe[src*="netlify.com"],
+iframe[src*="app.netlify.com"] {
+  display: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  max-width: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+}
+
 @media print {
   @page {
     size: A4 portrait;

@@ -33,10 +33,109 @@
         overflow: hidden;
         overscroll-behavior-y: contain;
       }
+
+      /* Menyembunyikan badge Powered by Netlify */
+      a[href*="netlify.com"],
+      a[href*="netlify.app"][target="_blank"],
+      .netlify-badge,
+      #netlify-badge,
+      #__netlify-drawer,
+      netlify-drawer,
+      netlify-badge,
+      [id*="netlify-badge"],
+      [id*="netlify-drawer"],
+      [class*="netlify-badge"],
+      [class*="netlify-identity"],
+      [class*="netlify-drawer"],
+      [data-netlify-badge],
+      iframe[src*="netlify.com"],
+      iframe[src*="app.netlify.com"] {
+        display: none !important;
+        visibility: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+        width: 0 !important;
+        height: 0 !important;
+        overflow: hidden !important;
+      }
     </style>
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      (function () {
+        var NETLIFY_SELECTOR = [
+          'a[href*="netlify.com"]',
+          '.netlify-badge',
+          '#netlify-badge',
+          '#__netlify-drawer',
+          'netlify-drawer',
+          'netlify-badge',
+          '[id*="netlify-badge"]',
+          '[id*="netlify-drawer"]',
+          '[class*="netlify-badge"]',
+          '[class*="netlify-identity"]',
+          '[class*="netlify-drawer"]',
+          '[data-netlify-badge]',
+          'iframe[src*="netlify.com"]',
+          'iframe[src*="app.netlify.com"]'
+        ].join(',');
+
+        function hideNode(el) {
+          if (!el || el.id === 'root' || (el.closest && el.closest('#root'))) return;
+          el.style.setProperty('display', 'none', 'important');
+          el.style.setProperty('visibility', 'hidden', 'important');
+          el.style.setProperty('opacity', '0', 'important');
+          el.style.setProperty('pointer-events', 'none', 'important');
+          if (el.parentNode) {
+            el.parentNode.removeChild(el);
+          }
+        }
+
+        function isNetlifyInjectedElement(el) {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.id === 'root' || (el.closest && el.closest('#root'))) return false;
+          var tag = (el.tagName || '').toLowerCase();
+          if (tag === 'script' || tag === 'style' || tag === 'link' || tag === 'meta') return false;
+          if (tag.indexOf('netlify') !== -1) return true;
+          var attrText = [
+            el.id || '',
+            typeof el.className === 'string' ? el.className : '',
+            el.getAttribute('href') || '',
+            el.getAttribute('src') || '',
+            el.getAttribute('aria-label') || '',
+            el.getAttribute('title') || ''
+          ].join(' ').toLowerCase();
+          if (attrText.indexOf('netlify') !== -1) return true;
+          var txt = (el.textContent || '').trim().toLowerCase();
+          if (txt && txt.length <= 80 && txt.indexOf('powered by netlify') !== -1) return true;
+          return false;
+        }
+
+        function cleanNetlifyBadges() {
+          try {
+            document.querySelectorAll(NETLIFY_SELECTOR).forEach(hideNode);
+            if (document.body) {
+              Array.prototype.slice.call(document.body.children).forEach(function (child) {
+                if (isNetlifyInjectedElement(child)) {
+                  hideNode(child);
+                }
+              });
+            }
+          } catch (_) {
+            // ignore DOM cleanup errors
+          }
+        }
+
+        cleanNetlifyBadges();
+        if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+          var observer = new MutationObserver(cleanNetlifyBadges);
+          observer.observe(document.documentElement, { childList: true, subtree: true });
+        }
+        window.addEventListener('DOMContentLoaded', cleanNetlifyBadges);
+        window.addEventListener('load', cleanNetlifyBadges);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
