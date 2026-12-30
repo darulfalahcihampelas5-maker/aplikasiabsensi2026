@@ -825,18 +825,17 @@ export const drawKepalaSignatureAndStampPdf = async (
     schoolStampUrl,
     maxSigWidth = 48,
     maxSigHeight = 20,
-    stampWidth = 29,
-    stampMaxHeight = 29
+    stampWidth = 26,
+    stampMaxHeight = 26
   } = opts;
 
-  // Hitung posisi stempel agar sejajar referensi:
-  // - Bagian kiri stempel menjorok ~76% lebarnya ke kiri kolom teks
-  // - Bagian kanan stempel menimpa ~24% awal teks ("Kep"/"Saepul")
-  // - Bagian atas stempel sejajar baris "Mengetahui," dan bawahnya mendekati baris nama
-  const stampX = Math.max(2, x - stampWidth * 0.76);
-  const stampTopY = sigImageY - 10;
+  // Pusat vertikal bersama agar stempel & tanda tangan Kepala Sekolah simetris dan sejajar.
+  // Horizontal: tepat 50% stempel keluar di sebelah kiri, 50% masuk ke dalam tanda tangan Kepala Sekolah.
+  const sigCenterY = sigImageY + maxSigHeight / 2;
+  const stampX = Math.max(2, x - stampWidth * 0.5);
 
-  // 1. Layer Bawah: Tanda Tangan Kepala Sekolah (dipertegas & dimulai dari dalam kanan stempel, memanjang melewati nama)
+  // 1. Layer Bawah: Tanda Tangan Kepala Sekolah (mulai tepat di garis tengah 50% stempel)
+  let resolvedSigCenterY = sigCenterY;
   if (kepalaSignatureUrl) {
     try {
       const cleanSigUrl = await enhanceSignatureClarity(kepalaSignatureUrl);
@@ -844,8 +843,9 @@ export const drawKepalaSignatureAndStampPdf = async (
       const scale = Math.min(maxSigWidth / dims.width, maxSigHeight / dims.height);
       const drawW = dims.width * scale;
       const drawH = dims.height * scale;
-      const drawX = stampX + stampWidth * 0.42;
-      const drawY = sigImageY + Math.max(-0.5, 19.5 - drawH);
+      const drawX = stampX + stampWidth * 0.5;
+      const drawY = sigCenterY - drawH / 2;
+      resolvedSigCenterY = drawY + drawH / 2;
       doc.addImage(
         cleanSigUrl,
         detectPdfImageFormat(cleanSigUrl),
@@ -859,12 +859,13 @@ export const drawKepalaSignatureAndStampPdf = async (
     }
   }
 
-  // 2. Layer Atas: Stempel Sekolah transparan (besar, di kiri, dari baris pertama hingga baris nama)
+  // 2. Layer Atas: Stempel Sekolah transparan (sejajar simetris tepat pada garis tengah TTD Kepala Sekolah)
   if (schoolStampUrl) {
     try {
       const cleanStampUrl = await ensureTransparentStampPng(schoolStampUrl);
       const dims = await getImageDimensions(cleanStampUrl);
       const stampH = Math.min(stampMaxHeight, (dims.height * stampWidth) / dims.width);
+      const stampTopY = resolvedSigCenterY - stampH / 2;
       doc.addImage(
         cleanStampUrl,
         detectPdfImageFormat(cleanStampUrl),
@@ -906,10 +907,10 @@ export const drawPegawaiSignaturePdf = async (
     const scale = Math.min(maxSigWidth / dims.width, maxSigHeight / dims.height);
     const drawW = dims.width * scale;
     const drawH = dims.height * scale;
-    const drawX =
-      centerX !== undefined
-        ? centerX - drawW / 2
-        : x + Math.max(0, (44 - drawW) / 2);
+
+    // Sejajarkan tanda tangan guru tepat dengan ujung kiri teks (atau centerX bila teksnya rata tengah)
+    const drawX = centerX !== undefined ? centerX - drawW / 2 : x;
+
     const drawY = sigImageY + Math.max(0, (maxSigHeight - drawH) / 2);
     doc.addImage(
       cleanSigUrl,

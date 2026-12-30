@@ -90,6 +90,22 @@ import { importExcelHelper } from './importExcelHelper';
 
 import ReportsView from './ReportsView';
 import IkiBulananView from './IkiBulananView';
+import PresensiPinManagerCard from './PresensiPinManagerCard';
+import StudentPresensiMode from './StudentPresensiMode';
+import {
+  type AttendanceScope,
+  ROLE_DUAL,
+  ROLE_GURU_MAPEL,
+  getSessionScope,
+  hasWaliKelasRole,
+  isDualRole,
+  isWaliKelasOnly,
+  normalizeTeacherRole
+} from './roleUtils';
+import {
+  type PresensiPinRecord,
+  verifyPresensiPin
+} from './presensiPinService';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
 import {
   OfficialSignaturesData,
@@ -139,6 +155,9 @@ interface AttendanceSession {
   meetingNumber: number;
   records: Record<string, Status>;
   userId?: string;
+  scope?: AttendanceScope;
+  recordedBy?: string;
+  recordedNote?: string;
 }
 
 interface CustomUser {
@@ -155,7 +174,9 @@ function AttendanceView({
   attendanceSessions,
   onSessionsChange,
   showToast,
-  activeAuth
+  activeAuth,
+  canAccessHomeroom = false,
+  waliKelasClass = ''
 }: {
   classList: string[];
   students: Student[];
@@ -165,7 +186,29 @@ function AttendanceView({
   activeDb: Firestore;
   activeAuth: Auth;
   trackOp: (type: 'read' | 'write', count?: number) => void;
+  canAccessHomeroom?: boolean;
+  waliKelasClass?: string;
 }) {
+  const [activeScope, setActiveScope] = useState<AttendanceScope>('mapel');
+  useEffect(() => {
+    if (!canAccessHomeroom && activeScope === 'wali_kelas') {
+      setActiveScope('mapel');
+    }
+  }, [canAccessHomeroom, activeScope]);
+
+  const effectiveScopeClassList = useMemo(() => {
+    if (activeScope === 'wali_kelas' && waliKelasClass) {
+      return [waliKelasClass];
+    }
+    return classList;
+  }, [activeScope, waliKelasClass, classList]);
+
+  // Filter attendance sessions strictly by the active stream (Mapel vs Wali Kelas)
+  const scopedSessions = useMemo(
+    () => attendanceSessions.filter(s => getSessionScope(s) === activeScope),
+    [attendanceSessions, activeScope]
+  );
+
   const [date, setDate] = useState(() => {
     return format(new Date(), 'yyyy-MM-dd');
   });
@@ -178,10 +221,14 @@ function AttendanceView({
   });
 
   useEffect(() => {
-    if (classList.length === 1 && selectedClass !== classList[0]) {
-      setSelectedClass(classList[0]);
+    if (activeScope === 'wali_kelas' && waliKelasClass && selectedClass !== waliKelasClass) {
+      setSelectedClass(waliKelasClass);
+      return;
     }
-  }, [classList, selectedClass]);
+    if (effectiveScopeClassList.length === 1 && selectedClass !== effectiveScopeClassList[0]) {
+      setSelectedClass(effectiveScopeClassList[0]);
+    }
+  }, [activeScope, waliKelasClass, effectiveScopeClassList, selectedClass]);
   const [isClassModalOpen, setIsClassModalOpen] = useState(false);
   
   const [currentRecords, setCurrentRecords] = useState<Record<string, Status>>({});
@@ -189,9 +236,9 @@ function AttendanceView({
   const [existingSession, setExistingSession] = useState<AttendanceSession | null>(null);
 
   const studentsInClass = useMemo(() => students.filter(s => s.class === selectedClass), [students, selectedClass]);
-  const classSessions = useMemo(() => attendanceSessions.filter(s => s.className === selectedClass), [attendanceSessions, selectedClass]);
+  const classSessions = useMemo(() => scopedSessions.filter(s => s.className === selectedClass), [scopedSessions, selectedClass]);
   
-  // Calculate meeting number for next or current session
+  // Calculate meeting number strictly within the active stream (Mapel vs Wali Kelas)
   const meetingNumber = useMemo(() => {
     if (existingSession) return existingSession.meetingNumber;
     return classSessions.length + 1;
@@ -224,7 +271,7 @@ function AttendanceView({
       return;
     }
 
-    const found = attendanceSessions.find(s => s.className === selectedClass && s.date === date);
+    const found = scopedSessions.find(s => s.className === selectedClass && s.date === date);
 
     if (found) {
       setExistingSession(found);
@@ -240,7 +287,7 @@ function AttendanceView({
       });
       setCurrentRecords(initial);
     }
-  }, [date, selectedClass, attendanceSessions, studentsInClass]);
+  }, [date, selectedClass, scopedSessions, studentsInClass]);
 
   const handleStatusChange = (studentId: string, status: Status) => {
     setCurrentRecords(prev => ({ ...prev, [studentId]: status }));
@@ -260,7 +307,11 @@ function AttendanceView({
       }
       onSessionsChange?.(prev => prev.filter(s => s.id !== sessionId));
       showToast('Data presensi berhasil dihapus dari Supabase.', 'info');
-      const currentSessionId = existingSession?.id || `${uid}_${date}_${selectedClass}`;
+      const currentSessionId =
+        existingSession?.id ||
+        (activeScope === 'wali_kelas'
+          ? `${uid}_wk_${date}_${selectedClass}`
+          : `${uid}_${date}_${selectedClass}`);
       if (sessionId === currentSessionId) {
         setExistingSession(null);
         setIsEditing(true);
@@ -281,7 +332,7 @@ function AttendanceView({
     let text = 'Bismillah\n';
     text += 'Asalamualaikum wr wb\n';
     text += 'Berikut laporan kehadiran siswa untuk hari ini : \n';
-    text += '*Laporan Presensi*\n';
+    text += activeScope === 'wali_kelas' ? '*Laporan Presensi Wali Kelas*\n' : '*Laporan Presensi Guru Mapel*\n';
     text += 'Kelas: ' + selectedClass + '\n';
     text += 'Tanggal: ' + format(new Date(date), 'EEEE, dd MMMM yyyy', { locale: idLocale }) + '\n';
     text += 'Pertemuan ke: ' + meetingNumber + '\n\n';
@@ -317,7 +368,11 @@ function AttendanceView({
       return;
     }
 
-    const sessionId = existingSession ? existingSession.id : `${activeAuth.currentUser.uid}_${date}_${selectedClass}`;
+    const sessionId = existingSession
+      ? existingSession.id
+      : activeScope === 'wali_kelas'
+        ? `${activeAuth.currentUser.uid}_wk_${date}_${selectedClass}`
+        : `${activeAuth.currentUser.uid}_${date}_${selectedClass}`;
     
     const newSession: AttendanceSession = {
       id: sessionId,
@@ -325,7 +380,10 @@ function AttendanceView({
       className: selectedClass,
       meetingNumber: meetingNumber,
       records: currentRecords,
-      userId: activeAuth.currentUser.uid
+      userId: activeAuth.currentUser.uid,
+      scope: activeScope,
+      recordedBy: existingSession?.recordedBy || (activeScope === 'wali_kelas' ? 'Wali Kelas' : 'Guru Mapel'),
+      ...(existingSession?.recordedNote ? { recordedNote: existingSession.recordedNote } : {})
     };
 
     const upsertLocalSession = (session: AttendanceSession) => {
@@ -360,12 +418,48 @@ function AttendanceView({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full pb-32">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-2">
          <div>
            <h2 className="text-2xl sm:text-3xl font-bold text-slate-800 tracking-tight">Presensi Kelas</h2>
-           <p className="text-sm font-medium text-slate-600 mt-1">Catat kehadiran harian siswa</p>
+           <p className="text-sm font-medium text-slate-600 mt-1">
+             {activeScope === 'wali_kelas'
+               ? 'Presensi Harian Khusus Wali Kelas (terpisah dari Guru Mapel & terhubung ke Mode Petugas Presensi)'
+               : 'Presensi Khusus Guru Mata Pelajaran (terpisah dari Presensi Wali Kelas)'}
+           </p>
          </div>
       </div>
+
+      {canAccessHomeroom && (
+        <div className="bg-slate-100 p-1.5 rounded-2xl border-2 border-slate-200 grid grid-cols-2 gap-2 max-w-xl">
+          <button
+            type="button"
+            onClick={() => setActiveScope('mapel')}
+            className={`w-full h-11 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
+              activeScope === 'mapel'
+                ? 'bg-[#8dc63f] text-white shadow-sm'
+                : 'text-slate-600 hover:bg-white hover:text-slate-900'
+            }`}
+          >
+            <ClipboardList className="w-4 h-4 shrink-0" />
+            <span>Presensi Guru Mapel</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveScope('wali_kelas');
+              if (waliKelasClass) setSelectedClass(waliKelasClass);
+            }}
+            className={`w-full h-11 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
+              activeScope === 'wali_kelas'
+                ? 'bg-amber-500 text-white shadow-sm'
+                : 'text-slate-600 hover:bg-white hover:text-slate-900'
+            }`}
+          >
+            <GraduationCap className="w-4 h-4 shrink-0" />
+            <span>Presensi Wali Kelas{waliKelasClass ? ` (${waliKelasClass})` : ''}</span>
+          </button>
+        </div>
+      )}
 
       <div className="bg-white p-6 sm:p-8 rounded-[1.5rem] border-2 border-slate-400/60 shadow-sm space-y-6">
          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 sm:gap-8">
@@ -384,25 +478,25 @@ function AttendanceView({
             <div className="relative">
               <div className="flex items-center justify-between mb-2.5">
                 <label className="block text-xs font-bold text-slate-600 uppercase tracking-widest">Pilih Kelas</label>
-                {classList.length === 1 && (
+                {effectiveScopeClassList.length === 1 && (
                   <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                    Kelas Wali
+                    {activeScope === 'wali_kelas' ? 'Kelas Wali' : 'Kelas Aktif'}
                   </span>
                 )}
               </div>
               <button 
                 onClick={() => {
-                  if (classList.length > 1) {
+                  if (effectiveScopeClassList.length > 1) {
                     setIsClassModalOpen(true);
                   }
                 }}
-                disabled={classList.length === 1}
+                disabled={effectiveScopeClassList.length === 1}
                 className="w-full px-4 py-3.5 bg-slate-50/50 border-2 border-slate-400 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600 transition-all outline-none text-left font-semibold flex items-center justify-between group hover:bg-white hover:border-emerald-400 disabled:bg-slate-100 disabled:border-slate-200 disabled:cursor-not-allowed"
               >
                  <span className={selectedClass ? "text-slate-800 font-bold" : "text-slate-500"}>
                    {selectedClass || "-- Pilih Kelas --"}
                  </span>
-                 {classList.length > 1 ? (
+                 {effectiveScopeClassList.length > 1 ? (
                    <ChevronDown className="w-5 h-5 text-slate-500 group-hover:text-emerald-600 transition-colors" />
                  ) : (
                    <Check className="w-4 h-4 text-emerald-600" />
@@ -460,7 +554,7 @@ function AttendanceView({
                      const isSelected = dayStr === date;
                      const isCurrentMonth = isSameMonth(day, calendarMonth);
                      const isToday = isSameDay(day, new Date());
-                     const hasAttendance = selectedClass && attendanceSessions.some(s => s.className === selectedClass && s.date === dayStr);
+                     const hasAttendance = selectedClass && scopedSessions.some(s => s.className === selectedClass && s.date === dayStr);
                      
                      return (
                        <button
@@ -1150,6 +1244,7 @@ export default function App() {
       mataPelajaran2: '',
       role: 'Guru Mapel',
       waliKelasClass: '',
+      presensiPinCode: '',
       jumlahSiswaLakiLaki: '',
       jumlahSiswaPerempuan: '',
       pegawaiSignatureUrl: getCachedPegawaiSignature(activeUserCustomData?.username?.toLowerCase().trim() || 'guest'),
@@ -1303,9 +1398,12 @@ export default function App() {
     }
   };
 
+  const [reportsPreferredFrame, setReportsPreferredFrame] = useState<'presensi' | 'presensi_wali_kelas' | 'nilai' | 'wali_kelas'>('nilai');
+
   const handleOpenHomeroomReport = useCallback(() => {
+    setReportsPreferredFrame(isWaliKelasOnly(profileData.role) ? 'wali_kelas' : 'nilai');
     setActiveTab('homeroom_report');
-  }, []);
+  }, [profileData.role]);
 
   const handleOpenIkiBulanan = useCallback(() => {
     if (typeof window !== 'undefined') {
@@ -1414,25 +1512,47 @@ export default function App() {
 
       // 3. Save profile display name directly to Supabase (Firebase Auth remains login-only)
       let supaOk = true;
+      const nowIso = new Date().toISOString();
       if (activeAuth.currentUser) {
         const uid = activeAuth.currentUser.uid;
+        const email = activeAuth.currentUser.email || '';
         const unameKey = (
           activeUserCustomData?.username ||
-          (activeAuth.currentUser.email?.endsWith('@kaguci.admin.system.local')
-            ? activeAuth.currentUser.email.split('@')[0]
+          (email.endsWith('@kaguci.admin.system.local')
+            ? email.split('@')[0]
             : '')
         ).toLowerCase().trim();
         supaOk = await mergeSupabaseDocument(uid, 'users', uid, {
+          uid,
+          email,
           fullname: trimmed,
           displayName: trimmed,
+          updatedAt: nowIso,
           ...(unameKey ? { username: unameKey } : {})
         });
         if (unameKey) {
           void mergeSupabaseDocument('admin_global', 'custom_accounts', unameKey, {
+            uid,
+            email,
             fullname: trimmed,
-            username: unameKey
+            username: unameKey,
+            updatedAt: nowIso
           });
         }
+
+        // Immediately reflect single updated row in Rekapitulasi Penggunaan Limit Harian Semua Akun
+        const uidLower = uid.toLowerCase().trim();
+        setAllUsersUsage((prev) =>
+          prev.map((u) => {
+            const uKey = u.username.toLowerCase().trim();
+            const uUid = (u.uid || '').toLowerCase().trim();
+            if ((uUid && uUid === uidLower) || (unameKey && uKey === unameKey) || uKey === uidLower) {
+              return { ...u, fullname: trimmed, uid: u.uid || uidLower };
+            }
+            return u;
+          })
+        );
+        lastUsersUsageFetchRef.current = 0;
       }
 
       if (!supaOk) {
@@ -1521,6 +1641,14 @@ export default function App() {
         showToast('Gagal memperbarui user di Supabase. Perubahan dimasukkan ke antrean sinkronisasi.', 'error');
         return;
       }
+      setAllUsersUsage((prev) =>
+        prev.map((u) =>
+          u.username.toLowerCase().trim() === usernameKey
+            ? { ...u, fullname: editFullname.trim() }
+            : u
+        )
+      );
+      lastUsersUsageFetchRef.current = 0;
       showToast(`User "${editFullname}" berhasil diperbarui di Supabase.`, 'success');
       setUserToEdit(null);
       fetchAllUsers();
@@ -1535,8 +1663,17 @@ export default function App() {
   const fetchAllUsers = useCallback(async () => {
     if (!isAdmin) return;
     setIsLoadingUsers(true);
-    const activeName = activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.';
-    const activeUn = activeUserCustomData?.username || 'agan.parta';
+    const activeName =
+      activeUserCustomData?.fullname ||
+      profileData.namaGuruMapel ||
+      currentUser?.displayName ||
+      currentUser?.email?.split('@')[0] ||
+      'Pengguna';
+    const activeUn =
+      activeUserCustomData?.username ||
+      currentUser?.email?.split('@')[0] ||
+      currentUser?.uid ||
+      'user';
     const fallbackUserList: CustomUser[] = [{
       id: activeUn.toLowerCase().trim(),
       fullname: activeName,
@@ -1594,7 +1731,7 @@ export default function App() {
     } finally {
       setIsLoadingUsers(false);
     }
-  }, [isAdmin, activeUserCustomData, profileData.namaGuruMapel]);
+  }, [isAdmin, activeUserCustomData, profileData.namaGuruMapel, currentUser]);
 
   useEffect(() => {
     document.title = 'My Kaguci App';
@@ -1771,14 +1908,28 @@ export default function App() {
         }
 
         // Fetch central account mapping from Supabase FIRST (even if Firestore quota is blocked)
-        const currentCustomUsername =
-          activeUserCustomDataRef.current?.username ||
-          (user.email?.endsWith('@kaguci.admin.system.local') ? user.email.split('@')[0] : '');
+        const emailPrefix =
+          user.email && (user.email.endsWith('@kaguci.admin.system.local') || user.email.endsWith('@kaguci.com'))
+            ? user.email.split('@')[0]
+            : '';
+        const currentCustomUsername = activeUserCustomDataRef.current?.username || emailPrefix;
         if (currentCustomUsername) {
           const unameKey = currentCustomUsername.toLowerCase().trim();
           getSupabaseDocument('admin_global', 'custom_accounts', unameKey).then(centralData => {
-            if (centralData && centralData.photoURL && !avatarUrlRef.current) {
+            if (!centralData) return;
+            if (centralData.photoURL && !avatarUrlRef.current) {
               setAvatarUrl(String(centralData.photoURL));
+            }
+            const realFullname = String(centralData.fullname || '').trim();
+            if (realFullname && !activeUserCustomDataRef.current?.fullname) {
+              const hydrated = {
+                fullname: realFullname,
+                username: String(centralData.username || unameKey),
+                configText: String(centralData.configText || ''),
+                ...(centralData.role ? { role: String(centralData.role) } : {})
+              };
+              setActiveUserCustomData(hydrated);
+              safeSetLocalStorage('kaguci_active_custom_user', JSON.stringify(hydrated));
             }
           }).catch(() => {});
         }
@@ -1835,8 +1986,9 @@ export default function App() {
               tahunPelajaran: String(data.tahunPelajaran || ''),
               mataPelajaran: String(data.mataPelajaran || ''),
               mataPelajaran2: String(data.mataPelajaran2 || ''),
-              role: String(data.role || 'Guru Mapel'),
+              role: normalizeTeacherRole(String(data.role || ROLE_GURU_MAPEL)),
               waliKelasClass: String(data.waliKelasClass || ''),
+              presensiPinCode: String(data.presensiPinCode || ''),
               jumlahSiswaLakiLaki: String(data.jumlahSiswaLakiLaki || ''),
               jumlahSiswaPerempuan: String(data.jumlahSiswaPerempuan || ''),
               pegawaiSignatureUrl: mergedPegawaiSig
@@ -1954,6 +2106,8 @@ export default function App() {
 
   interface UserUsage {
     username: string;
+    uid?: string;
+    email?: string;
     fullname: string;
     reads: number;
     writes: number;
@@ -2044,18 +2198,77 @@ export default function App() {
       // Also index any photo directly saved on custom_accounts in Supabase
       supaCustomRows.forEach((row) => indexPhotoRecord(row.id, row, false));
 
+      const parseTimestampMs = (val: unknown): number => {
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        if (typeof val === 'string' && val.trim()) {
+          const ms = Date.parse(val);
+          return Number.isFinite(ms) ? ms : 0;
+        }
+        if (val && typeof val === 'object') {
+          const maybeObj = val as { toMillis?: () => number; seconds?: number };
+          if (typeof maybeObj.toMillis === 'function') return maybeObj.toMillis();
+          if (typeof maybeObj.seconds === 'number') return maybeObj.seconds * 1000;
+        }
+        return 0;
+      };
+
       // Merge account list: Supabase custom_accounts (primary) + legacy Firestore custom_accounts (fallback for missing docs)
       const mergedAccountsMap = new Map<string, Record<string, unknown>>();
-      if (legacyCustomSnap) {
-        legacyCustomSnap.docs.forEach((d) => {
-          mergedAccountsMap.set(d.id.toLowerCase().trim(), { id: d.id, ...d.data() });
-        });
-      }
-      supaCustomRows.forEach((row) => {
-        const key = row.id.toLowerCase().trim();
+      const addMergedAccount = (rawId: string, data: Record<string, unknown>, isSupabaseSource: boolean) => {
+        const docIdKey = rawId.toLowerCase().trim();
+        const unameKey = String(data.username || '').toLowerCase().trim();
+        const uidKey = String(data.uid || data.userId || '').toLowerCase().trim();
+        const emailKey = String(data.email || '').toLowerCase().trim();
+
+        // Find existing entry by docId, username, uid, or email so even mismatched keys never duplicate
+        let targetKey: string | undefined;
+        for (const [k, existing] of mergedAccountsMap.entries()) {
+          const exUname = String(existing.username || '').toLowerCase().trim();
+          const exUid = String(existing.uid || existing.userId || '').toLowerCase().trim();
+          const exEmail = String(existing.email || '').toLowerCase().trim();
+          if (
+            k === docIdKey ||
+            (unameKey && (k === unameKey || exUname === unameKey)) ||
+            (uidKey && exUid && exUid === uidKey) ||
+            (emailKey && exEmail && exEmail === emailKey)
+          ) {
+            targetKey = k;
+            break;
+          }
+        }
+
+        const key = targetKey || unameKey || docIdKey;
         const prev = mergedAccountsMap.get(key) || {};
-        mergedAccountsMap.set(key, { ...prev, ...row, id: row.id });
-      });
+        if (isSupabaseSource) {
+          const prevFromSupa = Boolean(prev._isSupabaseSource);
+          const prevMs = parseTimestampMs(prev.updatedAt);
+          const nextMs = parseTimestampMs(data.updatedAt);
+          const nextFullname = typeof data.fullname === 'string' && data.fullname.trim() ? data.fullname.trim() : undefined;
+          const prevFullname = typeof prev.fullname === 'string' && prev.fullname.trim() ? prev.fullname.trim() : undefined;
+          const chosenFullname = prevFromSupa && prevMs > nextMs && prevFullname ? prevFullname : (nextFullname || prevFullname);
+          mergedAccountsMap.set(key, {
+            ...prev,
+            ...data,
+            id: rawId || prev.id || key,
+            ...(chosenFullname ? { fullname: chosenFullname } : {}),
+            _isSupabaseSource: true,
+            _updatedAtMs: Math.max(prevMs, nextMs)
+          });
+        } else if (!prev._isSupabaseSource) {
+          mergedAccountsMap.set(key, {
+            ...prev,
+            ...data,
+            id: rawId || prev.id || key,
+            _isSupabaseSource: false,
+            _updatedAtMs: Math.max(parseTimestampMs(prev.updatedAt), parseTimestampMs(data.updatedAt))
+          });
+        }
+      };
+
+      if (legacyCustomSnap) {
+        legacyCustomSnap.docs.forEach((d) => addMergedAccount(d.id, d.data(), false));
+      }
+      supaCustomRows.forEach((row) => addMergedAccount(row.id, row, true));
 
       const resolvePhotoForAccount = (
         docIdKey: string,
@@ -2094,21 +2307,33 @@ export default function App() {
         return photoURL;
       };
 
-      const usages: UserUsage[] = Array.from(mergedAccountsMap.values()).map((data) => {
+      interface InternalUserUsage extends UserUsage {
+        docIdKey: string;
+        rawUsernameKey: string;
+        cleanedFullname: string;
+        hasRealFullname: boolean;
+        isSupabase: boolean;
+        updatedAtMs: number;
+      }
+
+      const usages: InternalUserUsage[] = Array.from(mergedAccountsMap.values()).map((data) => {
         const docId = String(data.id || data.username || '');
         const docIdKey = docId.toLowerCase().trim();
         const usernameKey = String(data.username || docId).toLowerCase().trim();
-        const uidKey = String(data.uid || '').toLowerCase().trim();
+        const uidKey = String(data.uid || data.userId || '').toLowerCase().trim();
         const emailKey = String(data.email || '').toLowerCase().trim();
 
         const userCycle = typeof data.dailyUsageCycle === 'string' ? data.dailyUsageCycle : undefined;
         const isCurrentCycle = Boolean(userCycle && userCycle === currentCycle);
-        const fullnameStr = String(data.fullname || docId);
+        const rawFullname = typeof data.fullname === 'string' ? data.fullname.trim() : '';
+        const fullnameStr = rawFullname || docId;
         const cleanedFullname = fullnameStr.toLowerCase().replace(/[^a-z0-9]/g, '');
         const directPhoto = extractPhoto(data, {});
 
         return {
           username: docId,
+          uid: uidKey || undefined,
+          email: emailKey || undefined,
           fullname: fullnameStr,
           reads: isCurrentCycle ? Number(data.dailyUsageReads || 0) : 0,
           writes: isCurrentCycle ? Number(data.dailyUsageWrites || 0) : 0,
@@ -2116,46 +2341,131 @@ export default function App() {
           time: isCurrentCycle ? String(data.dailyUsageTime || '') : '',
           cycleKey: userCycle,
           isCurrentCycle,
-          photoURL: resolvePhotoForAccount(docIdKey, usernameKey, uidKey, emailKey, cleanedFullname, directPhoto)
+          photoURL: resolvePhotoForAccount(docIdKey, usernameKey, uidKey, emailKey, cleanedFullname, directPhoto),
+          docIdKey,
+          rawUsernameKey: usernameKey,
+          cleanedFullname,
+          hasRealFullname: Boolean(rawFullname),
+          isSupabase: Boolean(data._isSupabaseSource),
+          updatedAtMs: Number(data._updatedAtMs || 0)
         };
       });
 
-      // Add named users from Supabase/legacy users collections that aren't in custom_accounts yet
-      const existingUsernames = new Set(usages.map((u) => u.username.toLowerCase().trim()));
-      const existingFullnames = new Set(usages.map((u) => u.fullname.toLowerCase().trim().replace(/[^a-z0-9]/g, '')));
+      const findMatchingUsage = (
+        docIdKey: string,
+        uidKey: string,
+        unameKey: string,
+        emailKey: string,
+        emailPrefix: string,
+        normalizedFname: string
+      ): InternalUserUsage | undefined => {
+        // 1. Strict immutable identity match: Firebase UID
+        if (uidKey) {
+          const byUid = usages.find(
+            (u) => u.uid === uidKey || u.docIdKey === uidKey || u.rawUsernameKey === uidKey
+          );
+          if (byUid) return byUid;
+        }
+        // 2. Username match
+        if (unameKey) {
+          const byUname = usages.find(
+            (u) => u.rawUsernameKey === unameKey || u.docIdKey === unameKey || u.username.toLowerCase().trim() === unameKey
+          );
+          if (byUname) return byUname;
+        }
+        // 3. Email / email-prefix match
+        if (emailKey) {
+          const byEmail = usages.find((u) => u.email === emailKey);
+          if (byEmail) return byEmail;
+        }
+        if (emailPrefix) {
+          const byPrefix = usages.find(
+            (u) => u.rawUsernameKey === emailPrefix || u.docIdKey === emailPrefix
+          );
+          if (byPrefix) return byPrefix;
+        }
+        // 4. Document ID match
+        if (docIdKey) {
+          const byDocId = usages.find(
+            (u) => u.uid === docIdKey || u.docIdKey === docIdKey || u.rawUsernameKey === docIdKey
+          );
+          if (byDocId) return byDocId;
+        }
+        // 5. Fallback by normalized fullname (only when we don't have two conflicting UIDs)
+        if (normalizedFname.length > 3) {
+          return usages.find(
+            (u) =>
+              u.cleanedFullname === normalizedFname &&
+              !(u.uid && uidKey && u.uid !== uidKey)
+          );
+        }
+        return undefined;
+      };
 
-      const appendExtraUsers = (rows: Array<{ id: string; data: Record<string, unknown> }>) => {
+      const appendExtraUsers = (
+        rows: Array<{ id: string; data: Record<string, unknown> }>,
+        isSupabaseSource: boolean
+      ) => {
         rows.forEach(({ id: docId, data: uData }) => {
           const pData = (uData.profileData && typeof uData.profileData === 'object' ? uData.profileData : {}) as Record<string, unknown>;
-          const fname = (uData.fullname || uData.displayName || uData.namaGuruMapel || pData.namaGuruMapel || pData.fullname) as string | undefined;
-          const uname = (uData.username || pData.username || (typeof uData.email === 'string' && uData.email.includes('@') ? uData.email.split('@')[0] : null)) as string | undefined;
+          const rawFname = (uData.fullname || uData.displayName || uData.namaGuruMapel || pData.namaGuruMapel || pData.fullname) as string | undefined;
+          const fname = typeof rawFname === 'string' && rawFname.trim() ? rawFname.trim() : undefined;
+          const emailRaw = typeof uData.email === 'string' ? uData.email : (typeof pData.email === 'string' ? pData.email : '');
+          const emailKey = emailRaw.toLowerCase().trim();
+          const emailPrefix = emailKey && emailKey.includes('@') ? emailKey.split('@')[0] : '';
+          const unameRaw = (uData.username || pData.username || emailPrefix || '') as string;
+          const uname = typeof unameRaw === 'string' ? unameRaw.trim() : '';
 
           if (!fname && !uname) return;
 
-          const targetName = String(fname || uname || docId);
+          const docIdKey = docId.toLowerCase().trim();
+          // In `users` collection, docId is the Firebase UID
+          const uidKey = String(uData.uid || uData.userId || docId).toLowerCase().trim();
+          const unameKey = uname.toLowerCase().trim();
+          const targetName = String(fname || uname || docId).trim();
           const normalizedFname = targetName.toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-          const unameKey = uname ? uname.toLowerCase().trim() : '';
+          const updatedAtMs = Math.max(parseTimestampMs(uData.updatedAt), parseTimestampMs(pData.updatedAt));
+          const candidatePhoto = extractPhoto(uData, pData) || userPhotosMap[docIdKey] || (uidKey ? userPhotosMap[uidKey] : null) || null;
+          const uCycle = typeof uData.dailyUsageCycle === 'string' ? uData.dailyUsageCycle : undefined;
+          const isCurrCycle = Boolean(uCycle && uCycle === currentCycle);
 
-          if (existingFullnames.has(normalizedFname) || (unameKey && existingUsernames.has(unameKey))) {
-            // Even if user already exists in usages, backfill photo if missing
-            const existing = usages.find(
-              (u) =>
-                u.fullname.toLowerCase().trim().replace(/[^a-z0-9]/g, '') === normalizedFname ||
-                (unameKey && u.username.toLowerCase().trim() === unameKey)
-            );
-            if (existing && !existing.photoURL) {
-              const candidatePhoto = extractPhoto(uData, pData) || userPhotosMap[docId.toLowerCase().trim()] || null;
-              if (candidatePhoto) existing.photoURL = candidatePhoto;
+          const existing = findMatchingUsage(docIdKey, uidKey, unameKey, emailKey, emailPrefix, normalizedFname);
+          if (existing) {
+            // Bind missing identity keys so subsequent legacy rows always match this exact account
+            if (!existing.uid && uidKey) existing.uid = uidKey;
+            if (!existing.email && emailKey) existing.email = emailKey;
+            if (candidatePhoto && (!existing.photoURL || isSupabaseSource)) {
+              existing.photoURL = candidatePhoto;
+            }
+            // Prefer Supabase name over legacy Firestore or older timestamp; NEVER overwrite newer custom_accounts name
+            if (isSupabaseSource && fname) {
+              const shouldReplaceName =
+                !existing.isSupabase ||
+                !existing.hasRealFullname ||
+                (updatedAtMs > 0 && updatedAtMs > existing.updatedAtMs);
+              if (shouldReplaceName) {
+                existing.fullname = fname;
+                existing.cleanedFullname = normalizedFname;
+                existing.hasRealFullname = true;
+                existing.isSupabase = true;
+                if (updatedAtMs > existing.updatedAtMs) existing.updatedAtMs = updatedAtMs;
+              }
+            }
+            // Merge higher cycle usage if same cycle
+            if (isCurrCycle) {
+              const nextReads = Number(uData.dailyUsageReads || 0);
+              const nextWrites = Number(uData.dailyUsageWrites || 0);
+              if (!existing.isCurrentCycle || nextReads > existing.reads) existing.reads = nextReads;
+              if (!existing.isCurrentCycle || nextWrites > existing.writes) existing.writes = nextWrites;
+              existing.isCurrentCycle = true;
             }
             return;
           }
 
-          const photo = extractPhoto(uData, pData) || userPhotosMap[docId.toLowerCase().trim()] || null;
-          const uCycle = typeof uData.dailyUsageCycle === 'string' ? uData.dailyUsageCycle : undefined;
-          const isCurrCycle = Boolean(uCycle && uCycle === currentCycle);
-
           usages.push({
             username: uname || docId,
+            uid: uidKey || undefined,
+            email: emailKey || undefined,
             fullname: targetName,
             reads: isCurrCycle ? Number(uData.dailyUsageReads || 0) : 0,
             writes: isCurrCycle ? Number(uData.dailyUsageWrites || 0) : 0,
@@ -2163,45 +2473,120 @@ export default function App() {
             time: isCurrCycle ? String(uData.dailyUsageTime || '') : '',
             cycleKey: uCycle,
             isCurrentCycle: isCurrCycle,
-            photoURL: photo
+            photoURL: candidatePhoto,
+            docIdKey,
+            rawUsernameKey: unameKey || docIdKey,
+            cleanedFullname: normalizedFname,
+            hasRealFullname: Boolean(fname),
+            isSupabase: isSupabaseSource,
+            updatedAtMs
           });
-
-          existingUsernames.add((uname || docId).toLowerCase().trim());
-          existingFullnames.add(normalizedFname);
         });
       };
 
-      appendExtraUsers(supaUserRows.map((r) => ({ id: r.id || r.userId, data: r })));
-      if (legacyUsersSnap) appendExtraUsers(legacyUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })));
-      if (legacyDefaultUsersSnap) appendExtraUsers(legacyDefaultUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })));
+      // Supabase users FIRST (binds Firebase UID onto custom_accounts rows and applies latest Supabase edits)
+      appendExtraUsers(supaUserRows.map((r) => ({ id: r.id || r.userId, data: r })), true);
+      // Legacy Firestore users LAST (read-only fallback for accounts missing in Supabase)
+      if (legacyUsersSnap) appendExtraUsers(legacyUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })), false);
+      if (legacyDefaultUsersSnap) appendExtraUsers(legacyDefaultUsersSnap.docs.map((d) => ({ id: d.id, data: d.data() })), false);
 
-      // Ensure active logged-in user is ALWAYS present with live avatarUrl
+      // Ensure active logged-in user is ALWAYS present with live avatarUrl and live display name
       if (currentUser) {
-        const activeKey = (activeUserCustomDataRef.current?.username || currentUser.email?.split('@')[0] || currentUser.uid).toLowerCase().trim();
-        const activeUserUsage = usages.find((u) => u.username.toLowerCase().trim() === activeKey);
+        const activeUid = currentUser.uid.toLowerCase().trim();
+        const activeEmail = (currentUser.email || '').toLowerCase().trim();
+        const activeKey = (activeUserCustomDataRef.current?.username || activeEmail.split('@')[0] || activeUid).toLowerCase().trim();
+        const activeFullname = (
+          activeUserCustomDataRef.current?.fullname ||
+          profileData.namaGuruMapel ||
+          currentUser.displayName ||
+          activeEmail ||
+          activeKey
+        ).trim();
+        const activeUserUsage = usages.find(
+          (u) =>
+            (u.uid && u.uid === activeUid) ||
+            u.rawUsernameKey === activeKey ||
+            u.docIdKey === activeKey ||
+            u.username.toLowerCase().trim() === activeKey ||
+            (activeEmail && u.email === activeEmail)
+        );
         if (!activeUserUsage) {
           usages.push({
             username: activeKey,
-            fullname: activeUserCustomDataRef.current?.fullname || profileData.namaGuruMapel || currentUser.displayName || currentUser.email || activeKey,
+            uid: activeUid,
+            email: activeEmail || undefined,
+            fullname: activeFullname,
             reads: sessionUsageRef.current?.reads || 0,
             writes: sessionUsageRef.current?.writes || 0,
             date: 'Siklus Aktif',
             time: '',
             isCurrentCycle: true,
-            photoURL: avatarUrlRef.current || currentUser.photoURL || null
+            photoURL: avatarUrlRef.current || currentUser.photoURL || null,
+            docIdKey: activeKey,
+            rawUsernameKey: activeKey,
+            cleanedFullname: activeFullname.toLowerCase().replace(/[^a-z0-9]/g, ''),
+            hasRealFullname: Boolean(activeFullname),
+            isSupabase: true,
+            updatedAtMs: Date.now()
           });
-        } else if (avatarUrlRef.current) {
-          activeUserUsage.photoURL = avatarUrlRef.current;
+        } else {
+          if (!activeUserUsage.uid) activeUserUsage.uid = activeUid;
+          if (avatarUrlRef.current) activeUserUsage.photoURL = avatarUrlRef.current;
+          if (activeUserCustomDataRef.current?.fullname) {
+            activeUserUsage.fullname = activeUserCustomDataRef.current.fullname.trim();
+          }
         }
       }
 
+      // Final safety-net deduplication by immutable identity (uid -> email -> username)
+      const dedupedList: InternalUserUsage[] = [];
+      usages.forEach((item) => {
+        const match = dedupedList.find(
+          (ex) =>
+            (item.uid && ex.uid && item.uid === ex.uid) ||
+            (item.email && ex.email && item.email === ex.email) ||
+            ex.username.toLowerCase().trim() === item.username.toLowerCase().trim()
+        );
+        if (!match) {
+          dedupedList.push(item);
+        } else {
+          if (!match.uid && item.uid) match.uid = item.uid;
+          if (!match.email && item.email) match.email = item.email;
+          if (!match.photoURL && item.photoURL) match.photoURL = item.photoURL;
+          const itemWinsName =
+            (!match.isSupabase && item.isSupabase) ||
+            (match.isSupabase === item.isSupabase && item.updatedAtMs > match.updatedAtMs);
+          if (itemWinsName && item.hasRealFullname) {
+            match.fullname = item.fullname;
+            match.isSupabase = item.isSupabase;
+            match.updatedAtMs = item.updatedAtMs;
+          }
+          if (item.reads > match.reads) match.reads = item.reads;
+          if (item.writes > match.writes) match.writes = item.writes;
+        }
+      });
+
       // Filter out unwanted/unregistered test accounts as requested
       const excludedList = ['irwan', 'adelia', 'administrator', 'indri nopiandi', 'muhamad sugih mukti'];
-      const filteredUsages = usages.filter((u) => {
-        const uName = u.username.toLowerCase().trim();
-        const fName = u.fullname.toLowerCase().trim();
-        return !excludedList.some((ex) => uName === ex || uName.includes(ex) || fName === ex || fName.includes(ex));
-      });
+      const filteredUsages: UserUsage[] = dedupedList
+        .filter((u) => {
+          const uName = u.username.toLowerCase().trim();
+          const fName = u.fullname.toLowerCase().trim();
+          return !excludedList.some((ex) => uName === ex || uName.includes(ex) || fName === ex || fName.includes(ex));
+        })
+        .map(({ username, uid, email, fullname, reads, writes, date, time, cycleKey, isCurrentCycle, photoURL }) => ({
+          username,
+          uid,
+          email,
+          fullname,
+          reads,
+          writes,
+          date,
+          time,
+          cycleKey,
+          isCurrentCycle,
+          photoURL
+        }));
 
       filteredUsages.sort((a, b) => b.reads - a.reads);
       setAllUsersUsage(filteredUsages);
@@ -2559,8 +2944,10 @@ export default function App() {
     sheetsProcessed?: { name: string; count: number }[];
   } | null>(null);
 
-  // Jika role pengguna adalah 'Wali Kelas', filter agar hanya kelas binaannya yang aktif
-  const isWaliKelas = profileData.role === 'Wali Kelas';
+  // Jika role pengguna hanya 'Wali Kelas' (bukan Dual Role), filter agar hanya kelas binaannya yang aktif
+  const isWaliKelas = isWaliKelasOnly(profileData.role);
+  const canAccessHomeroom = hasWaliKelasRole(profileData.role);
+  const hasDualRole = isDualRole(profileData.role);
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData.waliKelasClass) {
       return [profileData.waliKelasClass];
@@ -2769,6 +3156,104 @@ export default function App() {
     return '';
   });
   const [isForgotPassword, setIsForgotPassword] = useState(false);
+  const [isStudentPresensiLogin, setIsStudentPresensiLogin] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('kaguci_student_pin_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [studentAccessCode, setStudentAccessCode] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('kaguci_student_pin_code') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [studentPin, setStudentPin] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('kaguci_student_pin_val') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [showStudentPin, setShowStudentPin] = useState(false);
+  const [studentPinError, setStudentPinError] = useState('');
+  const [isVerifyingPin, setIsVerifyingPin] = useState(false);
+  const [activeStudentPresensiSession, setActiveStudentPresensiSession] = useState<PresensiPinRecord | null>(() => {
+    try {
+      const raw = sessionStorage.getItem('kaguci_student_pin_session');
+      return raw ? (JSON.parse(raw) as PresensiPinRecord) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (isStudentPresensiLogin) {
+        sessionStorage.setItem('kaguci_student_pin_mode', '1');
+      } else {
+        sessionStorage.removeItem('kaguci_student_pin_mode');
+      }
+      if (studentAccessCode) {
+        sessionStorage.setItem('kaguci_student_pin_code', studentAccessCode);
+      } else {
+        sessionStorage.removeItem('kaguci_student_pin_code');
+      }
+      if (studentPin) {
+        sessionStorage.setItem('kaguci_student_pin_val', studentPin);
+      } else {
+        sessionStorage.removeItem('kaguci_student_pin_val');
+      }
+      if (activeStudentPresensiSession) {
+        sessionStorage.setItem('kaguci_student_pin_session', JSON.stringify(activeStudentPresensiSession));
+      } else {
+        sessionStorage.removeItem('kaguci_student_pin_session');
+      }
+    } catch {
+      // ignore sessionStorage errors
+    }
+  }, [isStudentPresensiLogin, studentAccessCode, studentPin, activeStudentPresensiSession]);
+
+  const applySmartStudentPaste = (rawText: string, targetField: 'code' | 'pin') => {
+    const text = String(rawText || '');
+    // Try extracting both Kode Kelas & PIN if user pasted full WhatsApp message
+    const codeMatch = text.match(/Kode\s*Kelas\s*:\s*\*?\s*([A-Za-z0-9-]+)\s*\*?/i);
+    const pinMatch = text.match(/PIN(?:\s*Presensi)?\s*:\s*\*?\s*(\d{4,8})\s*\*?/i);
+    if (codeMatch || pinMatch) {
+      if (codeMatch) {
+        setStudentAccessCode(codeMatch[1].toUpperCase().replace(/[^A-Z0-9-]/g, ''));
+      }
+      if (pinMatch) {
+        setStudentPin(pinMatch[1].replace(/\D/g, '').slice(0, 8));
+      }
+      setStudentPinError('');
+      return;
+    }
+    if (targetField === 'code') {
+      const cleaned = text.toUpperCase().replace(/[^A-Z0-9-]/g, '').trim();
+      setStudentAccessCode(cleaned);
+    } else {
+      const cleaned = text.replace(/\D/g, '').slice(0, 8);
+      setStudentPin(cleaned);
+    }
+    setStudentPinError('');
+  };
+
+  const handlePasteClipboard = async (targetField: 'code' | 'pin') => {
+    try {
+      const clipText = await navigator.clipboard.readText();
+      if (!clipText || !clipText.trim()) {
+        showToast('Clipboard kosong. Salin Kode Kelas atau PIN terlebih dahulu.', 'info');
+        return;
+      }
+      applySmartStudentPaste(clipText, targetField);
+      showToast(targetField === 'code' ? 'Kode Kelas berhasil ditempel.' : 'PIN Presensi berhasil ditempel.', 'success');
+    } catch {
+      showToast('Izin tempel otomatis diblokir browser. Ketuk tahan di kolom lalu pilih Tempel/Paste.', 'info');
+    }
+  };
   const [showPassword, setShowPassword] = useState(false);
 
   // States for new school registration modal (Kotak Dialog)
@@ -3443,8 +3928,20 @@ export default function App() {
                     className="bg-white text-lime-800 hover:bg-lime-50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <ClipboardList className="w-5 h-5 shrink-0 text-amber-600" /> 
-                    <span>{profileData?.role === 'Wali Kelas' ? 'Laporan Wali Kelas' : 'Input Nilai Siswa'}</span>
+                    <span>{isWaliKelas ? 'Laporan Wali Kelas' : 'Input Nilai Siswa'}</span>
                   </button>
+                  {hasDualRole && (
+                    <button 
+                      onClick={() => {
+                        setReportsPreferredFrame('wali_kelas');
+                        setActiveTab('homeroom_report');
+                      }}
+                      className="bg-white text-amber-800 hover:bg-amber-50 px-5 py-3.5 rounded-2xl font-extrabold text-sm shadow-md hover:shadow-lg hover:scale-102 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <GraduationCap className="w-5 h-5 shrink-0 text-amber-600" /> 
+                      <span>Laporan Wali Kelas</span>
+                    </button>
+                  )}
                   {!isWaliKelas && (
                     <button 
                       onClick={handleOpenIkiBulanan} 
@@ -3880,11 +4377,45 @@ export default function App() {
                         <div className="flex items-center gap-4">
                            <ClipboardList className="w-6 h-6 transition-colors text-amber-500 group-hover:text-amber-600" />
                            <span className="font-bold transition-colors text-slate-600 group-hover:text-amber-800">
-                             {profileData?.role === 'Wali Kelas' ? 'Laporan Bulanan Wali Kelas' : 'Input Nilai & Rapor Siswa'}
+                             {isWaliKelas ? 'Laporan Bulanan Wali Kelas' : 'Laporan Nilai Siswa'}
                            </span>
                         </div>
                         <ArrowRight className="w-5 h-5 transition-all text-slate-300 group-hover:text-amber-600 group-hover:translate-x-1" />
                      </button>
+                     {hasDualRole && (
+                       <>
+                         <button 
+                           onClick={() => {
+                             setReportsPreferredFrame('presensi_wali_kelas');
+                             setActiveTab('homeroom_report');
+                           }}
+                           className="w-full p-4 sm:p-5 rounded-2xl border border-teal-200 hover:border-teal-400 hover:bg-teal-50 transition-colors flex items-center justify-between group cursor-pointer"
+                         >
+                            <div className="flex items-center gap-4">
+                               <CheckCircle className="w-6 h-6 transition-colors text-teal-600 group-hover:text-teal-700" />
+                               <span className="font-bold transition-colors text-slate-600 group-hover:text-teal-800">
+                                 Laporan Presensi Wali Kelas ({profileData.waliKelasClass || 'Kelas Binaan'})
+                               </span>
+                            </div>
+                            <ArrowRight className="w-5 h-5 transition-all text-slate-300 group-hover:text-teal-600 group-hover:translate-x-1" />
+                         </button>
+                         <button 
+                           onClick={() => {
+                             setReportsPreferredFrame('wali_kelas');
+                             setActiveTab('homeroom_report');
+                           }}
+                           className="w-full p-4 sm:p-5 rounded-2xl border border-amber-200 hover:border-amber-400 hover:bg-amber-50 transition-colors flex items-center justify-between group cursor-pointer"
+                         >
+                            <div className="flex items-center gap-4">
+                               <GraduationCap className="w-6 h-6 transition-colors text-amber-500 group-hover:text-amber-600" />
+                               <span className="font-bold transition-colors text-slate-600 group-hover:text-amber-800">
+                                 Laporan Bulanan Wali Kelas ({profileData.waliKelasClass || 'Kelas Binaan'})
+                               </span>
+                            </div>
+                            <ArrowRight className="w-5 h-5 transition-all text-slate-300 group-hover:text-amber-600 group-hover:translate-x-1" />
+                         </button>
+                       </>
+                     )}
                      {!isWaliKelas && (
                        <button 
                          onClick={handleOpenIkiBulanan}
@@ -4218,6 +4749,8 @@ export default function App() {
             activeDb={activeDb}
             activeAuth={activeAuth}
             trackOp={trackOp}
+            canAccessHomeroom={canAccessHomeroom}
+            waliKelasClass={profileData.waliKelasClass || ''}
           />
         );
       case 'reports':
@@ -4232,6 +4765,7 @@ export default function App() {
             activeAuth={activeAuth}
             trackOp={trackOp}
             showToast={showToast}
+            initialFrame="presensi"
             onNavigateToProfile={() => setActiveTab('profile')}
             onPegawaiSignatureUpdated={handlePegawaiSignatureUpdated}
           />
@@ -4248,7 +4782,7 @@ export default function App() {
             activeAuth={activeAuth}
             trackOp={trackOp}
             showToast={showToast}
-            initialFrame="wali_kelas"
+            initialFrame={isWaliKelas ? 'wali_kelas' : reportsPreferredFrame}
             onNavigateToProfile={() => setActiveTab('profile')}
             onPegawaiSignatureUpdated={handlePegawaiSignatureUpdated}
           />
@@ -4306,12 +4840,12 @@ export default function App() {
                 {!isEditingPhotoName ? (
                   <div className="flex items-center justify-center gap-2 max-w-xl group">
                     <h3 className="text-xl font-black text-slate-800 tracking-tight">
-                      {activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.'}
+                      {activeUserCustomData?.fullname || profileData.namaGuruMapel || currentUser?.displayName || activeUserCustomData?.username || currentUser?.email?.split('@')[0] || 'Pengguna Baru'}
                     </h3>
                     <button 
                       type="button"
                       onClick={() => {
-                        setPhotoNameInput(activeUserCustomData?.fullname || profileData.namaGuruMapel || 'Agan Parta,S.Kom.');
+                        setPhotoNameInput(activeUserCustomData?.fullname || profileData.namaGuruMapel || currentUser?.displayName || activeUserCustomData?.username || currentUser?.email?.split('@')[0] || '');
                         setIsEditingPhotoName(true);
                       }}
                       className="p-1.5 rounded-xl text-slate-400 hover:text-[#8dc63f] hover:bg-emerald-50 active:scale-95 transition-all cursor-pointer border border-transparent hover:border-emerald-200"
@@ -4561,23 +5095,23 @@ export default function App() {
 
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">Peran (Role)</label>
-                    <select disabled={!isProfileEditing} value={profileData.role || 'Guru Mapel'} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, role: e.target.value }))} className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100">
-                      <option value="Guru Mapel">Guru Mata Pelajaran</option>
-                      <option value="Wali Kelas">Wali Kelas</option>
+                    <select disabled={!isProfileEditing} value={normalizeTeacherRole(profileData.role)} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, role: normalizeTeacherRole(e.target.value) }))} className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100">
+                      <option value={ROLE_GURU_MAPEL}>Guru Mata Pelajaran</option>
+                      <option value={ROLE_DUAL}>Guru Mapel &amp; Wali Kelas</option>
                     </select>
                   </div>
 
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">Mata Pelajaran 1 (Utama)</label>
-                    <input type="text" disabled={!isProfileEditing || profileData.role === 'Wali Kelas'} value={profileData.mataPelajaran} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, mataPelajaran: e.target.value }))} placeholder="Contoh: Matematika" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100" />
+                    <input type="text" disabled={!isProfileEditing || isWaliKelasOnly(profileData.role)} value={profileData.mataPelajaran} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, mataPelajaran: e.target.value }))} placeholder="Contoh: Matematika" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100" />
                   </div>
 
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">Mata Pelajaran 2 (Bila Mengajar 2 Mapel)</label>
-                    <input type="text" disabled={!isProfileEditing || profileData.role === 'Wali Kelas'} value={profileData.mataPelajaran2 || ''} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, mataPelajaran2: e.target.value }))} placeholder="Contoh: Informatika (Boleh kosong)" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100" />
+                    <input type="text" disabled={!isProfileEditing || isWaliKelasOnly(profileData.role)} value={profileData.mataPelajaran2 || ''} onChange={e => setProfileData((p: typeof profileData) => ({ ...p, mataPelajaran2: e.target.value }))} placeholder="Contoh: Informatika (Boleh kosong)" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-400 rounded-xl focus:outline-none focus:border-[#8dc63f] focus:ring-2 focus:ring-emerald-100 transition-all text-sm font-semibold text-slate-800 disabled:opacity-60 disabled:bg-slate-50 disabled:text-slate-600 disabled:border-slate-100" />
                   </div>
 
-                  {profileData.role === 'Wali Kelas' && (
+                  {hasWaliKelasRole(profileData.role) && (
                     <>
                       <div className="space-y-1.5">
                         <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">Kelas yang Diwalikan</label>
@@ -5226,7 +5760,7 @@ export default function App() {
                               const displayPhoto = usage.photoURL || defaultProfilePhotoSvg;
 
                               return (
-                                <tr key={usage.username} className={`border-b border-slate-50 last:border-none hover:bg-slate-100/60 transition-colors ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'}`}>
+                                <tr key={usage.uid || usage.username || idx} className={`border-b border-slate-50 last:border-none hover:bg-slate-100/60 transition-colors ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'}`}>
                                   <td className="px-4 py-3">
                                     <div className="flex items-center gap-3">
                                       {/* Photo Avatar Thumbnail (Square frame) */}
@@ -5413,8 +5947,9 @@ export default function App() {
                             tahunPelajaran: profileData.tahunPelajaran || '',
                             mataPelajaran: profileData.mataPelajaran || '',
                             mataPelajaran2: profileData.mataPelajaran2 || '',
-                            role: profileData.role || 'Guru Mapel',
+                            role: normalizeTeacherRole(profileData.role),
                             waliKelasClass: profileData.waliKelasClass || '',
+                            presensiPinCode: profileData.presensiPinCode || '',
                             jumlahSiswaLakiLaki: profileData.jumlahSiswaLakiLaki || 0,
                             jumlahSiswaPerempuan: profileData.jumlahSiswaPerempuan || 0,
                             pegawaiSignatureUrl: profileData.pegawaiSignatureUrl || '',
@@ -5436,9 +5971,20 @@ export default function App() {
                             cachePegawaiSignature(activeAuth.currentUser.uid, cleanProfileData.pegawaiSignatureUrl || '');
                           }
 
+                          const activeUid = activeAuth.currentUser?.uid || '';
+                          const activeEmail = activeAuth.currentUser?.email || '';
+                          const activeUnameKey = (
+                            activeUserCustomData?.username ||
+                            (activeEmail.includes('@') ? activeEmail.split('@')[0] : '')
+                          ).toLowerCase().trim();
+
                           const savePayload = {
                             profileData: cleanProfileData, // Correct nested format
-                            ...cleanProfileData
+                            ...cleanProfileData,
+                            ...(activeUid ? { uid: activeUid } : {}),
+                            ...(activeEmail ? { email: activeEmail } : {}),
+                            ...(activeUnameKey ? { username: activeUnameKey } : {}),
+                            updatedAt: new Date().toISOString()
                           };
                           
                           // 3. Save profile & official signatures directly to Supabase (no Firestore writes!)
@@ -5457,6 +6003,7 @@ export default function App() {
                           }
                           const results = await Promise.all(syncTasks);
                           const allOk = results.every(Boolean);
+                          lastUsersUsageFetchRef.current = 0;
                           if (!allOk) {
                             showToast('Profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase (cek koneksi / RLS).', 'info');
                           } else {
@@ -5487,6 +6034,27 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {/* Akses Petugas Presensi (Siswa) - Khusus Wali Kelas & Dual Role */}
+              {canAccessHomeroom && currentUser && (
+                <div className="w-full mt-6">
+                  <PresensiPinManagerCard
+                    teacherUid={currentUser.uid}
+                    teacherName={
+                      profileData.namaGuruMapel ||
+                      activeUserCustomData?.fullname ||
+                      currentUser.displayName ||
+                      'Wali Kelas'
+                    }
+                    homeroomClass={profileData.waliKelasClass || ''}
+                    knownAccessCode={profileData.presensiPinCode || ''}
+                    onAccessCodeSaved={(code) =>
+                      setProfileData((p: typeof profileData) => ({ ...p, presensiPinCode: code }))
+                    }
+                    showToast={showToast}
+                  />
+                </div>
+              )}
 
               {/* KUMPULAN USER (ADMIN PANEL) - Custom Requested */}
               {isAdmin && (
@@ -5979,9 +6547,53 @@ export default function App() {
 
   // Kami menghapus screen loading terpisah agar transisi langsung dari screen hijau (splash) ke aplikasi utama tanpa ada jeda/screen kedua.
 
+  if (activeStudentPresensiSession) {
+    return (
+      <>
+        <StudentPresensiMode
+          pinSession={activeStudentPresensiSession}
+          onExit={() => {
+            setActiveStudentPresensiSession(null);
+            setIsStudentPresensiLogin(false);
+            setStudentAccessCode('');
+            setStudentPin('');
+            setStudentPinError('');
+            try {
+              sessionStorage.removeItem('kaguci_student_pin_session');
+              sessionStorage.removeItem('kaguci_student_pin_mode');
+              sessionStorage.removeItem('kaguci_student_pin_code');
+              sessionStorage.removeItem('kaguci_student_pin_val');
+            } catch {
+              // ignore
+            }
+          }}
+          showToast={showToast}
+        />
+        <AnimatePresence>
+          {toast && (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 20 }}
+              className={`fixed bottom-20 left-1/2 -translate-x-1/2 z-[300] px-4 py-2.5 rounded-xl text-xs font-bold shadow-lg text-white ${
+                toast.type === 'error'
+                  ? 'bg-rose-600'
+                  : toast.type === 'info'
+                  ? 'bg-slate-800'
+                  : 'bg-emerald-600'
+              }`}
+            >
+              {toast.message}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </>
+    );
+  }
+
   if (!isLoggedIn) {
     return (
-      <div className="h-[100dvh] bg-stone-50 flex flex-col relative overflow-y-auto font-sans pb-8">
+      <div className="h-[100dvh] bg-stone-50 flex flex-col relative overflow-y-auto overscroll-y-contain font-sans pb-8">
         {connectivityBannerNode}
         {splashNode}
         <div className="w-full mx-auto px-6 py-8 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-12 md:gap-8 items-center relative z-10 my-auto max-w-5xl">
@@ -6050,7 +6662,166 @@ export default function App() {
           {/* Right/Bottom Content - Login & Recovery Card */}
           <div className="flex justify-center w-full">
             <div className="bg-white p-7 md:p-10 rounded-2xl shadow-[0_20px_50px_-12px_rgba(0,0,0,0.1)] border border-slate-100/80 w-full max-w-md">
-              {isForgotPassword ? (
+              {isStudentPresensiLogin ? (
+                <div>
+                  <div className="text-center mb-6">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-500 text-white flex items-center justify-center mx-auto mb-3 shadow-md shadow-amber-500/25">
+                      <Fingerprint className="w-6 h-6" />
+                    </div>
+                    <h3 className="text-xl font-bold text-slate-800">Mode Petugas Presensi</h3>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Khusus siswa bidang presensi. Masukkan <strong>Kode Kelas &amp; PIN</strong> dari Wali Kelas.
+                    </p>
+                  </div>
+
+                  <form
+                    autoComplete="off"
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setStudentPinError('');
+                      const cleanCode = studentAccessCode.toUpperCase().replace(/[^A-Z0-9-]/g, '').trim();
+                      const cleanPin = studentPin.replace(/\D/g, '').trim();
+                      if (!cleanCode || !cleanPin) {
+                        setStudentPinError('Kode Kelas dan PIN Presensi wajib diisi.');
+                        return;
+                      }
+                      setIsVerifyingPin(true);
+                      try {
+                        const result = await Promise.race([
+                          verifyPresensiPin(cleanCode, cleanPin),
+                          new Promise<{ ok: false; message: string }>((resolve) =>
+                            setTimeout(
+                              () => resolve({ ok: false, message: 'Koneksi terlalu lama. Periksa jaringan lalu coba lagi.' }),
+                              12000
+                            )
+                          )
+                        ]);
+                        if (!result.ok) {
+                          setStudentPinError(result.message);
+                          return;
+                        }
+                        setActiveStudentPresensiSession(result.record);
+                        showToast(`Selamat datang petugas presensi kelas ${result.record.className}!`, 'success');
+                      } catch {
+                        setStudentPinError('Gagal memeriksa kode akses. Periksa koneksi internet.');
+                      } finally {
+                        setIsVerifyingPin(false);
+                      }
+                    }}
+                    className="space-y-4"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <label className="block text-[10px] font-bold text-slate-600 tracking-wider uppercase">
+                          Kode Kelas
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteClipboard('code')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 text-[10px] font-bold transition-colors cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Tempel</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        name="kaguci_class_code"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
+                        className="w-full px-4 py-3 bg-amber-50/70 border-2 border-amber-400 rounded-lg focus:ring-2 focus:ring-amber-300 focus:border-amber-500 transition-all outline-none text-slate-800 font-mono font-bold uppercase tracking-wider text-sm"
+                        placeholder="Contoh: XI8-A4K9"
+                        value={studentAccessCode}
+                        onPaste={(e) => {
+                          e.preventDefault();
+                          const pasted = e.clipboardData.getData('text');
+                          applySmartStudentPaste(pasted, 'code');
+                        }}
+                        onChange={(e) => {
+                          setStudentPinError('');
+                          setStudentAccessCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''));
+                        }}
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <label className="block text-[10px] font-bold text-slate-600 tracking-wider uppercase">
+                          PIN Presensi
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteClipboard('pin')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 text-[10px] font-bold transition-colors cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Tempel</span>
+                        </button>
+                      </div>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showStudentPin ? 'text' : 'password'}
+                          name="kaguci_class_pin"
+                          inputMode="numeric"
+                          autoComplete="new-password"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          className="w-full pl-4 pr-11 py-3 bg-amber-50/70 border-2 border-amber-400 rounded-lg focus:ring-2 focus:ring-amber-300 focus:border-amber-500 transition-all outline-none text-slate-800 font-mono font-bold tracking-[0.25em] text-lg"
+                          placeholder="••••••"
+                          value={studentPin}
+                          onPaste={(e) => {
+                            e.preventDefault();
+                            const pasted = e.clipboardData.getData('text');
+                            applySmartStudentPaste(pasted, 'pin');
+                          }}
+                          onChange={(e) => {
+                            setStudentPinError('');
+                            setStudentPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                          }}
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowStudentPin((v) => !v)}
+                          title={showStudentPin ? 'Sembunyikan PIN' : 'Lihat PIN'}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 cursor-pointer"
+                        >
+                          {showStudentPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {studentPinError && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                        {studentPinError}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={isVerifyingPin}
+                      className="w-full bg-amber-500 hover:bg-amber-600 text-white font-bold py-3.5 rounded-lg transition-colors text-sm shadow-sm disabled:opacity-60 cursor-pointer"
+                    >
+                      {isVerifyingPin ? 'Memeriksa Akses...' : 'Masuk Mode Presensi'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsStudentPresensiLogin(false);
+                        setStudentPinError('');
+                      }}
+                      className="w-full bg-transparent border-2 border-slate-300 text-slate-600 font-bold py-3 rounded-lg hover:bg-slate-50 transition-colors text-sm cursor-pointer"
+                    >
+                      Kembali ke Login Guru
+                    </button>
+                  </form>
+                </div>
+              ) : isForgotPassword ? (
                 <div>
                   <div className="text-center mb-6">
                     <h3 className="text-xl font-bold text-slate-800">Lupa Password / Username</h3>
@@ -6247,26 +7018,26 @@ export default function App() {
 
                     try {
                       let accData: { fullname?: string; username?: string; configText?: string } | null = null;
-                      let lookupSkippedOrOffline = isFirestoreQuotaBlocked();
+                      let lookupSkippedOrOffline = false;
 
-                      if (!lookupSkippedOrOffline) {
-                        try {
-                          const loginKey = authEmail.toLowerCase().trim();
-                          let d = await getSupabaseDocument('admin_global', 'custom_accounts', loginKey);
-                          if (!d && !isFirestoreQuotaBlocked()) {
-                            const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', loginKey));
-                            if (lookupDoc.exists()) {
-                              d = lookupDoc.data() as Record<string, unknown>;
-                              void saveSupabaseDocument('admin_global', 'custom_accounts', loginKey, d);
-                            }
+                      // Always check Supabase FIRST (even when Firestore quota is blocked!)
+                      try {
+                        const loginKey = authEmail.toLowerCase().trim();
+                        let d = await getSupabaseDocument('admin_global', 'custom_accounts', loginKey);
+                        if (!d && !isFirestoreQuotaBlocked()) {
+                          const lookupDoc = await getDoc(doc(dbDefault, 'custom_accounts', loginKey));
+                          if (lookupDoc.exists()) {
+                            d = lookupDoc.data() as Record<string, unknown>;
+                            void saveSupabaseDocument('admin_global', 'custom_accounts', loginKey, d);
                           }
-                          if (d) {
-                            accData = {
-                              fullname: String(d.fullname || ''),
-                              username: String(d.username || loginKey),
-                              configText: String(d.configText || '')
-                            };
-                          } else {
+                        }
+                        if (d) {
+                          accData = {
+                            fullname: String(d.fullname || ''),
+                            username: String(d.username || loginKey),
+                            configText: String(d.configText || '')
+                          };
+                        } else if (!isFirestoreQuotaBlocked()) {
                             // Confirmed absent in reachable Firestore/Supabase: check if deleted
                             try {
                               await signInWithEmailAndPassword(auth, toAuthEmail(authEmail), authPassword);
@@ -6313,15 +7084,16 @@ export default function App() {
                               setIsAuthLoading(false);
                               return;
                             }
-                          }
-                        } catch (lookupErr) {
-                          const msg = (lookupErr instanceof Error ? lookupErr.message : String(lookupErr)).toLowerCase();
-                          if (isQuotaError(lookupErr) || msg.includes('offline') || msg.includes('unavailable')) {
-                            if (isQuotaError(lookupErr)) markFirestoreQuotaBlocked(true);
-                            lookupSkippedOrOffline = true;
                           } else {
-                            throw lookupErr;
+                            lookupSkippedOrOffline = true;
                           }
+                      } catch (lookupErr) {
+                        const msg = (lookupErr instanceof Error ? lookupErr.message : String(lookupErr)).toLowerCase();
+                        if (isQuotaError(lookupErr) || msg.includes('offline') || msg.includes('unavailable')) {
+                          if (isQuotaError(lookupErr)) markFirestoreQuotaBlocked(true);
+                          lookupSkippedOrOffline = true;
+                        } else {
+                          throw lookupErr;
                         }
                       }
 
@@ -6488,6 +7260,24 @@ export default function App() {
                     >
                       Tambah Akun Baru
                     </button>
+
+                    <div className="relative flex items-center pt-4 pb-1">
+                      <div className="flex-grow border-t border-slate-200"></div>
+                      <span className="flex-shrink-0 mx-3 text-[10px] font-bold text-slate-400 uppercase tracking-widest">Akses Siswa</span>
+                      <div className="flex-grow border-t border-slate-200"></div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsStudentPresensiLogin(true);
+                        setStudentPinError('');
+                      }}
+                      className="w-full bg-amber-50 border-2 border-amber-300 text-amber-800 font-bold py-3 rounded-lg hover:bg-amber-100 transition-colors text-sm flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Fingerprint className="w-4 h-4 shrink-0" />
+                      <span>Mode Petugas Presensi (Siswa)</span>
+                    </button>
                   </form>
                 </div>
               )}
@@ -6634,7 +7424,7 @@ export default function App() {
                             }
                           }
 
-                          const resolvedUsername = trimmedUsername;
+                          const resolvedUsername = trimmedUsername.toLowerCase();
 
                           let usernameExists = false;
                           let usernameOwnerName = '';
@@ -6668,13 +7458,16 @@ export default function App() {
                           }
 
                           // 2. Buat akun native di Firebase Auth
+                          let createdUser: User | null = null;
                           try {
-                            await createUserWithEmailAndPassword(auth, toAuthEmail(regUsername), regPassword);
+                            const cred = await createUserWithEmailAndPassword(auth, toAuthEmail(resolvedUsername), regPassword);
+                            createdUser = cred.user;
                           } catch (authError) {
                             const errObj = authError as { message?: string; code?: string };
                             if (errObj.message?.includes('email-already-in-use') || errObj.code === 'auth/email-already-in-use') {
                               try {
-                                await signInWithEmailAndPassword(auth, toAuthEmail(regUsername), regPassword);
+                                const cred = await signInWithEmailAndPassword(auth, toAuthEmail(resolvedUsername), regPassword);
+                                createdUser = cred.user;
                               } catch {
                                 throw authError;
                               }
@@ -6683,14 +7476,46 @@ export default function App() {
                             }
                           }
 
-                          // 3. Simpan data registrasi ke Supabase terpusat
+                          // Simpan displayName asli pemilik akun ke Firebase Auth & state lokal
+                          if (createdUser && trimmedFullName) {
+                            await updateProfile(createdUser, { displayName: trimmedFullName }).catch(() => {});
+                          }
+
+                          const newCustomData = {
+                            fullname: trimmedFullName,
+                            username: resolvedUsername,
+                            configText: ''
+                          };
+                          setActiveUserCustomData(newCustomData);
+                          safeSetLocalStorage('kaguci_active_custom_user', JSON.stringify(newCustomData));
+                          setProfileData((prev: typeof profileData) => ({
+                            ...prev,
+                            namaGuruMapel: trimmedFullName
+                          }));
+
+                          // 3. Simpan data registrasi ke Supabase terpusat (custom_accounts + users/{uid})
                           await saveSupabaseDocument('admin_global', 'custom_accounts', resolvedUsername, {
-                            fullname: regFullName,
+                            fullname: trimmedFullName,
                             username: resolvedUsername,
                             password: regPassword,
+                            uid: createdUser?.uid || '',
+                            email: createdUser?.email || toAuthEmail(resolvedUsername),
                             configText: '',
                             createdAt: new Date().toISOString()
                           });
+                          if (createdUser?.uid) {
+                            await mergeSupabaseDocument(createdUser.uid, 'users', createdUser.uid, {
+                              fullname: trimmedFullName,
+                              displayName: trimmedFullName,
+                              namaGuruMapel: trimmedFullName,
+                              username: resolvedUsername,
+                              uid: createdUser.uid,
+                              email: createdUser.email || toAuthEmail(resolvedUsername),
+                              profileData: {
+                                namaGuruMapel: trimmedFullName
+                              }
+                            });
+                          }
 
                           // 4. Mark token as used in Supabase
                           if (resolvedToken && resolvedToken !== 'SUPERADMINTOKEN') {

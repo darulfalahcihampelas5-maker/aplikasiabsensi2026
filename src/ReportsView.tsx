@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { type AttendanceScope, getSessionScope, hasWaliKelasRole, isDualRole, isWaliKelasOnly } from './roleUtils';
 import * as XLSX from 'xlsx-js-style';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -19,7 +20,8 @@ import {
   SlidersHorizontal,
   Upload,
   Trash2,
-  Lock
+  Lock,
+  X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, parseISO } from 'date-fns';
@@ -28,6 +30,7 @@ import { kopSuratBase64 } from './kop-surat-b64';
 import HomeroomReportView from './HomeroomReportView';
 import StudentAttendanceRecapView from './StudentAttendanceRecapView';
 import StudentGradesView from './StudentGradesView';
+import SignatureExportPromptModal from './SignatureExportPromptModal';
 import { compareClasses, compareStudentsByClass } from './classSortUtils';
 import type { Firestore } from 'firebase/firestore';
 import type { Auth } from 'firebase/auth';
@@ -57,6 +60,9 @@ interface AttendanceSession {
   meetingNumber: number;
   records: Record<string, Status>;
   userId?: string;
+  scope?: AttendanceScope;
+  recordedBy?: string;
+  recordedNote?: string;
 }
 
 interface ReportsViewProps {
@@ -98,7 +104,7 @@ interface ReportsViewProps {
   activeAuth?: Auth;
   trackOp?: (type: 'read' | 'write', count?: number) => void;
   showToast?: (message: string, type: 'success' | 'info' | 'error') => void;
-  initialFrame?: 'presensi' | 'wali_kelas';
+  initialFrame?: 'presensi' | 'presensi_wali_kelas' | 'nilai' | 'wali_kelas';
   onNavigateToProfile?: () => void;
   onPegawaiSignatureUpdated?: (sigUrl: string) => void;
 }
@@ -145,7 +151,9 @@ export default function ReportsView({
       showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
     }
   };
-  const isWaliKelas = profileData?.role === 'Wali Kelas';
+  const isWaliKelas = isWaliKelasOnly(profileData?.role);
+  const canAccessHomeroom = hasWaliKelasRole(profileData?.role);
+  const hasDualRole = isDualRole(profileData?.role);
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
       return [profileData.waliKelasClass];
@@ -153,8 +161,37 @@ export default function ReportsView({
     return classList;
   }, [isWaliKelas, profileData?.waliKelasClass, classList]);
 
-  const [activeReportFrame, setActiveReportFrame] = useState<'presensi' | 'wali_kelas'>(initialFrame);
+  const resolveFrame = (frame?: 'presensi' | 'presensi_wali_kelas' | 'nilai' | 'wali_kelas'): 'presensi' | 'presensi_wali_kelas' | 'nilai' | 'wali_kelas' => {
+    if (frame === 'presensi') return 'presensi';
+    if (frame === 'presensi_wali_kelas' && canAccessHomeroom) return 'presensi_wali_kelas';
+    if (frame === 'wali_kelas' && canAccessHomeroom) return 'wali_kelas';
+    if (frame === 'nilai') return isWaliKelas ? 'wali_kelas' : 'nilai';
+    return isWaliKelas ? 'wali_kelas' : 'nilai';
+  };
+  const [activeReportFrame, setActiveReportFrame] = useState<'presensi' | 'presensi_wali_kelas' | 'nilai' | 'wali_kelas'>(() => resolveFrame(initialFrame));
+  useEffect(() => {
+    setActiveReportFrame(resolveFrame(initialFrame));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFrame, isWaliKelas, canAccessHomeroom]);
   const [gradesSubTab, setGradesSubTab] = useState<'input' | 'preview'>('input');
+  const [sigPromptState, setSigPromptState] = useState<{ open: boolean; format: 'PDF' | 'Excel' }>({
+    open: false,
+    format: 'PDF'
+  });
+  // Separate sessions cleanly so Guru Mapel documents and Wali Kelas documents NEVER mix
+  const mapelSessions = useMemo(
+    () => attendanceSessions.filter((s) => getSessionScope(s) === 'mapel'),
+    [attendanceSessions]
+  );
+  const waliKelasSessions = useMemo(
+    () => attendanceSessions.filter((s) => getSessionScope(s) === 'wali_kelas'),
+    [attendanceSessions]
+  );
+  const isHomeroomPresensiFrame = activeReportFrame === 'presensi_wali_kelas' && canAccessHomeroom;
+  const activePresensiSessions = isHomeroomPresensiFrame ? waliKelasSessions : mapelSessions;
+  const signAsWaliKelas = isHomeroomPresensiFrame;
+  const presensiScopeTag = isHomeroomPresensiFrame ? 'WaliKelas_' : 'Mapel_';
+  const presensiSheetTag = isHomeroomPresensiFrame ? 'WK_' : 'Mapel_';
   const [selectedClass, setSelectedClass] = useState<string>(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
       return profileData.waliKelasClass;
@@ -163,10 +200,10 @@ export default function ReportsView({
   });
 
   useEffect(() => {
-    if (isWaliKelas && profileData?.waliKelasClass) {
+    if ((isWaliKelas || isHomeroomPresensiFrame) && profileData?.waliKelasClass) {
       setSelectedClass(profileData.waliKelasClass);
     }
-  }, [isWaliKelas, profileData?.waliKelasClass]);
+  }, [isWaliKelas, isHomeroomPresensiFrame, profileData?.waliKelasClass]);
   const [reportType, setReportType] = useState<'daily' | 'monthly' | 'summary' | 'custom'>('summary');
   const [selectedMonth, setSelectedMonth] = useState<string>(format(new Date(), 'yyyy-MM'));
   const [selectedDailyDate, setSelectedDailyDate] = useState<string>(format(new Date(), 'yyyy-MM-dd'));
@@ -274,10 +311,10 @@ export default function ReportsView({
   const classSessions = useMemo(() => {
     if (!selectedClass) return [];
     if (selectedClass === 'all') {
-      return [...attendanceSessions].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      return [...activePresensiSessions].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     }
-    return attendanceSessions.filter(s => s.className === selectedClass).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-  }, [attendanceSessions, selectedClass]);
+    return activePresensiSessions.filter(s => s.className === selectedClass).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  }, [activePresensiSessions, selectedClass]);
 
   const monthlySessions = useMemo(() => {
     return classSessions.filter(session => session.date.startsWith(selectedMonth));
@@ -490,7 +527,7 @@ export default function ReportsView({
       row2[midCol] = midSigner.title;
     }
     const activeMapel = (selectedMapelForSign || profileData?.mataPelajaran || '').trim();
-    row2[rightCol] = profileData?.role === 'Wali Kelas'
+    row2[rightCol] = signAsWaliKelas
       ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas')
       : (activeMapel 
           ? `Guru Mata Pelajaran ${activeMapel}` 
@@ -582,8 +619,8 @@ export default function ReportsView({
 
         return row;
       });
-      fileName = `Rekap_Total_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
-      sheetName = 'Rekap Total';
+      fileName = `Rekap_${presensiScopeTag}Total_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
+      sheetName = `${presensiSheetTag}Total`.substring(0, 31);
     } else if (reportType === 'monthly') {
       data = classStudents.map((student, i) => {
         const row: Record<string, string | number | boolean> = {
@@ -620,8 +657,8 @@ export default function ReportsView({
 
         return row;
       });
-      fileName = `Rekap_Bulan_${selectedMonth}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
-      sheetName = `Bulan_${selectedMonth}`;
+      fileName = `Rekap_${presensiScopeTag}Bulan_${selectedMonth}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
+      sheetName = `${presensiSheetTag}Bln_${selectedMonth}`.substring(0, 31);
     } else if (reportType === 'custom') {
       data = classStudents.map((student, i) => {
         const row: Record<string, string | number | boolean> = {
@@ -658,8 +695,8 @@ export default function ReportsView({
 
         return row;
       });
-      fileName = `Rekap_${startDate}_sd_${endDate}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
-      sheetName = `Rekap_Rentang`.substring(0, 31);
+      fileName = `Rekap_${presensiScopeTag}${startDate}_sd_${endDate}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
+      sheetName = `${presensiSheetTag}Rentang`.substring(0, 31);
     } else {
       data = classStudents.map((student, i) => {
         const studentDailySessions = classSessions.filter(
@@ -697,14 +734,14 @@ export default function ReportsView({
 
         return row;
       });
-      fileName = `Rekap_Harian_${selectedDailyDate}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
-      sheetName = `Harian_${selectedDailyDate}`;
+      fileName = `Rekap_${presensiScopeTag}Harian_${selectedDailyDate}_${selectedClass === 'all' ? 'Semua_Kelas' : selectedClass}`;
+      sheetName = `${presensiSheetTag}Harian_${selectedDailyDate}`.substring(0, 31);
     }
     
     return { data, fileName, sheetName };
   };
 
-  const exportToExcel = () => {
+  const runExportToExcel = (includeSignatures: boolean) => {
     if (!selectedClass) return;
     const { data, fileName, sheetName } = getExportData();
     if (!data || data.length === 0) {
@@ -718,7 +755,9 @@ export default function ReportsView({
         const worksheet = XLSX.utils.json_to_sheet(data);
         applyStyles(worksheet);
         worksheet['!cols'] = autoFitColumns(data);
-        appendSignatures(worksheet, data);
+        if (includeSignatures) {
+          appendSignatures(worksheet, data);
+        }
         const workbook = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
         XLSX.writeFile(workbook, `${fileName}.xlsx`);
@@ -731,7 +770,17 @@ export default function ReportsView({
     }, 800);
   };
 
-  const exportToPdf = () => {
+  const exportToExcel = () => {
+    if (!selectedClass) return;
+    const { data } = getExportData();
+    if (!data || data.length === 0) {
+      setShowExportSuccess('no_data');
+      return;
+    }
+    setSigPromptState({ open: true, format: 'Excel' });
+  };
+
+  const exportToPdf = (includeSignatures: boolean) => {
     if (!selectedClass) return;
     const { data, fileName } = getExportData();
     if (!data || data.length === 0) {
@@ -764,12 +813,19 @@ export default function ReportsView({
 
         doc.setFontSize(14);
         doc.setFont("helvetica", "bold");
-        doc.text('LAPORAN REKAPITULASI KEHADIRAN SISWA', pageWidth / 2, startY, { align: 'center' });
+        doc.text(
+          isHomeroomPresensiFrame
+            ? 'LAPORAN REKAPITULASI KEHADIRAN SISWA (WALI KELAS)'
+            : 'LAPORAN REKAPITULASI KEHADIRAN SISWA (GURU MAPEL)',
+          pageWidth / 2,
+          startY,
+          { align: 'center' }
+        );
         
         doc.setFontSize(11);
         doc.setFont("helvetica", "normal");
         // Two-Column Symmetrical Header Layout (Row 1, Row 2, Row 3)
-        const isWaliKelas = profileData.role === 'Wali Kelas';
+        const isWaliKelas = signAsWaliKelas;
         const labelLeftX = 14;
         const valLeftX = 48;
 
@@ -1087,7 +1143,7 @@ export default function ReportsView({
             : '';
 
         const activeMapel = (selectedMapelForSign || profileData?.mataPelajaran || '').trim();
-        const teacherLabel = profileData?.role === 'Wali Kelas'
+        const teacherLabel = signAsWaliKelas
           ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas')
           : (activeMapel
               ? `Guru Mata Pelajaran ${activeMapel}`
@@ -1108,7 +1164,7 @@ export default function ReportsView({
           // Kiri
           doc.text('Mengetahui,', leftX, sigY);
           doc.text(leftSigner.title, leftX, sigY + 5);
-          if (leftSignerRole === 'kepala_sekolah') {
+          if (includeSignatures && leftSignerRole === 'kepala_sekolah') {
             await drawKepalaSignatureAndStampPdf(doc, {
               x: leftX,
               sigImageY,
@@ -1122,7 +1178,7 @@ export default function ReportsView({
           // Tengah
           doc.text('Mengetahui,', midX, sigY);
           doc.text(midSigner.title, midX, sigY + 5);
-          if (midSignerRole === 'kepala_sekolah') {
+          if (includeSignatures && midSignerRole === 'kepala_sekolah') {
             await drawKepalaSignatureAndStampPdf(doc, {
               x: midX,
               sigImageY,
@@ -1136,11 +1192,13 @@ export default function ReportsView({
           // Kanan
           doc.text(dateStr, rightX, sigY);
           doc.text(teacherLabel, rightX, sigY + 5);
-          await drawPegawaiSignaturePdf(doc, {
-            x: rightX,
-            sigImageY,
-            pegawaiSignatureUrl: pegawaiSigUrl
-          });
+          if (includeSignatures) {
+            await drawPegawaiSignaturePdf(doc, {
+              x: rightX,
+              sigImageY,
+              pegawaiSignatureUrl: pegawaiSigUrl
+            });
+          }
           doc.text(teacherName, rightX, nameY);
           if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
         } else {
@@ -1153,7 +1211,7 @@ export default function ReportsView({
             const leftX = 26;
             doc.text('Mengetahui,', leftX, sigY);
             doc.text(activeLeft.title, leftX, sigY + 5);
-            if (activeLeftRole === 'kepala_sekolah') {
+            if (includeSignatures && activeLeftRole === 'kepala_sekolah') {
               await drawKepalaSignatureAndStampPdf(doc, {
                 x: leftX,
                 sigImageY,
@@ -1167,11 +1225,13 @@ export default function ReportsView({
 
           doc.text(dateStr, rightX, sigY);
           doc.text(teacherLabel, rightX, sigY + 5);
-          await drawPegawaiSignaturePdf(doc, {
-            x: rightX,
-            sigImageY,
-            pegawaiSignatureUrl: pegawaiSigUrl
-          });
+          if (includeSignatures) {
+            await drawPegawaiSignaturePdf(doc, {
+              x: rightX,
+              sigImageY,
+              pegawaiSignatureUrl: pegawaiSigUrl
+            });
+          }
           doc.text(teacherName, rightX, nameY);
           if (teacherNIP) doc.text(teacherNIP, rightX, nipY);
         }
@@ -1188,96 +1248,139 @@ export default function ReportsView({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6">
-      {/* Switcher Header */}
-      <div className="bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 shadow-sm flex flex-col sm:flex-row items-stretch gap-2.5">
+      {/* Top-Level Switcher: Separated Presensi Mapel / Presensi Wali Kelas / Nilai Siswa / Laporan Wali Kelas */}
+      <div className={`bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 shadow-sm grid grid-cols-1 gap-2.5 ${hasDualRole ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-2'}`}>
         <button
-          onClick={() => {
-            if (profileData?.role === 'Wali Kelas') {
-              setActiveReportFrame('presensi');
-            } else {
-              setGradesSubTab('input');
-              setActiveReportFrame('wali_kelas');
-            }
-          }}
-          className={`flex-1 flex items-center justify-center gap-2.5 py-3.5 px-5 rounded-xl font-black text-sm transition-all cursor-pointer ${
-            (profileData?.role === 'Wali Kelas' ? activeReportFrame === 'presensi' : activeReportFrame === 'wali_kelas' && gradesSubTab === 'input')
+          type="button"
+          onClick={() => setActiveReportFrame('presensi')}
+          className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
+            activeReportFrame === 'presensi'
               ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
               : 'text-slate-600 hover:text-slate-900 hover:bg-white'
           }`}
         >
-          {profileData?.role === 'Wali Kelas' ? (
-            <>
-              <FileSpreadsheet className="w-5 h-5" />
-              <span>Laporan Presensi Siswa</span>
-            </>
-          ) : (
-            <>
-              <Pencil className="w-5 h-5" />
-              <span>Input Nilai</span>
-            </>
-          )}
+          <FileSpreadsheet className="w-4 h-4 shrink-0" />
+          <span>{hasDualRole ? 'Presensi Mapel' : 'Laporan Presensi Siswa'}</span>
         </button>
 
-        <button
-          onClick={() => {
-            if (profileData?.role === 'Wali Kelas') {
-              setActiveReportFrame('wali_kelas');
-            } else {
-              setGradesSubTab('preview');
-              setActiveReportFrame('wali_kelas');
-            }
-          }}
-          className={`flex-1 flex items-center justify-center gap-2.5 py-3.5 px-5 rounded-xl font-black text-sm transition-all cursor-pointer ${
-            (profileData?.role === 'Wali Kelas' ? activeReportFrame === 'wali_kelas' : activeReportFrame === 'wali_kelas' && gradesSubTab === 'preview')
-              ? profileData?.role === 'Wali Kelas'
+        {canAccessHomeroom && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveReportFrame('presensi_wali_kelas');
+              if (profileData?.waliKelasClass) {
+                setSelectedClass(profileData.waliKelasClass);
+              }
+            }}
+            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
+              activeReportFrame === 'presensi_wali_kelas'
                 ? 'bg-amber-500 text-white shadow-md shadow-amber-500/30'
-                : 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-white'
-          }`}
-        >
-          {profileData?.role === 'Wali Kelas' ? (
-            <>
-              <ClipboardList className="w-5 h-5" />
-              <span>Laporan Wali Kelas</span>
-            </>
-          ) : (
-            <>
-              <Eye className="w-5 h-5" />
-              <span>Preview Nilai</span>
-            </>
-          )}
-        </button>
+                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+            }`}
+          >
+            <Calendar className="w-4 h-4 shrink-0" />
+            <span>Presensi Wali Kelas{profileData?.waliKelasClass ? ` (${profileData.waliKelasClass})` : ''}</span>
+          </button>
+        )}
+
+        {!isWaliKelas && (
+          <button
+            type="button"
+            onClick={() => setActiveReportFrame('nilai')}
+            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
+              activeReportFrame === 'nilai'
+                ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+            }`}
+          >
+            <ClipboardList className="w-4 h-4 shrink-0" />
+            <span>{hasDualRole ? 'Nilai Siswa' : 'Laporan Nilai Siswa'}</span>
+          </button>
+        )}
+
+        {canAccessHomeroom && (
+          <button
+            type="button"
+            onClick={() => setActiveReportFrame('wali_kelas')}
+            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
+              activeReportFrame === 'wali_kelas'
+                ? 'bg-amber-500 text-white shadow-md shadow-amber-500/30'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+            }`}
+          >
+            <ClipboardList className="w-4 h-4 shrink-0" />
+            <span>Laporan Wali Kelas</span>
+          </button>
+        )}
       </div>
 
-      {activeReportFrame === 'wali_kelas' ? (
-        profileData?.role === 'Wali Kelas' ? (
-          <HomeroomReportView
-            classList={effectiveClassList}
-            students={students}
-            attendanceSessions={attendanceSessions}
-            activeDb={activeDb}
-            activeAuth={activeAuth}
-            trackOp={trackOp}
-            showToast={showToast}
-            profileData={profileData}
-            officialSignatures={effectiveOfficialSig}
-            onPegawaiSignatureUpdated={handleSelfSignatureChange}
-          />
-        ) : (
-          <StudentGradesView
-            classList={effectiveClassList}
-            students={students}
-            attendanceSessions={attendanceSessions}
-            profileData={profileData}
-            officialSignatures={effectiveOfficialSig}
-            activeDb={activeDb}
-            activeAuth={activeAuth}
-            trackOp={trackOp}
-            showToast={showToast}
-            initialSubTab={gradesSubTab}
-            onPegawaiSignatureUpdated={handleSelfSignatureChange}
-          />
-        )
+      {activeReportFrame === 'wali_kelas' && canAccessHomeroom ? (
+        <HomeroomReportView
+          classList={effectiveClassList}
+          students={students}
+          attendanceSessions={waliKelasSessions}
+          activeDb={activeDb}
+          activeAuth={activeAuth}
+          trackOp={trackOp}
+          showToast={showToast}
+          profileData={profileData}
+          officialSignatures={effectiveOfficialSig}
+          onPegawaiSignatureUpdated={handleSelfSignatureChange}
+        />
+      ) : activeReportFrame === 'nilai' && !isWaliKelas ? (
+          <div className="space-y-5">
+            {/* Section Header + Sub-tabs inside Laporan Nilai Siswa */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-2xl sm:text-3xl font-black text-slate-800 tracking-tight">
+                  Laporan Nilai Siswa
+                </h2>
+                <p className="text-slate-600 mt-1 text-sm">
+                  Input tugas, rekapitulasi nilai, ekspor Excel/PDF, dan informasi WhatsApp.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1.5 rounded-2xl border border-slate-200 w-full md:w-auto md:min-w-[320px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setGradesSubTab('input')}
+                  className={`w-full h-10 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
+                    gradesSubTab === 'input'
+                      ? 'bg-[#8dc63f] text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+                  }`}
+                >
+                  <Pencil className="w-4 h-4 shrink-0" />
+                  <span>Input Nilai</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGradesSubTab('preview')}
+                  className={`w-full h-10 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
+                    gradesSubTab === 'preview'
+                      ? 'bg-[#8dc63f] text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+                  }`}
+                >
+                  <Eye className="w-4 h-4 shrink-0" />
+                  <span>Preview Nilai</span>
+                </button>
+              </div>
+            </div>
+
+            <StudentGradesView
+              classList={effectiveClassList}
+              students={students}
+              attendanceSessions={mapelSessions}
+              profileData={profileData}
+              officialSignatures={effectiveOfficialSig}
+              activeDb={activeDb}
+              activeAuth={activeAuth}
+              trackOp={trackOp}
+              showToast={showToast}
+              initialSubTab={gradesSubTab}
+              onPegawaiSignatureUpdated={handleSelfSignatureChange}
+            />
+          </div>
       ) : selectedClass === 'rekap_siswa' ? (
         <div className="space-y-6">
           {/* Navigasi Pilihan Rekapitulasi Presensi - Tombol Kelas & Rekap Persiswa Tetap Muncul */}
@@ -1311,7 +1414,8 @@ export default function ReportsView({
 
           <StudentAttendanceRecapView
             students={students}
-            attendanceSessions={attendanceSessions}
+            attendanceSessions={activePresensiSessions}
+            attendanceScope={isHomeroomPresensiFrame ? 'wali_kelas' : 'mapel'}
             profileData={profileData}
             officialSignatures={effectiveOfficialSig}
             activeDb={activeDb}
@@ -1323,12 +1427,20 @@ export default function ReportsView({
           />
         </div>
       ) : (
-        /* Frame 1: Laporan Presensi Siswa */
+        /* Frame 1: Laporan Presensi (Mapel or Wali Kelas) */
         <>
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
-              <h2 className="text-2xl sm:text-3xl font-black text-slate-800 tracking-tight">Laporan Presensi Siswa</h2>
-              <p className="text-slate-600 mt-1">Unduh &amp; cetak rekapitulasi kehadiran siswa</p>
+              <h2 className="text-2xl sm:text-3xl font-black text-slate-800 tracking-tight">
+                {isHomeroomPresensiFrame
+                  ? `Laporan Presensi Wali Kelas${profileData?.waliKelasClass ? ` (${profileData.waliKelasClass})` : ''}`
+                  : 'Laporan Presensi Siswa'}
+              </h2>
+              <p className="text-slate-600 mt-1">
+                {isHomeroomPresensiFrame
+                  ? 'Dokumen khusus Presensi Harian Wali Kelas & Petugas Presensi — terpisah dari Guru Mapel'
+                  : 'Dokumen khusus Guru Mata Pelajaran — terpisah dari presensi Wali Kelas'}
+              </p>
             </div>
             
             <div className="flex flex-wrap w-full md:w-auto gap-3">
@@ -1366,36 +1478,36 @@ export default function ReportsView({
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider">Pilih Kelas</label>
-                  {isWaliKelas && profileData?.waliKelasClass && (
-                    <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                  {(isWaliKelas || isHomeroomPresensiFrame) && profileData?.waliKelasClass && (
+                    <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
                       Wali Kelas {profileData.waliKelasClass}
                     </span>
                   )}
                 </div>
 
-                {isWaliKelas && profileData?.waliKelasClass && (
+                {(isWaliKelas || isHomeroomPresensiFrame) && profileData?.waliKelasClass && (
                   <div className="grid grid-cols-2 gap-2 mb-3 bg-slate-100 p-1.5 rounded-xl border border-slate-200/80 shadow-xs">
                     <button
                       type="button"
                       onClick={() => setSelectedClass(profileData.waliKelasClass || '')}
                       className={`py-2 px-3 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                         selectedClass !== 'rekap_siswa'
-                          ? 'bg-emerald-600 text-white shadow-xs'
+                          ? 'bg-amber-500 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
                       }`}
                     >
-                      🏫 Kelas {profileData.waliKelasClass}
+                      Kelas {profileData.waliKelasClass}
                     </button>
                     <button
                       type="button"
                       onClick={() => setSelectedClass('rekap_siswa')}
                       className={`py-2 px-3 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                         selectedClass === 'rekap_siswa'
-                          ? 'bg-emerald-600 text-white shadow-xs'
+                          ? 'bg-amber-500 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
                       }`}
                     >
-                      👤 Rekap Persiswa
+                      Rekap Persiswa
                     </button>
                   </div>
                 )}
@@ -1405,15 +1517,17 @@ export default function ReportsView({
                   value={selectedClass}
                   onChange={(e) => setSelectedClass(e.target.value)}
                 >
-                  {isWaliKelas ? (
+                  {(isWaliKelas || isHomeroomPresensiFrame) ? (
                     <>
-                      {profileData?.waliKelasClass && (
+                      {profileData?.waliKelasClass ? (
                         <option value={profileData.waliKelasClass}>
-                          {profileData.waliKelasClass} (Kelas yang Diwali Kelasi)
+                          {profileData.waliKelasClass} (Kelas yang Diwalikan)
                         </option>
+                      ) : (
+                        <option value="">-- Atur Kelas Perwalian di Profil --</option>
                       )}
                       <option value="rekap_siswa">
-                        👤 Rekap Persiswa {profileData?.waliKelasClass ? `(${profileData.waliKelasClass})` : ''}
+                        Rekap Persiswa {profileData?.waliKelasClass ? `(${profileData.waliKelasClass})` : ''}
                       </option>
                     </>
                   ) : (
@@ -1421,14 +1535,14 @@ export default function ReportsView({
                       <option value="">-- Pilih Kelas --</option>
                       <option value="all">Semua Kelas</option>
                       {effectiveClassList.slice().sort(compareClasses).map(c => <option key={c} value={c}>{c}</option>)}
-                      <option value="rekap_siswa">👤 Rekap Persiswa</option>
+                      <option value="rekap_siswa">Rekap Persiswa</option>
                     </>
                   )}
                 </select>
-                {isWaliKelas && profileData?.waliKelasClass && (
-                  <p className="text-[11px] text-emerald-800 font-bold mt-1.5 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    Pilih kelas binaan Anda ({profileData.waliKelasClass}) atau Rekap Persiswa.
+                {(isWaliKelas || isHomeroomPresensiFrame) && profileData?.waliKelasClass && (
+                  <p className="text-[11px] text-amber-800 font-bold mt-1.5 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    Khusus kelas perwalian Anda ({profileData.waliKelasClass}) atau Rekap Persiswa.
                   </p>
                 )}
               </div>
@@ -1576,8 +1690,21 @@ export default function ReportsView({
                     </select>
                   </div>
 
+                  {/* Scope Notice */}
+                  <div className={`p-2.5 border rounded-xl text-[10.5px] font-semibold ${isHomeroomPresensiFrame ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    {isHomeroomPresensiFrame ? (
+                      <>
+                        Dokumen ini khusus <strong>Presensi Wali Kelas {profileData?.waliKelasClass || ''}</strong> (terhubung ke Mode Petugas Presensi Siswa &amp; terpisah dari Guru Mapel).
+                      </>
+                    ) : (
+                      <>
+                        Dokumen ini khusus <strong className="text-emerald-800">Presensi Guru Mata Pelajaran</strong>. Untuk presensi kelas binaan, buka tab <strong className="text-amber-700">Presensi Wali Kelas</strong>.
+                      </>
+                    )}
+                  </div>
+
                   {/* Pilihan Mapel untuk Tanda Tangan Guru Mapel */}
-                  {profileData?.role !== 'Wali Kelas' && (profileData?.mataPelajaran || profileData?.mataPelajaran2) && (
+                  {!signAsWaliKelas && (profileData?.mataPelajaran || profileData?.mataPelajaran2) && (
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1 flex items-center justify-between">
                         <span>3. Mapel untuk Tanda Tangan</span>
@@ -1628,7 +1755,7 @@ export default function ReportsView({
                       </div>
                     )}
                     <div className="text-slate-700 truncate">
-                      <span className="font-bold text-emerald-900">Kanan:</span> {profileData?.role === 'Wali Kelas' ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
+                      <span className="font-bold text-emerald-900">Kanan:</span> {signAsWaliKelas ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
                     </div>
                   </div>
 
@@ -2046,23 +2173,34 @@ export default function ReportsView({
           >
             <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setShowPdfOptionsModal(false)}></div>
             <motion.div 
-              initial={{ scale: 0.9, opacity: 0, y: 20 }}
+              initial={{ scale: 0.95, opacity: 0, y: 16 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              className="bg-white w-full max-w-md rounded-[2rem] shadow-2xl relative z-10 overflow-hidden"
+              exit={{ scale: 0.95, opacity: 0, y: 16 }}
+              className="bg-white w-full max-w-md max-h-[90vh] rounded-[2rem] shadow-2xl relative z-10 overflow-hidden flex flex-col"
             >
-              <div className="p-8">
-                <div className="flex items-center gap-4 mb-6">
-                  <div className="w-12 h-12 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center rotate-3">
-                    <FileDown className="w-6 h-6" />
+              {/* Fixed Header */}
+              <div className="shrink-0 px-6 sm:px-7 pt-6 pb-4 border-b border-slate-100 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-11 h-11 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center rotate-3 shrink-0">
+                    <FileDown className="w-5 h-5" />
                   </div>
-                  <div>
-                    <h3 className="text-xl font-black text-slate-800">Opsi Ekspor PDF</h3>
-                    <p className="text-slate-500 text-sm font-medium">Pilih komponen tabel tambahan</p>
+                  <div className="min-w-0">
+                    <h3 className="text-lg sm:text-xl font-black text-slate-800 leading-tight">Opsi Ekspor PDF</h3>
+                    <p className="text-slate-500 text-xs sm:text-sm font-medium">Pilih komponen tabel tambahan</p>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPdfOptionsModal(false)}
+                  className="p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
+                  aria-label="Tutup opsi ekspor PDF"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
 
-                <div className="space-y-4 mb-6">
+              {/* Scrollable Content */}
+              <div className="flex-1 min-h-0 overflow-y-auto px-6 sm:px-7 py-4 space-y-4">
                   {/* Selector Penandatangan di Modal */}
                   <div className="p-4 bg-slate-50 border-2 border-slate-200/80 rounded-2xl space-y-3">
                     <div>
@@ -2111,7 +2249,7 @@ export default function ReportsView({
                     </div>
 
                     {/* Pilihan Mapel untuk Tanda Tangan di Modal Cetak PDF */}
-                    {profileData?.role !== 'Wali Kelas' && (profileData?.mataPelajaran || profileData?.mataPelajaran2) && (
+                    {!signAsWaliKelas && (profileData?.mataPelajaran || profileData?.mataPelajaran2) && (
                       <div>
                         <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider mb-1 flex items-center justify-between">
                           <span>3. Mapel untuk Tanda Tangan</span>
@@ -2145,7 +2283,7 @@ export default function ReportsView({
 
                     <div className="pt-2 border-t border-slate-200 text-[10.5px] text-slate-600 space-y-2">
                       <div>
-                        <span className="font-bold text-rose-700">Tanda Tangan Kanan (Otomatis):</span> {profileData?.role === 'Wali Kelas' ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
+                        <span className="font-bold text-rose-700">Tanda Tangan Kanan (Otomatis):</span> {signAsWaliKelas ? (profileData?.waliKelasClass ? `Wali Kelas ${profileData.waliKelasClass}` : 'Wali Kelas') : (selectedMapelForSign || profileData?.mataPelajaran ? `Guru Mapel (${selectedMapelForSign || profileData?.mataPelajaran})` : 'Guru Mapel')} ({profileData?.namaGuruMapel || 'Belum diisi'})
                       </div>
                       <div className="flex items-center justify-between gap-2 bg-white p-2 rounded-xl border border-slate-200">
                         <div className="flex items-center gap-2 min-w-0">
@@ -2196,31 +2334,48 @@ export default function ReportsView({
                       <div className="text-sm text-slate-500">Siswa dengan Alpa, Sakit, dan Izin tertinggi.</div>
                     </div>
                   </label>
-                </div>
+              </div>
 
-                <div className="flex gap-3">
-                  <button 
-                    onClick={() => setShowPdfOptionsModal(false)}
-                    className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3.5 rounded-xl font-bold transition-colors active:scale-95"
-                  >
-                    Batal
-                  </button>
-                  <button 
-                    onClick={() => {
-                      setShowPdfOptionsModal(false);
-                      exportToPdf();
-                    }}
-                    className="flex-1 bg-rose-600 hover:bg-rose-700 text-white py-3.5 rounded-xl font-bold flex items-center justify-center gap-2 transition-colors shadow-lg shadow-rose-200 active:scale-95"
-                  >
-                    <CheckCircle2 className="w-5 h-5" />
-                    Ekspor
-                  </button>
-                </div>
+              {/* Sticky Footer */}
+              <div className="shrink-0 px-6 sm:px-7 py-4 border-t border-slate-100 bg-white flex gap-3">
+                <button 
+                  type="button"
+                  onClick={() => setShowPdfOptionsModal(false)}
+                  className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-bold transition-colors active:scale-95 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button 
+                  type="button"
+                  onClick={() => {
+                    setShowPdfOptionsModal(false);
+                    setSigPromptState({ open: true, format: 'PDF' });
+                  }}
+                  className="flex-1 bg-rose-600 hover:bg-rose-700 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-colors shadow-lg shadow-rose-200 active:scale-95 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-5 h-5" />
+                  Ekspor PDF
+                </button>
               </div>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
+
+      <SignatureExportPromptModal
+        isOpen={sigPromptState.open}
+        formatLabel={sigPromptState.format}
+        onClose={() => setSigPromptState((prev) => ({ ...prev, open: false }))}
+        onConfirm={(includeSignatures) => {
+          const fmt = sigPromptState.format;
+          setSigPromptState((prev) => ({ ...prev, open: false }));
+          if (fmt === 'Excel') {
+            runExportToExcel(includeSignatures);
+          } else {
+            exportToPdf(includeSignatures);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { isWaliKelasOnly } from './roleUtils';
 import { 
   Calendar, 
   User as UserIcon, 
@@ -35,6 +36,7 @@ import {
   ensureTransparentStampPng,
   enhanceSignatureClarity
 } from './signatureUtils';
+import SignatureExportPromptModal from './SignatureExportPromptModal';
 
 export interface StudentRecapItem {
   id: string;
@@ -58,6 +60,7 @@ export type RecapSignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' |
 interface StudentAttendanceRecapViewProps {
   students: StudentRecapItem[];
   attendanceSessions: AttendanceSessionRecapItem[];
+  attendanceScope?: 'mapel' | 'wali_kelas';
   profileData: {
     namaGuruMapel: string;
     namaKepalaSekolah: string;
@@ -99,6 +102,7 @@ interface StudentAttendanceRecapViewProps {
 export default function StudentAttendanceRecapView({
   students,
   attendanceSessions,
+  attendanceScope,
   profileData,
   officialSignatures,
   activeDb,
@@ -167,7 +171,7 @@ export default function StudentAttendanceRecapView({
     }
   };
 
-  const isWaliKelas = profileData?.role === 'Wali Kelas';
+  const isWaliKelas = isWaliKelasOnly(profileData?.role);
   const rawHomeroom = (profileData?.waliKelasClass || defaultClass || '').trim();
   const homeroomClass = rawHomeroom === 'rekap_siswa' ? '' : rawHomeroom;
 
@@ -242,6 +246,10 @@ export default function StudentAttendanceRecapView({
 
   // Export loading state
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [sigPromptState, setSigPromptState] = useState<{ open: boolean; format: 'PDF' | 'Excel' }>({
+    open: false,
+    format: 'PDF'
+  });
 
   // Zoom control state for A4 preview
   const [zoomScale, setZoomScale] = useState<number>(1);
@@ -432,12 +440,25 @@ export default function StudentAttendanceRecapView({
   const midSigner = useMemo(() => getSignerDetails(midSignerRole), [midSignerRole, getSignerDetails]);
   const is3Signers = midSigner.enabled && midSignerRole !== 'none';
 
-  // Penentuan Tanda Tangan Kanan: Sesuai peran Wali Kelas atau Guru Mapel
+  // Penentuan Tanda Tangan Kanan: Terpisah tegas sesuai scope dokumen (Mapel vs Wali Kelas)
   const resolvedRightRole = useMemo<'wali_kelas' | 'guru_mapel'>(() => {
+    if (attendanceScope === 'wali_kelas') return 'wali_kelas';
+    if (attendanceScope === 'mapel') return 'guru_mapel';
     if (rightSignerType === 'wali_kelas') return 'wali_kelas';
     if (rightSignerType === 'guru_mapel') return 'guru_mapel';
     return isWaliKelas ? 'wali_kelas' : 'guru_mapel';
-  }, [rightSignerType, isWaliKelas]);
+  }, [attendanceScope, rightSignerType, isWaliKelas]);
+
+  const scopeDocLabel = attendanceScope === 'wali_kelas'
+    ? 'Dokumen Presensi Wali Kelas'
+    : attendanceScope === 'mapel'
+      ? 'Dokumen Presensi Guru Mata Pelajaran'
+      : '';
+  const scopeFileTag = attendanceScope === 'wali_kelas'
+    ? 'WaliKelas_'
+    : attendanceScope === 'mapel'
+      ? 'Mapel_'
+      : '';
 
   const rightSignerTitle = useMemo(() => {
     if (resolvedRightRole === 'wali_kelas') {
@@ -459,7 +480,7 @@ export default function StudentAttendanceRecapView({
   }, [profileData?.nipGuruMapel, profileData?.nipGuruWali]);
 
   // Generate jsPDF Document
-  const generateStudentPDF = async (): Promise<{ doc: jsPDF; fileName: string }> => {
+  const generateStudentPDF = async (includeSignatures = true): Promise<{ doc: jsPDF; fileName: string }> => {
     if (!selectedStudent) {
       throw new Error('Siswa belum dipilih');
     }
@@ -484,7 +505,16 @@ export default function StudentAttendanceRecapView({
     const titleY = imgY + imgHeight + 6;
     doc.setFontSize(13);
     doc.setFont('helvetica', 'bold');
-    doc.text('REKAPITULASI KEHADIRAN SISWA', pageWidth / 2, titleY, { align: 'center' });
+    doc.text(
+      attendanceScope === 'wali_kelas'
+        ? 'REKAPITULASI KEHADIRAN SISWA (WALI KELAS)'
+        : attendanceScope === 'mapel'
+          ? 'REKAPITULASI KEHADIRAN SISWA (GURU MAPEL)'
+          : 'REKAPITULASI KEHADIRAN SISWA',
+      pageWidth / 2,
+      titleY,
+      { align: 'center' }
+    );
 
     // 3. Metadata Siswa & Periode (Dibawah Kop Surat)
     // Sebelah Kiri: Nama Lengkap Siswa, NIS, Kelas, Periode
@@ -789,7 +819,7 @@ export default function StudentAttendanceRecapView({
       const leftX = 25;
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSigner.title, leftX, sigY + 5);
-      if (leftSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && leftSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: leftX,
           sigImageY,
@@ -810,7 +840,7 @@ export default function StudentAttendanceRecapView({
       const midX = (pageWidth / 2) - 20;
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSigner.title, midX, sigY + 5);
-      if (midSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && midSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: midX,
           sigImageY,
@@ -831,11 +861,13 @@ export default function StudentAttendanceRecapView({
     const dateFormattedNow = format(new Date(), 'dd MMMM yyyy', { locale: id });
     doc.text(`Cililin, ${dateFormattedNow}`, rightX, sigY);
     doc.text(rightSignerTitle, rightX, sigY + 5);
-    await drawPegawaiSignaturePdf(doc, {
-      x: rightX,
-      sigImageY,
-      pegawaiSignatureUrl: pegawaiSigUrl
-    });
+    if (includeSignatures) {
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightX,
+        sigImageY,
+        pegawaiSignatureUrl: pegawaiSigUrl
+      });
+    }
     doc.setFont('helvetica', 'bold');
     doc.text(teacherName, rightX, sigY + 28);
     doc.setFont('helvetica', 'normal');
@@ -844,16 +876,16 @@ export default function StudentAttendanceRecapView({
     }
 
     const safeName = selectedStudent.name.replace(/\s+/g, '_');
-    const fileName = `Rekap_Presensi_${safeName}_${selectedStudent.class || selectedClass}.pdf`;
+    const fileName = `Rekap_Presensi_${scopeFileTag}${safeName}_${selectedStudent.class || selectedClass}.pdf`;
 
     return { doc, fileName };
   };
 
   // Export to PDF directly
-  const handleExportPDF = async () => {
+  const runExportPDF = async (includeSignatures: boolean) => {
     try {
       setIsExporting(true);
-      const { doc, fileName } = await generateStudentPDF();
+      const { doc, fileName } = await generateStudentPDF(includeSignatures);
       doc.save(fileName);
       showToast?.(`Dokumen ${fileName} berhasil diunduh.`, 'success');
     } catch (e) {
@@ -864,14 +896,25 @@ export default function StudentAttendanceRecapView({
     }
   };
 
+  const handleExportPDF = () => {
+    if (!selectedStudent) return;
+    setSigPromptState({ open: true, format: 'PDF' });
+  };
+
   // Export to Excel
-  const handleExportExcel = () => {
+  const runExportExcel = (includeSignatures: boolean) => {
     if (!selectedStudent) return;
     try {
       setIsExporting(true);
       const headerRows = [
-        ['LAPORAN REKAPITULASI KEHADIRAN SISWA'],
-        ['SMA NEGERI 1 CILILIN'],
+        [
+          attendanceScope === 'wali_kelas'
+            ? 'LAPORAN REKAPITULASI KEHADIRAN SISWA (WALI KELAS)'
+            : attendanceScope === 'mapel'
+              ? 'LAPORAN REKAPITULASI KEHADIRAN SISWA (GURU MAPEL)'
+              : 'LAPORAN REKAPITULASI KEHADIRAN SISWA'
+        ],
+        [scopeDocLabel ? `${scopeDocLabel} • SMA NEGERI 1 CILILIN` : 'SMA NEGERI 1 CILILIN'],
         [],
         ['Nama Lengkap Siswa', ':', selectedStudent.name, '', 'Semester', ':', profileData?.semester || '-'],
         ['NIS', ':', selectedStudent.nisn || '-', '', 'Tahun Pelajaran', ':', profileData?.tahunPelajaran || '-'],
@@ -933,7 +976,9 @@ export default function StudentAttendanceRecapView({
         ]
       ];
 
-      const wsData = [...headerRows, ...dataRows, ...statsRows, ...sigRows];
+      const wsData = includeSignatures
+        ? [...headerRows, ...dataRows, ...statsRows, ...sigRows]
+        : [...headerRows, ...dataRows, ...statsRows];
       const worksheet = XLSX.utils.aoa_to_sheet(wsData);
 
       const startDataRow = 9;
@@ -960,7 +1005,7 @@ export default function StudentAttendanceRecapView({
       XLSX.utils.book_append_sheet(workbook, worksheet, 'Rekap Presensi Siswa');
 
       const safeName = selectedStudent.name.replace(/\s+/g, '_');
-      const fileName = `Rekap_Presensi_${safeName}_${selectedStudent.class || selectedClass}.xlsx`;
+      const fileName = `Rekap_Presensi_${scopeFileTag}${safeName}_${selectedStudent.class || selectedClass}.xlsx`;
       XLSX.writeFile(workbook, fileName);
 
       showToast?.(`File Excel ${fileName} berhasil diekspor.`, 'success');
@@ -1028,7 +1073,7 @@ export default function StudentAttendanceRecapView({
         <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5 sm:gap-3 w-full sm:w-auto shrink-0">
           <button
             type="button"
-            onClick={handleExportExcel}
+            onClick={() => setSigPromptState({ open: true, format: 'Excel' })}
             disabled={!selectedStudent || isExporting}
             className="h-10 px-4 sm:px-5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-xs hover:shadow-md border border-emerald-500/30 transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 disabled:shadow-none cursor-pointer"
             title="Export Rekap Kehadiran Siswa ke Excel (.xlsx)"
@@ -1583,21 +1628,21 @@ export default function StudentAttendanceRecapView({
                   {leftSigner.enabled ? (
                     <div className={leftSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
                       <div className="relative inline-block space-y-1">
-                        {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
-                          <img
-                            src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                          />
-                        )}
                         <p className="text-black relative z-10">Mengetahui,</p>
                         <p className="font-medium text-black relative z-10">{leftSigner.title}</p>
-                        <div className="h-20 relative flex items-end my-1">
+                        <div className="h-20 relative flex items-center my-1">
+                          {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                            <img
+                              src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                              alt="Stempel Sekolah"
+                              className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                            />
+                          )}
                           {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                             <img
                               src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                               alt="Tanda Tangan Kepala Sekolah"
-                              className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                              className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                             />
                           )}
                         </div>
@@ -1611,21 +1656,21 @@ export default function StudentAttendanceRecapView({
                   {is3Signers ? (
                     <div className={midSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
                       <div className="relative inline-block space-y-1">
-                        {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
-                          <img
-                            src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                          />
-                        )}
                         <p className="text-black relative z-10">Mengetahui,</p>
                         <p className="font-medium text-black relative z-10">{midSigner.title}</p>
-                        <div className="h-20 relative flex items-end my-1">
+                        <div className="h-20 relative flex items-center my-1">
+                          {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                            <img
+                              src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                              alt="Stempel Sekolah"
+                              className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                            />
+                          )}
                           {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                             <img
                               src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                               alt="Tanda Tangan Kepala Sekolah"
-                              className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                              className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                             />
                           )}
                         </div>
@@ -1635,16 +1680,16 @@ export default function StudentAttendanceRecapView({
                     </div>
                   ) : null}
 
-                  {/* Right Signer (Wali Kelas / Guru Mapel) - Posisikan pasti di sebelah kanan */}
-                  <div className="space-y-1 text-center min-w-[220px] ml-auto">
+                  {/* Right Signer (Wali Kelas / Guru Mapel) - Posisikan pasti di sebelah kanan & TTD sejajar ujung kiri teks */}
+                  <div className="space-y-1 text-left min-w-[220px] ml-auto">
                     <p className="text-black">Cililin, {format(new Date(), 'dd MMMM yyyy', { locale: id })}</p>
                     <p className="font-medium text-black">{rightSignerTitle}</p>
-                    <div className="h-20 relative flex items-center justify-center my-1">
+                    <div className="h-20 relative flex items-center justify-start my-1">
                       {pegawaiSigUrl && (
                         <img
                           src={pegawaiSigUrl}
                           alt="Tanda Tangan Pegawai"
-                          className="max-h-24 max-w-[150px] object-contain relative z-10"
+                          className="max-h-24 max-w-[150px] object-contain object-left relative z-10"
                         />
                       )}
                     </div>
@@ -1663,6 +1708,20 @@ export default function StudentAttendanceRecapView({
       )}
         </div>
       </div>
+      <SignatureExportPromptModal
+        isOpen={sigPromptState.open}
+        formatLabel={sigPromptState.format}
+        onClose={() => setSigPromptState((prev) => ({ ...prev, open: false }))}
+        onConfirm={(includeSignatures) => {
+          const fmt = sigPromptState.format;
+          setSigPromptState((prev) => ({ ...prev, open: false }));
+          if (fmt === 'Excel') {
+            runExportExcel(includeSignatures);
+          } else {
+            void runExportPDF(includeSignatures);
+          }
+        }}
+      />
     </div>
   );
 }

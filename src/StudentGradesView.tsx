@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { isWaliKelasOnly } from './roleUtils';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Plus, 
@@ -62,6 +63,7 @@ import {
   ensureTransparentStampPng,
   enhanceSignatureClarity
 } from './signatureUtils';
+import SignatureExportPromptModal from './SignatureExportPromptModal';
 
 export type SignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_wali' | 'guru_bk' | 'guru_bk_2' | 'none';
 
@@ -321,6 +323,10 @@ export default function StudentGradesView({
 
   // Print & PDF modal state (Ukuran Kertas F4)
   const [isPrintModalOpen, setIsPrintModalOpen] = useState<boolean>(false);
+  const [sigPromptState, setSigPromptState] = useState<{ open: boolean; format: 'PDF' | 'Excel'; action?: 'download' | 'print' }>({
+    open: false,
+    format: 'PDF'
+  });
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
   const [printOrientationOption, setPrintOrientationOption] = useState<'auto' | 'portrait' | 'landscape'>('auto');
   const [printTargetSubTab, setPrintTargetSubTab] = useState<'preview' | 'input'>('preview');
@@ -399,7 +405,7 @@ export default function StudentGradesView({
   const getTeacherSignerInfo = (targetMapel?: string) => {
     const rawMapel = targetMapel !== undefined ? targetMapel : (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
     const mapel = rawMapel ? rawMapel.toUpperCase() : '';
-    const teacherTitle = effectiveProfile?.role === 'Wali Kelas'
+    const teacherTitle = isWaliKelasOnly(effectiveProfile?.role)
       ? (effectiveProfile?.waliKelasClass ? `Wali Kelas ${effectiveProfile.waliKelasClass}` : 'Wali Kelas')
       : (mapel ? `Guru Mata Pelajaran ${mapel}` : 'Guru Mata Pelajaran');
     const teacherName = effectiveProfile.namaGuruMapel || '(________________________)';
@@ -1509,11 +1515,8 @@ export default function StudentGradesView({
     } else {
       lines.push(`*Daftar Siswa Belum Lengkap (${incompleteItems.length} siswa):*`);
       incompleteItems.forEach((item, idx) => {
-        if (scope === 'selected') {
-          lines.push(`${idx + 1}. ${item.student.name}`);
-        } else {
-          lines.push(`${idx + 1}. ${item.student.name} — (${item.missingTitles.join(', ')})`);
-        }
+        const missingCount = item.missingTitles.length;
+        lines.push(`${idx + 1}. ${item.student.name} (*${missingCount}* Tugas yang belum. ${item.missingTitles.join(', ')})`);
       });
     }
 
@@ -1637,6 +1640,7 @@ export default function StudentGradesView({
       allClassAssignmentsForRapor?: StudentAssignment[];
       completenessFilter?: 'all' | 'complete' | 'incomplete';
       includeStatusColumn?: boolean;
+      includeSignatures?: boolean;
     }
   ) => {
     if (studentList.length === 0) {
@@ -1646,6 +1650,7 @@ export default function StudentGradesView({
 
     const completenessFilter = options?.completenessFilter || 'all';
     const includeStatusColumn = Boolean(options?.includeStatusColumn);
+    const includeSignatures = options?.includeSignatures !== false;
     const raporAssignmentsSource = options?.allClassAssignmentsForRapor || assignmentList;
 
     const rawMapel = (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
@@ -1698,7 +1703,7 @@ export default function StudentGradesView({
         rowData.push(
           comp.isComplete
             ? 'Sudah Lengkap'
-            : `Belum Lengkap (${comp.missingTitles.join(', ')})`
+            : `Belum Lengkap (${comp.missingTitles.length} Tugas: ${comp.missingTitles.join(', ')})`
         );
       }
 
@@ -1814,15 +1819,19 @@ export default function StudentGradesView({
       emptyRow2, // Row 10 (Pemisah sebelum tabel)
       tableHeaders, // Row 11 (Table Header)
       ...tableDataRows, // Rows 12+ (Data Siswa)
-      emptySigSpacer1, // Spacer 1
-      emptySigSpacer2, // Spacer 2
-      sigRow1, // Row Sig 1: Mengetahui & Tanggal
-      sigRow2, // Row Sig 2: Jabatan
-      sigRow3, // Row Sig 3: Ruang TTD
-      sigRow4, // Row Sig 4: Ruang TTD
-      sigRow5, // Row Sig 5: Ruang TTD
-      sigRow6, // Row Sig 6: Nama (Bold Underline)
-      sigRow7  // Row Sig 7: NIP
+      ...(includeSignatures
+        ? [
+            emptySigSpacer1, // Spacer 1
+            emptySigSpacer2, // Spacer 2
+            sigRow1, // Row Sig 1: Mengetahui & Tanggal
+            sigRow2, // Row Sig 2: Jabatan
+            sigRow3, // Row Sig 3: Ruang TTD
+            sigRow4, // Row Sig 4: Ruang TTD
+            sigRow5, // Row Sig 5: Ruang TTD
+            sigRow6, // Row Sig 6: Nama (Bold Underline)
+            sigRow7  // Row Sig 7: NIP
+          ]
+        : [])
     ];
 
     const worksheet = XLSX.utils.aoa_to_sheet(aoa);
@@ -1831,7 +1840,7 @@ export default function StudentGradesView({
     const startDataRow = 12;
     const endDataRow = startDataRow + tableDataRows.length - 1;
     const sigStartRow = endDataRow + 3; // +1 & +2 are spacers
-    const sigRowIndices = [0, 1, 2, 3, 4, 5, 6].map(offset => sigStartRow + offset);
+    const sigRowIndices = includeSignatures ? [0, 1, 2, 3, 4, 5, 6].map(offset => sigStartRow + offset) : [];
 
     worksheet['!merges'] = [
       { s: { r: 0, c: 0 }, e: { r: 0, c: numCols - 1 } },
@@ -1849,15 +1858,17 @@ export default function StudentGradesView({
 
     // Add Symmetrical Signature Merges
     const merges = worksheet['!merges'] ?? [];
-    sigRowIndices.forEach((r) => {
-      if (leftSigner.enabled) {
-        merges.push({ s: { r, c: leftStartCol }, e: { r, c: leftEndCol } });
-      }
-      if (is3Signers) {
-        merges.push({ s: { r, c: midStartCol }, e: { r, c: midEndCol } });
-      }
-      merges.push({ s: { r, c: rightStartCol }, e: { r, c: rightEndCol } });
-    });
+    if (includeSignatures) {
+      sigRowIndices.forEach((r) => {
+        if (leftSigner.enabled) {
+          merges.push({ s: { r, c: leftStartCol }, e: { r, c: leftEndCol } });
+        }
+        if (is3Signers) {
+          merges.push({ s: { r, c: midStartCol }, e: { r, c: midEndCol } });
+        }
+        merges.push({ s: { r, c: rightStartCol }, e: { r, c: rightEndCol } });
+      });
+    }
     worksheet['!merges'] = merges;
 
     // 6. Column Widths: Kolom tugas-tugas disamakan ukuran 15 dengan wrap text
@@ -2168,7 +2179,8 @@ export default function StudentGradesView({
     studentList: Student[],
     assignmentList: StudentAssignment[],
     action: 'download' | 'print' = 'download',
-    forcedOrientation?: 'auto' | 'portrait' | 'landscape'
+    forcedOrientation?: 'auto' | 'portrait' | 'landscape',
+    includeSignatures = true
   ) => {
     if (studentList.length === 0) {
       showToast?.('Tidak ada data siswa untuk dicetak.', 'error');
@@ -2376,7 +2388,7 @@ export default function StudentGradesView({
       // Kiri
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSigner.title, leftX, sigY + 5);
-      if (leftSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && leftSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: leftX,
           sigImageY,
@@ -2392,7 +2404,7 @@ export default function StudentGradesView({
       // Tengah
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSigner.title, midX, sigY + 5);
-      if (midSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && midSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: midX,
           sigImageY,
@@ -2408,11 +2420,13 @@ export default function StudentGradesView({
       // Kanan
       doc.text(dateStr, rightX, sigY);
       doc.text(teacherTitle, rightX, sigY + 5);
-      await drawPegawaiSignaturePdf(doc, {
-        x: rightX,
-        sigImageY,
-        pegawaiSignatureUrl: pegawaiSigUrl
-      });
+      if (includeSignatures) {
+        await drawPegawaiSignaturePdf(doc, {
+          x: rightX,
+          sigImageY,
+          pegawaiSignatureUrl: pegawaiSigUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
       doc.text(teacherName, rightX, nameY);
       doc.setFont('helvetica', 'normal');
@@ -2426,7 +2440,7 @@ export default function StudentGradesView({
         const leftX = 26;
         doc.text('Mengetahui,', leftX, sigY);
         doc.text(activeLeft.title, leftX, sigY + 5);
-        if (activeLeftRole === 'kepala_sekolah') {
+        if (includeSignatures && activeLeftRole === 'kepala_sekolah') {
           await drawKepalaSignatureAndStampPdf(doc, {
             x: leftX,
             sigImageY,
@@ -2442,11 +2456,13 @@ export default function StudentGradesView({
 
       doc.text(dateStr, rightX, sigY);
       doc.text(teacherTitle, rightX, sigY + 5);
-      await drawPegawaiSignaturePdf(doc, {
-        x: rightX,
-        sigImageY,
-        pegawaiSignatureUrl: pegawaiSigUrl
-      });
+      if (includeSignatures) {
+        await drawPegawaiSignaturePdf(doc, {
+          x: rightX,
+          sigImageY,
+          pegawaiSignatureUrl: pegawaiSigUrl
+        });
+      }
       doc.setFont('helvetica', 'bold');
       doc.text(teacherName, rightX, nameY);
       doc.setFont('helvetica', 'normal');
@@ -2498,23 +2514,28 @@ export default function StudentGradesView({
     setIsExcelPreviewModalOpen(true);
   };
 
-  // Handler: Confirm and download Excel from Preview Modal
-  const handleExecuteExcelExport = () => {
+  // Handler: Confirm and download Excel from Preview Modal (prompts signature option)
+  const runExecuteExcelExport = (includeSignatures: boolean) => {
     generateAndExportExcel(selectedClassPreview, excelPreviewStudents, activeAssignmentsColumns, {
       allClassAssignmentsForRapor: classAssignmentsPreview,
       completenessFilter: excelPreviewFilter,
-      includeStatusColumn: includeStatusColInExcel
+      includeStatusColumn: includeStatusColInExcel,
+      includeSignatures
     });
     setIsExcelPreviewModalOpen(false);
   };
 
-  // Handler: Print / Download PDF
+  const handleExecuteExcelExport = () => {
+    setSigPromptState({ open: true, format: 'Excel' });
+  };
+
+  // Handler: Print / Download PDF (prompts signature option)
   const handleOpenPrintModal = (target: 'preview' | 'input') => {
     setPrintTargetSubTab(target);
     setIsPrintModalOpen(true);
   };
 
-  const handleExecutePDFAction = (action: 'download' | 'print') => {
+  const runExecutePDFAction = (action: 'download' | 'print', includeSignatures: boolean) => {
     setIsExportingPDF(true);
     setTimeout(async () => {
       try {
@@ -2524,7 +2545,8 @@ export default function StudentGradesView({
             studentsInPreviewClass,
             classAssignmentsPreview,
             action,
-            printOrientationOption
+            printOrientationOption,
+            includeSignatures
           );
         } else {
           const assignmentsForClass = currentClassAssignmentsInput.slice().sort((a, b) => a.date.localeCompare(b.date));
@@ -2533,7 +2555,8 @@ export default function StudentGradesView({
             studentsInInputClass,
             assignmentsForClass,
             action,
-            printOrientationOption
+            printOrientationOption,
+            includeSignatures
           );
         }
         setIsPrintModalOpen(false);
@@ -2544,6 +2567,10 @@ export default function StudentGradesView({
         setIsExportingPDF(false);
       }
     }, 400);
+  };
+
+  const handleExecutePDFAction = (action: 'download' | 'print') => {
+    setSigPromptState({ open: true, format: 'PDF', action });
   };
 
   return (
@@ -2637,7 +2664,7 @@ export default function StudentGradesView({
                     <Plus className="w-3.5 h-3.5 text-[#8dc63f]" />
                     Input Judul Tugas Baru
                   </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-stretch">
                     <input
                       type="text"
                       placeholder="Contoh: Tugas 1 Bangun Ruang / UH 1 Trigonometri"
@@ -2649,15 +2676,15 @@ export default function StudentGradesView({
                           handleSaveNewAssignment();
                         }
                       }}
-                      className="sm:col-span-2 w-full p-3.5 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none placeholder:text-slate-400"
+                      className="sm:col-span-2 w-full h-12 px-4 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none placeholder:text-slate-400"
                     />
                     <button
                       type="button"
                       onClick={handleSaveNewAssignment}
                       disabled={isSaving}
-                      className="sm:col-span-1 w-full p-3.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white font-black text-xs sm:text-sm rounded-2xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                      className="sm:col-span-1 w-full h-12 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white font-black text-xs sm:text-sm rounded-2xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                     >
-                      <Save className="w-4 h-4" />
+                      <Save className="w-4 h-4 shrink-0" />
                       <span>{isSaving ? 'Menyimpan...' : 'Simpan Tugas Baru'}</span>
                     </button>
                   </div>
@@ -2674,7 +2701,7 @@ export default function StudentGradesView({
                       value={selectedAssignmentId}
                       onChange={(e) => setSelectedAssignmentId(e.target.value)}
                       disabled={currentClassAssignmentsInput.length === 0}
-                      className="flex-1 p-3.5 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                      className="flex-1 h-12 px-4 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none disabled:bg-slate-100 disabled:text-slate-400"
                     >
                       {currentClassAssignmentsInput.length === 0 ? (
                         <option value="">-- Belum ada tugas dibuat untuk kelas {selectedClassInput} --</option>
@@ -2688,24 +2715,24 @@ export default function StudentGradesView({
                     </select>
 
                     {selectedAssignmentId && (
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-[290px]">
                         <button
                           type="button"
                           onClick={handleOpenEditModal}
-                          className="px-4 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
+                          className="w-full h-12 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
                           title="Edit Judul & Tanggal Tugas"
                         >
-                          <Edit3 className="w-4 h-4 text-white" />
+                          <Edit3 className="w-4 h-4 text-white shrink-0" />
                           <span>Edit Tugas</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => handleOpenDeleteConfirm(selectedAssignmentId)}
-                          className="px-4 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
+                          className="w-full h-12 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
                           title="Hapus Tugas Ini"
                         >
-                          <Trash2 className="w-4 h-4 text-white" />
+                          <Trash2 className="w-4 h-4 text-white shrink-0" />
                           <span>Hapus Tugas</span>
                         </button>
                       </div>
@@ -2817,17 +2844,17 @@ export default function StudentGradesView({
                       />
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-[290px]">
                       <button
                         type="button"
                         disabled={isSavingKktp || isKktpLocked}
                         onClick={handleSaveKktp}
-                        className="px-4 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
+                        className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
                       >
                         {isSavingKktp ? (
                           <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
                         ) : (
-                          <Save className="w-3.5 h-3.5" />
+                          <Save className="w-3.5 h-3.5 shrink-0" />
                         )}
                         <span>{isSavingKktp ? 'Menyimpan...' : 'Simpan KKTP/KKM'}</span>
                       </button>
@@ -2835,9 +2862,9 @@ export default function StudentGradesView({
                         type="button"
                         disabled={isSavingKktp || !isKktpLocked}
                         onClick={handleEditKktp}
-                        className="px-4 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
+                        className="w-full h-11 px-4 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
+                        <Edit3 className="w-3.5 h-3.5 shrink-0" />
                         <span>Edit</span>
                       </button>
                     </div>
@@ -2848,46 +2875,72 @@ export default function StudentGradesView({
 
             {/* Table Input Nilai Box */}
             <div className="bg-white rounded-3xl p-6 sm:p-8 border-2 border-slate-400 shadow-sm space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b-2 border-slate-200">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-base sm:text-lg font-black text-slate-800">
-                      Tabel Input Nilai Siswa
-                    </h3>
-                    <span className="px-2.5 py-0.5 bg-[#8dc63f]/15 text-[#7bc025] text-[10px] font-black rounded-full uppercase tracking-wider">
-                      Kelas {selectedClassInput || '-'}
-                    </span>
+              <div className="flex flex-col gap-4 pb-4 border-b-2 border-slate-200">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base sm:text-lg font-black text-slate-800">
+                        Tabel Input Nilai Siswa
+                      </h3>
+                      <span className="px-2.5 py-0.5 bg-[#8dc63f]/15 text-[#7bc025] text-[10px] font-black rounded-full uppercase tracking-wider">
+                        Kelas {selectedClassInput || '-'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 font-medium mt-0.5">
+                      {selectedAssignmentId ? (
+                        <>
+                          Menginput nilai untuk:{' '}
+                          <span className="font-bold text-[#7bc025]">
+                            {assignments.find((a) => a.id === selectedAssignmentId)?.title}
+                          </span>
+                        </>
+                      ) : (
+                        'Menampilkan daftar seluruh siswa pada kelas terpilih.'
+                      )}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-500 font-medium mt-0.5">
-                    {selectedAssignmentId ? (
-                      <>
-                        Menginput nilai untuk:{' '}
-                        <span className="font-bold text-[#7bc025]">
-                          {assignments.find((a) => a.id === selectedAssignmentId)?.title}
-                        </span>
-                      </>
-                    ) : (
-                      'Menampilkan daftar seluruh siswa pada kelas terpilih.'
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasUnsavedChanges && (
+                      <span className="px-3 py-1.5 bg-amber-100 text-amber-800 text-[11px] font-extrabold rounded-xl border border-amber-200 whitespace-nowrap">
+                        Ada perubahan belum disimpan
+                      </span>
                     )}
-                  </p>
+                    {selectedAssignmentId && isScoresLocked && (
+                      <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 text-[11px] font-extrabold rounded-xl border border-emerald-200 inline-flex items-center gap-1.5 whitespace-nowrap">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Nilai Tersimpan</span>
+                      </span>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                {/* Symmetrical Action Toolbar */}
+                <div
+                  className={`grid gap-2.5 w-full ${
+                    selectedAssignmentId && isScoresLocked
+                      ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
+                      : 'grid-cols-1 sm:grid-cols-3'
+                  }`}
+                >
                   {/* WhatsApp Incomplete Tasks Button */}
                   <button
                     type="button"
                     onClick={() => handleOpenWaModal('input')}
                     disabled={studentsInInputClass.length === 0 || currentClassAssignmentsInput.length === 0}
-                    className="px-4 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
+                    className="w-full h-11 px-4 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
                     title="Kirim informasi WhatsApp siswa yang tugasnya belum lengkap"
                   >
-                    <MessageCircle className="w-4 h-4" />
+                    <MessageCircle className="w-4 h-4 shrink-0" />
                     <span>Info WA Belum Lengkap</span>
                   </button>
 
                   {/* Import Excel Grades Button */}
-                  <label className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer shadow-md active:scale-95" title="Impor Nilai dari File Excel dengan format: Nama Lengkap Siswa, NIS, Nilai">
-                    <Download className="w-4 h-4 text-white rotate-180" />
+                  <label
+                    className="w-full h-11 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md active:scale-95"
+                    title="Impor Nilai dari File Excel dengan format: Nama Lengkap Siswa, NIS, Nilai"
+                  >
+                    <Download className="w-4 h-4 text-white rotate-180 shrink-0" />
                     <span>Import Excel Nilai</span>
                     <input
                       type="file"
@@ -2897,37 +2950,25 @@ export default function StudentGradesView({
                     />
                   </label>
 
-                  {hasUnsavedChanges && (
-                    <span className="px-3 py-1.5 bg-amber-100 text-amber-800 text-[11px] font-extrabold rounded-xl border border-amber-200">
-                      Ada perubahan belum disimpan
-                    </span>
-                  )}
-
                   {selectedAssignmentId && isScoresLocked && (
-                    <>
-                      <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 text-[11px] font-extrabold rounded-xl border border-emerald-200 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Nilai Tersimpan</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setIsScoresLocked(false)}
-                        disabled={isSaving || studentsInInputClass.length === 0}
-                        className="px-5 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center gap-2 cursor-pointer"
-                      >
-                        <Edit3 className="w-4 h-4" />
-                        <span>Edit Nilai</span>
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      onClick={() => setIsScoresLocked(false)}
+                      disabled={isSaving || studentsInInputClass.length === 0}
+                      className="w-full h-11 px-4 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Edit3 className="w-4 h-4 shrink-0" />
+                      <span>Edit Nilai</span>
+                    </button>
                   )}
 
                   <button
                     type="button"
                     onClick={handleSaveScores}
                     disabled={isSaving || studentsInInputClass.length === 0 || (Boolean(selectedAssignmentId) && isScoresLocked)}
-                    className="px-6 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center gap-2 cursor-pointer"
+                    className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                   >
-                    <Save className="w-4 h-4" />
+                    <Save className="w-4 h-4 shrink-0" />
                     <span>{isSaving ? 'Menyimpan...' : 'Simpan Nilai'}</span>
                   </button>
                 </div>
@@ -3006,40 +3047,48 @@ export default function StudentGradesView({
               )}
 
               {studentsInInputClass.length > 0 && (
-                <div className="flex flex-col sm:flex-row justify-end items-center gap-3 pt-2">
-                  {hasUnsavedChanges && (
-                    <span className="text-xs font-extrabold text-amber-700">
-                      Ada perubahan nilai yang belum disimpan.
-                    </span>
-                  )}
-
-                  {selectedAssignmentId && isScoresLocked && (
-                    <>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasUnsavedChanges && (
+                      <span className="text-xs font-extrabold text-amber-700">
+                        Ada perubahan nilai yang belum disimpan.
+                      </span>
+                    )}
+                    {selectedAssignmentId && isScoresLocked && (
                       <span className="text-xs font-extrabold text-emerald-700 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-4 h-4" />
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
                         <span>Nilai sudah disimpan (klik Edit Nilai untuk mengubah).</span>
                       </span>
+                    )}
+                  </div>
+
+                  <div
+                    className={`grid gap-2.5 w-full sm:w-auto shrink-0 ${
+                      selectedAssignmentId && isScoresLocked ? 'grid-cols-2 sm:min-w-[340px]' : 'grid-cols-1 sm:min-w-[200px]'
+                    }`}
+                  >
+                    {selectedAssignmentId && isScoresLocked && (
                       <button
                         type="button"
                         onClick={() => setIsScoresLocked(false)}
                         disabled={isSaving}
-                        className="w-full sm:w-auto px-6 py-3.5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                        className="w-full h-11 px-5 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                       >
-                        <Edit3 className="w-5 h-5" />
+                        <Edit3 className="w-4 h-4 shrink-0" />
                         <span>Edit Nilai</span>
                       </button>
-                    </>
-                  )}
+                    )}
 
-                  <button
-                    type="button"
-                    onClick={handleSaveScores}
-                    disabled={isSaving || (Boolean(selectedAssignmentId) && isScoresLocked)}
-                    className="w-full sm:w-auto px-8 py-3.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>{isSaving ? 'Menyimpan...' : 'Simpan Nilai Siswa'}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveScores}
+                      disabled={isSaving || (Boolean(selectedAssignmentId) && isScoresLocked)}
+                      className="w-full h-11 px-5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md hover:shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>{isSaving ? 'Menyimpan...' : 'Simpan Nilai Siswa'}</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -3066,16 +3115,16 @@ export default function StudentGradesView({
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full md:w-auto md:min-w-[460px] shrink-0">
                   {/* WhatsApp Incomplete Tasks Button */}
                   <button
                     type="button"
                     onClick={() => handleOpenWaModal('preview')}
                     disabled={studentsInPreviewClass.length === 0 || classAssignmentsPreview.length === 0}
-                    className="flex-1 md:flex-none px-4 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
+                    className="w-full h-11 px-4 bg-[#25D366] hover:bg-[#1ebe57] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md shadow-[#25D366]/25 active:scale-95"
                     title="Kirim informasi WhatsApp siswa yang tugasnya belum lengkap"
                   >
-                    <MessageCircle className="w-4 h-4" />
+                    <MessageCircle className="w-4 h-4 shrink-0" />
                     <span>Info WA</span>
                   </button>
 
@@ -3083,10 +3132,10 @@ export default function StudentGradesView({
                   <button
                     type="button"
                     onClick={handleExportExcelPreview}
-                    className="flex-1 md:flex-none px-5 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#8dc63f]/30 active:scale-95"
+                    className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md shadow-[#8dc63f]/30 active:scale-95"
                     title="Lihat Preview Nilai Sudah Lengkap / Belum Lengkap sebelum Ekspor Excel (.xlsx)"
                   >
-                    <FileSpreadsheet className="w-4 h-4" />
+                    <FileSpreadsheet className="w-4 h-4 shrink-0" />
                     <span>Eksport Excel</span>
                   </button>
 
@@ -3094,10 +3143,10 @@ export default function StudentGradesView({
                   <button
                     type="button"
                     onClick={() => handleOpenPrintModal('preview')}
-                    className="flex-1 md:flex-none px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-rose-600/30 active:scale-95"
+                    className="w-full h-11 px-4 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md shadow-rose-600/30 active:scale-95"
                     title="Cetak Rekap Nilai Siswa ke Kertas F4 (PDF / Print)"
                   >
-                    <Printer className="w-4 h-4" />
+                    <Printer className="w-4 h-4 shrink-0" />
                     <span>Cetak / PDF (F4)</span>
                   </button>
                 </div>
@@ -3171,15 +3220,18 @@ export default function StudentGradesView({
                 </div>
               </div>
 
-              {/* Status Kelengkapan Nilai Filter Pills */}
+              {/* Status Kelengkapan Nilai Filter Buttons (Symmetrical Grid) */}
               {studentsInPreviewClass.length > 0 && (
-                <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-extrabold text-slate-600 mr-1">Filter Kelengkapan Nilai:</span>
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <span className="text-xs font-extrabold text-slate-700 flex items-center gap-1.5">
+                    <Filter className="w-3.5 h-3.5 text-[#8dc63f] shrink-0" />
+                    Filter Kelengkapan Nilai:
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 w-full">
                     <button
                       type="button"
                       onClick={() => setCompletenessFilterPreview('all')}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border ${
+                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center whitespace-nowrap ${
                         completenessFilterPreview === 'all'
                           ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -3190,37 +3242,36 @@ export default function StudentGradesView({
                     <button
                       type="button"
                       onClick={() => setCompletenessFilterPreview('complete')}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         completenessFilterPreview === 'complete'
                           ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
                           : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                       }`}
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setCompletenessFilterPreview('incomplete')}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         completenessFilterPreview === 'incomplete'
                           ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
                           : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                       }`}
                     >
-                      <AlertCircle className="w-3.5 h-3.5" />
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                       <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={handleExportExcelPreview}
+                      className="w-full h-10 px-4 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                      <span>Preview Ekspor Excel</span>
+                    </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={handleExportExcelPreview}
-                    className="self-start sm:self-auto px-3.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>Preview Sebelum Ekspor Excel</span>
-                  </button>
                 </div>
               )}
             </div>
@@ -3365,13 +3416,13 @@ export default function StudentGradesView({
                                   </span>
                                 ) : (
                                   <div className="flex flex-col items-center gap-0.5">
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-extrabold">
-                                      <AlertCircle className="w-3 h-3" />
-                                      Belum Lengkap
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-extrabold whitespace-nowrap">
+                                      <AlertCircle className="w-3 h-3 shrink-0" />
+                                      Belum Lengkap ({comp?.missingTitles.length || 0} tugas)
                                     </span>
                                     {comp?.missingTitles.length > 0 && (
                                       <span className="text-[10px] font-semibold text-amber-700">
-                                        Kosong/0: {comp.missingTitles.join(', ')}
+                                        {comp.missingTitles.length} Tugas yang belum: {comp.missingTitles.join(', ')}
                                       </span>
                                     )}
                                   </div>
@@ -3480,7 +3531,7 @@ export default function StudentGradesView({
                       </div>
 
                       {/* Mapel selector for teacher signature */}
-                      {effectiveProfile?.role !== 'Wali Kelas' && (effectiveProfile?.mataPelajaran || effectiveProfile?.mataPelajaran2) && (
+                      {!isWaliKelasOnly(effectiveProfile?.role) && (effectiveProfile?.mataPelajaran || effectiveProfile?.mataPelajaran2) && (
                         <div className="sm:col-span-2">
                           <label className="block text-[11px] font-bold text-slate-700 mb-1 flex items-center justify-between">
                             <span>3. Mapel untuk Tanda Tangan Guru</span>
@@ -4010,7 +4061,7 @@ export default function StudentGradesView({
                       </div>
 
                       {/* Mapel selector for teacher signature in modal */}
-                      {effectiveProfile?.role !== 'Wali Kelas' && (effectiveProfile?.mataPelajaran || effectiveProfile?.mataPelajaran2) && (
+                      {!isWaliKelasOnly(effectiveProfile?.role) && (effectiveProfile?.mataPelajaran || effectiveProfile?.mataPelajaran2) && (
                         <div className="space-y-1 sm:col-span-2 pt-1">
                           <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
                             <span>Mapel untuk Tanda Tangan Guru</span>
@@ -4121,11 +4172,11 @@ export default function StudentGradesView({
 
               {/* Filter Tabs & Quick Controls */}
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200 shrink-0">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full lg:w-auto lg:min-w-[490px]">
                   <button
                     type="button"
                     onClick={() => setExcelPreviewFilter('all')}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border ${
+                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center whitespace-nowrap ${
                       excelPreviewFilter === 'all'
                         ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -4136,35 +4187,35 @@ export default function StudentGradesView({
                   <button
                     type="button"
                     onClick={() => setExcelPreviewFilter('complete')}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border flex items-center gap-1.5 ${
+                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                       excelPreviewFilter === 'complete'
                         ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
                         : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
                     }`}
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setExcelPreviewFilter('incomplete')}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border flex items-center gap-1.5 ${
+                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                       excelPreviewFilter === 'incomplete'
                         ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
                         : 'bg-white text-amber-800 border-amber-200 hover:bg-amber-50'
                     }`}
                   >
-                    <AlertCircle className="w-3.5 h-3.5" />
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                     <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
                   </button>
                 </div>
 
-                <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none bg-white px-3 py-2 rounded-xl border border-slate-200">
+                <label className="h-10 inline-flex items-center justify-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none bg-white px-3.5 rounded-xl border border-slate-200 whitespace-nowrap">
                   <input
                     type="checkbox"
                     checked={includeStatusColInExcel}
                     onChange={(e) => setIncludeStatusColInExcel(e.target.checked)}
-                    className="w-4 h-4 accent-[#8dc63f] rounded cursor-pointer"
+                    className="w-4 h-4 accent-[#8dc63f] rounded cursor-pointer shrink-0"
                   />
                   <span>Sertakan kolom &quot;Status Kelengkapan&quot; di Excel</span>
                 </label>
@@ -4330,7 +4381,7 @@ export default function StudentGradesView({
                                       >
                                         {comp?.isComplete
                                           ? 'Sudah Lengkap'
-                                          : `Belum Lengkap (${comp?.missingTitles.join(', ')})`}
+                                          : `Belum Lengkap (${comp?.missingTitles.length || 0} Tugas: ${comp?.missingTitles.join(', ')})`}
                                       </td>
                                     )}
 
@@ -4373,23 +4424,23 @@ export default function StudentGradesView({
                         {leftSig.enabled ? (
                           <div className={leftSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[135px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[135px]'}>
                             <div className={leftSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
-                              {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
-                                <img
-                                  src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
-                                  alt="Stempel Sekolah"
-                                  className="w-[118px] h-[118px] object-contain absolute -left-[88px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                                />
-                              )}
                               <div className="relative z-10">
                                 <p>Mengetahui,</p>
                                 <p className="font-bold">{leftSig.title}</p>
                               </div>
-                              <div className={`h-20 w-[195px] relative flex items-end my-1 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                              <div className={`h-20 w-[195px] relative flex items-center my-1 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                                  <img
+                                    src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                                    alt="Stempel Sekolah"
+                                    className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                  />
+                                )}
                                 {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                                   <img
                                     src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                     alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-[74px] max-w-[195px] w-auto object-contain absolute -left-[36px] -bottom-1 z-10 pointer-events-none"
+                                    className="max-h-[72px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                   />
                                 )}
                               </div>
@@ -4406,23 +4457,23 @@ export default function StudentGradesView({
                         {is3Sig && (
                           <div className={midSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[135px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[135px]'}>
                             <div className={midSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
-                              {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
-                                <img
-                                  src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
-                                  alt="Stempel Sekolah"
-                                  className="w-[118px] h-[118px] object-contain absolute -left-[88px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                                />
-                              )}
                               <div className="relative z-10">
                                 <p>Mengetahui,</p>
                                 <p className="font-bold">{midSig.title}</p>
                               </div>
-                              <div className={`h-20 w-[195px] relative flex items-end my-1 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                              <div className={`h-20 w-[195px] relative flex items-center my-1 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
+                                  <img
+                                    src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
+                                    alt="Stempel Sekolah"
+                                    className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                  />
+                                )}
                                 {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                                   <img
                                     src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                     alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-[74px] max-w-[195px] w-auto object-contain absolute -left-[36px] -bottom-1 z-10 pointer-events-none"
+                                    className="max-h-[72px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                   />
                                 )}
                               </div>
@@ -4435,22 +4486,24 @@ export default function StudentGradesView({
                         )}
 
                         <div className="flex flex-col items-center justify-between min-h-[135px]">
-                          <div>
-                            <p>Cililin, {tanggalUpdateStr}</p>
-                            <p className="font-bold">{teacherTitle}</p>
-                          </div>
-                          <div className="h-20 relative flex items-center justify-center my-1">
-                            {(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
-                              <img
-                                src={String(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
-                                alt="Tanda Tangan Pegawai"
-                                className="max-h-20 max-w-[140px] object-contain relative z-10"
-                              />
-                            )}
-                          </div>
-                          <div>
-                            <p className="font-bold underline">{teacherName}</p>
-                            {teacherNIP && <p className="text-[10px] text-slate-600">{teacherNIP}</p>}
+                          <div className="inline-flex flex-col text-left justify-between h-full">
+                            <div>
+                              <p>Cililin, {tanggalUpdateStr}</p>
+                              <p className="font-bold">{teacherTitle}</p>
+                            </div>
+                            <div className="h-20 w-[195px] relative flex items-center justify-start my-1">
+                              {(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
+                                <img
+                                  src={String(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
+                                  alt="Tanda Tangan Pegawai"
+                                  className="max-h-20 max-w-[140px] object-contain object-left relative z-10"
+                                />
+                              )}
+                            </div>
+                            <div>
+                              <p className="font-bold underline">{teacherName}</p>
+                              {teacherNIP && <p className="text-[10px] text-slate-600">{teacherNIP}</p>}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -4476,11 +4529,11 @@ export default function StudentGradesView({
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full sm:w-auto sm:min-w-[360px]">
                   <button
                     type="button"
                     onClick={() => setIsExcelPreviewModalOpen(false)}
-                    className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all cursor-pointer"
+                    className="w-full h-11 px-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center whitespace-nowrap cursor-pointer"
                   >
                     Tutup
                   </button>
@@ -4488,17 +4541,17 @@ export default function StudentGradesView({
                     type="button"
                     disabled={excelPreviewStudents.length === 0}
                     onClick={handleExecuteExcelExport}
-                    className="px-5 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-2 cursor-pointer"
+                    className="w-full h-11 px-5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                   >
-                    <Download className="w-4 h-4" />
+                    <Download className="w-4 h-4 shrink-0" />
                     <span>
                       Unduh Excel{' '}
                       {excelPreviewFilter === 'complete'
-                        ? 'Sudah Lengkap'
+                        ? 'Lengkap'
                         : excelPreviewFilter === 'incomplete'
                         ? 'Belum Lengkap'
                         : 'Semua'}{' '}
-                      ({excelPreviewStudents.length} Siswa)
+                      ({excelPreviewStudents.length})
                     </span>
                   </button>
                 </div>
@@ -4550,12 +4603,16 @@ export default function StudentGradesView({
 
               {/* Scope Selector & Summary */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
-                <div className="inline-flex bg-slate-100 p-1 rounded-xl gap-1">
+                <div
+                  className={`grid bg-slate-100 p-1 rounded-xl gap-1 w-full sm:w-auto ${
+                    waModalSummary?.singleAssign ? 'grid-cols-2 sm:min-w-[300px]' : 'grid-cols-1'
+                  }`}
+                >
                   {Boolean(waModalSummary?.singleAssign) && (
                     <button
                       type="button"
                       onClick={() => handleChangeWaScope('selected')}
-                      className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                      className={`h-9 px-3.5 rounded-lg text-xs font-extrabold transition-all flex items-center justify-center whitespace-nowrap cursor-pointer ${
                         waScope === 'selected'
                           ? 'bg-white text-slate-900 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -4567,7 +4624,7 @@ export default function StudentGradesView({
                   <button
                     type="button"
                     onClick={() => handleChangeWaScope('all')}
-                    className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                    className={`h-9 px-3.5 rounded-lg text-xs font-extrabold transition-all flex items-center justify-center whitespace-nowrap cursor-pointer ${
                       waScope === 'all'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -4612,20 +4669,20 @@ export default function StudentGradesView({
               </div>
 
               {/* Footer Actions */}
-              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2 border-t border-slate-200 shrink-0">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-200 shrink-0 w-full">
                 <button
                   type="button"
                   onClick={() => setIsWaModalOpen(false)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all cursor-pointer"
+                  className="w-full h-11 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center whitespace-nowrap cursor-pointer"
                 >
                   Tutup
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleCopyWaMessage()}
-                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                  className="w-full h-11 px-4 bg-slate-800 hover:bg-slate-900 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer active:scale-95"
                 >
-                  {waCopied ? <Check className="w-4 h-4 text-[#8dc63f]" /> : <Copy className="w-4 h-4" />}
+                  {waCopied ? <Check className="w-4 h-4 text-[#8dc63f] shrink-0" /> : <Copy className="w-4 h-4 shrink-0" />}
                   <span>{waCopied ? 'Tersalin!' : 'Salin Pesan'}</span>
                 </button>
                 <a
@@ -4633,9 +4690,9 @@ export default function StudentGradesView({
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={() => showToast?.('Membuka WhatsApp dengan pesan yang telah disiapkan...', 'info')}
-                  className="px-5 py-2.5 bg-[#25D366] hover:bg-[#1ebe57] text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md shadow-[#25D366]/30 flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                  className="w-full h-11 px-4 bg-[#25D366] hover:bg-[#1ebe57] text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md shadow-[#25D366]/30 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer active:scale-95"
                 >
-                  <Send className="w-4 h-4" />
+                  <Send className="w-4 h-4 shrink-0" />
                   <span>Kirim ke WhatsApp</span>
                 </a>
               </div>
@@ -4643,6 +4700,21 @@ export default function StudentGradesView({
           </div>
         )}
       </AnimatePresence>
+      <SignatureExportPromptModal
+        isOpen={sigPromptState.open}
+        formatLabel={sigPromptState.format}
+        onClose={() => setSigPromptState((prev) => ({ ...prev, open: false }))}
+        onConfirm={(includeSignatures) => {
+          const fmt = sigPromptState.format;
+          const act = sigPromptState.action || 'download';
+          setSigPromptState((prev) => ({ ...prev, open: false }));
+          if (fmt === 'Excel') {
+            runExecuteExcelExport(includeSignatures);
+          } else {
+            runExecutePDFAction(act, includeSignatures);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -85,6 +85,7 @@ import {
   getImageDimensions,
   detectPdfImageFormat
 } from './signatureUtils';
+import SignatureExportPromptModal from './SignatureExportPromptModal';
 
 export interface IkiStudent {
   id: string;
@@ -449,6 +450,7 @@ export default function IkiBulananView({
   const currentUid = activeAuth?.currentUser?.uid || 'guest';
   const profileStorageKey = `kaguci_iki_profile_kop_${currentUid}`;
   const profileLockStorageKey = `kaguci_iki_profile_locked_${currentUid}`;
+  const [sigPromptAction, setSigPromptAction] = useState<'save' | 'print' | null>(null);
 
   const [profileKop, setProfileKop] = useState<IkiProfileKop>(() => {
     const cachedOfficial = officialSignatures || getCachedOfficialSignatures();
@@ -1930,7 +1932,7 @@ export default function IkiBulananView({
   };
 
   // Single source of truth: build actual A4 PDF document for live Preview, Print, and Download
-  const buildIkiPdfDocument = async (): Promise<{
+  const buildIkiPdfDocument = async (includeSignatures = true): Promise<{
     doc: jsPDF;
     fileName: string;
     pageCount: number;
@@ -2391,27 +2393,29 @@ export default function IkiBulananView({
 
     const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
 
-    // Kepala Sekolah + Stempel: mengikuti posisi referensi (stempel besar di kiri dari baris pertama hingga nama, TTD menyilang sisi kanan stempel)
-    await drawKepalaSignatureAndStampPdf(doc, {
-      x: leftSigX,
-      sigImageY,
-      kepalaSignatureUrl: profileKop.kepalaSignatureUrl,
-      schoolStampUrl: profileKop.schoolStampUrl,
-      maxSigWidth: 48,
-      maxSigHeight: 20,
-      stampWidth: 29,
-      stampMaxHeight: 29
-    });
+    if (includeSignatures) {
+      // Kepala Sekolah + Stempel: mengikuti posisi referensi (stempel besar di kiri dari baris pertama hingga nama, TTD menyilang sisi kanan stempel)
+      await drawKepalaSignatureAndStampPdf(doc, {
+        x: leftSigX,
+        sigImageY,
+        kepalaSignatureUrl: profileKop.kepalaSignatureUrl,
+        schoolStampUrl: profileKop.schoolStampUrl,
+        maxSigWidth: 48,
+        maxSigHeight: 20,
+        stampWidth: 26,
+        stampMaxHeight: 26
+      });
 
-    // Pegawai yang Melaporkan: TTD PNG tepat di tengah-tengah simetris dengan teks di atas & bawahnya
-    await drawPegawaiSignaturePdf(doc, {
-      x: rightSigX,
-      sigImageY,
-      pegawaiSignatureUrl: profileKop.pegawaiSignatureUrl,
-      maxSigWidth: 42,
-      maxSigHeight: 19,
-      centerX: rightCenterX
-    });
+      // Pegawai yang Melaporkan: TTD PNG tepat di tengah-tengah simetris dengan teks di atas & bawahnya
+      await drawPegawaiSignaturePdf(doc, {
+        x: rightSigX,
+        sigImageY,
+        pegawaiSignatureUrl: profileKop.pegawaiSignatureUrl,
+        maxSigWidth: 42,
+        maxSigHeight: 19,
+        centerX: rightCenterX
+      });
+    }
 
     const nameY = sigImageY + 20;
     const namaAtasanStr = profileKop.namaAtasan || '(__________________________________)';
@@ -2605,10 +2609,10 @@ export default function IkiBulananView({
     };
   }, []);
 
-  // Handler: Generate real A4 PDF via jsPDF + autoTable for Simpan PDF or Cetak
-  const handlePrintOrSavePdf = async (action: 'save' | 'print') => {
+  // Handler: Generate real A4 PDF via jsPDF + autoTable for Simpan PDF or Cetak (prompts signature option)
+  const runPrintOrSavePdf = async (action: 'save' | 'print', includeSignatures: boolean) => {
     try {
-      const { doc, fileName } = await buildIkiPdfDocument();
+      const { doc, fileName } = await buildIkiPdfDocument(includeSignatures);
 
       if (action === 'save') {
         doc.save(fileName);
@@ -2667,6 +2671,10 @@ export default function IkiBulananView({
       showToast?.('Gagal membuat file PDF. Mencoba cetak halaman...', 'error');
       window.print();
     }
+  };
+
+  const handlePrintOrSavePdf = (action: 'save' | 'print') => {
+    setSigPromptAction(action);
   };
 
   // Rich quick-pick options tailored for Guru Mata Pelajaran
@@ -5075,25 +5083,25 @@ export default function IkiBulananView({
                 <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-6 text-[11px] sm:text-[11.5px] leading-snug">
                   <div className="flex justify-start pl-16 sm:pl-24 min-w-0">
                     <div className="w-full max-w-[235px] text-left flex flex-col relative">
-                      {(transparentStampUrl || profileKop.schoolStampUrl) && (
-                        <img
-                          src={transparentStampUrl || profileKop.schoolStampUrl}
-                          alt="Stempel Sekolah"
-                          className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                        />
-                      )}
                       <div className="min-h-[38px] relative z-10">
                         <p>Mengetahui,</p>
                         <p className="font-bold break-words">
                           {profileKop.jabatanAtasan || 'Kepala Sekolah'}
                         </p>
                       </div>
-                      <div className="h-20 relative flex items-end py-1">
+                      <div className="h-20 relative flex items-center py-1">
+                        {(transparentStampUrl || profileKop.schoolStampUrl) && (
+                          <img
+                            src={transparentStampUrl || profileKop.schoolStampUrl}
+                            alt="Stempel Sekolah"
+                            className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                          />
+                        )}
                         {trimmedKepalaSigUrl && (
                           <img
                             src={trimmedKepalaSigUrl}
                             alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                            className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                           />
                         )}
                       </div>
@@ -5384,6 +5392,16 @@ export default function IkiBulananView({
           </div>
         </div>
       )}
+      <SignatureExportPromptModal
+        isOpen={sigPromptAction !== null}
+        formatLabel="PDF"
+        onClose={() => setSigPromptAction(null)}
+        onConfirm={(includeSignatures) => {
+          const act = sigPromptAction || 'save';
+          setSigPromptAction(null);
+          void runPrintOrSavePdf(act, includeSignatures);
+        }}
+      />
     </div>
   );
 }

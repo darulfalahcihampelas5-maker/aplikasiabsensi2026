@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { isWaliKelasOnly } from './roleUtils';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Building2,
@@ -51,6 +52,7 @@ import {
   processSignatureImageFile,
   savePegawaiSignatureToFirestore
 } from './signatureUtils';
+import SignatureExportPromptModal from './SignatureExportPromptModal';
 
 interface Student {
   id: string;
@@ -471,8 +473,8 @@ export default function HomeroomReportView({
       showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
     }
   };
-  // Jika role pengguna adalah Wali Kelas, hilangkan kelas lain dan hanya tampilkan kelas binaannya
-  const isWaliKelas = profileData?.role === 'Wali Kelas';
+  // Jika role pengguna hanya Wali Kelas (bukan Dual Role), hilangkan kelas lain dan hanya tampilkan kelas binaannya
+  const isWaliKelas = isWaliKelasOnly(profileData?.role);
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
       return [profileData.waliKelasClass];
@@ -731,6 +733,7 @@ export default function HomeroomReportView({
   const [isLoadingReports, setIsLoadingReports] = useState(false);
   const [printSelection, setPrintSelection] = useState<string>('all');
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [showSigExportPrompt, setShowSigExportPrompt] = useState(false);
 
   // --- REKAP TINDAK LANJUT BULAN INI STATE & CRUD ---
   const [monthlyRecaps, setMonthlyRecaps] = useState<HomeroomMonthlyRecap[]>([]);
@@ -1161,7 +1164,7 @@ export default function HomeroomReportView({
     }
   };
 
-  const generateHomeroomPDFDocument = async (overrideHeight?: number): Promise<{ doc: jsPDF; fileName: string }> => {
+  const generateHomeroomPDFDocument = async (overrideHeight?: number, includeSignatures = true): Promise<{ doc: jsPDF; fileName: string }> => {
     const doc = new jsPDF({ orientation: 'landscape', format: 'legal' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -1484,7 +1487,7 @@ export default function HomeroomReportView({
       // Kiri
       doc.text('Mengetahui,', leftX, sigY);
       doc.text(leftSig.title, leftX, sigY + 5);
-      if (leftSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && leftSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: leftX,
           sigImageY,
@@ -1500,7 +1503,7 @@ export default function HomeroomReportView({
       // Tengah
       doc.text('Mengetahui,', midX, sigY);
       doc.text(midSig.title, midX, sigY + 5);
-      if (midSignerRole === 'kepala_sekolah') {
+      if (includeSignatures && midSignerRole === 'kepala_sekolah') {
         await drawKepalaSignatureAndStampPdf(doc, {
           x: midX,
           sigImageY,
@@ -1523,11 +1526,13 @@ export default function HomeroomReportView({
 
       doc.text(dateStrNow, rightX, sigY);
       doc.text(`Wali Kelas ${selectedClass || profileData?.waliKelasClass || ''}`, rightX, sigY + 5);
-      await drawPegawaiSignaturePdf(doc, {
-        x: rightX,
-        sigImageY,
-        pegawaiSignatureUrl: pegawaiSigUrl
-      });
+      if (includeSignatures) {
+        await drawPegawaiSignaturePdf(doc, {
+          x: rightX,
+          sigImageY,
+          pegawaiSignatureUrl: pegawaiSigUrl
+        });
+      }
       doc.setFont("helvetica", "bold");
       doc.text(rightTeacherName, rightX, nameY);
       doc.setFont("helvetica", "normal");
@@ -1548,7 +1553,7 @@ export default function HomeroomReportView({
         const leftX = 26;
         doc.text('Mengetahui,', leftX, sigY);
         doc.text(activeLeft.title, leftX, sigY + 5);
-        if (activeLeftRole === 'kepala_sekolah') {
+        if (includeSignatures && activeLeftRole === 'kepala_sekolah') {
           await drawKepalaSignatureAndStampPdf(doc, {
             x: leftX,
             sigImageY,
@@ -1566,11 +1571,13 @@ export default function HomeroomReportView({
       
       doc.text(dateStrNow, rightSigX, sigY);
       doc.text(`Wali Kelas ${selectedClass || profileData?.waliKelasClass || ''}`, rightSigX, sigY + 5);
-      await drawPegawaiSignaturePdf(doc, {
-        x: rightSigX,
-        sigImageY,
-        pegawaiSignatureUrl: pegawaiSigUrl
-      });
+      if (includeSignatures) {
+        await drawPegawaiSignaturePdf(doc, {
+          x: rightSigX,
+          sigImageY,
+          pegawaiSignatureUrl: pegawaiSigUrl
+        });
+      }
       doc.setFont("helvetica", "bold");
       doc.text(rightTeacherName, rightSigX, nameY);
       doc.setFont("helvetica", "normal");
@@ -1585,12 +1592,12 @@ export default function HomeroomReportView({
     };
   };
 
-  const handleExportPDF = async () => {
+  const runExportPDF = async (includeSignatures: boolean) => {
     setIsExporting(true);
     
     setTimeout(async () => {
       try {
-        const { doc, fileName } = await generateHomeroomPDFDocument();
+        const { doc, fileName } = await generateHomeroomPDFDocument(undefined, includeSignatures);
         doc.save(fileName);
         showToast?.('Laporan Wali Kelas berhasil diunduh.', 'success');
       } catch (err) {
@@ -1600,6 +1607,10 @@ export default function HomeroomReportView({
         setIsExporting(false);
       }
     }, 200);
+  };
+
+  const handleExportPDF = () => {
+    setShowSigExportPrompt(true);
   };
 
   const handlePreviewPDF = (overrideHeight?: number) => {
@@ -1678,6 +1689,7 @@ export default function HomeroomReportView({
         <StudentAttendanceRecapView
           students={students}
           attendanceSessions={attendanceSessions}
+          attendanceScope="wali_kelas"
           profileData={profileData}
           officialSignatures={officialSignatures}
           activeDb={activeDb}
@@ -2930,6 +2942,15 @@ export default function HomeroomReportView({
           </div>
         )}
       </AnimatePresence>
+      <SignatureExportPromptModal
+        isOpen={showSigExportPrompt}
+        formatLabel="PDF"
+        onClose={() => setShowSigExportPrompt(false)}
+        onConfirm={(includeSignatures) => {
+          setShowSigExportPrompt(false);
+          void runExportPDF(includeSignatures);
+        }}
+      />
     </div>
   );
 }
