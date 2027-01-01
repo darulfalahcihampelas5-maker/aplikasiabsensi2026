@@ -63,7 +63,7 @@ import {
   isSameDay,
   parseISO 
 } from 'date-fns';
-import { id as idLocale } from 'date-fns/locale';
+import { id as idLocale } from 'date-fns/locale/id';
 import { 
   collection, 
   doc, 

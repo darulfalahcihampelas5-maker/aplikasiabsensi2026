@@ -18,7 +18,7 @@ import {
   Lock
 } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
-import { id } from 'date-fns/locale';
+import { id } from 'date-fns/locale/id';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx-js-style';
@@ -58,6 +58,7 @@ export interface AttendanceSessionRecapItem {
 export type RecapSignerRoleType = 'kepala_sekolah' | 'kurikulum' | 'kesiswaan' | 'humas' | 'guru_bk' | 'guru_bk_2' | 'guru_wali' | 'none';
 
 interface StudentAttendanceRecapViewProps {
+  classList?: string[];
   students: StudentRecapItem[];
   attendanceSessions: AttendanceSessionRecapItem[];
   attendanceScope?: 'mapel' | 'wali_kelas';
@@ -100,6 +101,7 @@ interface StudentAttendanceRecapViewProps {
 }
 
 export default function StudentAttendanceRecapView({
+  classList = [],
   students,
   attendanceSessions,
   attendanceScope,
@@ -172,38 +174,83 @@ export default function StudentAttendanceRecapView({
   };
 
   const isWaliKelas = isWaliKelasOnly(profileData?.role);
-  const rawHomeroom = (profileData?.waliKelasClass || defaultClass || '').trim();
-  const homeroomClass = rawHomeroom === 'rekap_siswa' ? '' : rawHomeroom;
+  const rawHomeroom = (profileData?.waliKelasClass || '').trim();
+  const cleanDefaultClass = (defaultClass || '').trim();
+  const homeroomClass = rawHomeroom === 'rekap_siswa' || rawHomeroom === 'all' ? '' : rawHomeroom;
+  const isHomeroomLocked = (isWaliKelas || attendanceScope === 'wali_kelas') && !!homeroomClass;
 
-  // Class selection (defaults to homeroom class)
+  // Class selection (in mapel mode, show ALL classes from classList, students, and sessions)
   const availableClasses = useMemo(() => {
+    if (isHomeroomLocked && homeroomClass) {
+      return [homeroomClass];
+    }
     const clsSet = new Set<string>();
-    if (homeroomClass && homeroomClass !== 'rekap_siswa') clsSet.add(homeroomClass);
-    students.forEach(s => {
-      if (s.class && s.class !== 'rekap_siswa') clsSet.add(s.class);
-    });
-    attendanceSessions.forEach(s => {
-      if (s.className && s.className !== 'rekap_siswa') clsSet.add(s.className);
-    });
+    const addClass = (raw?: string) => {
+      const c = String(raw || '').trim();
+      if (c && c !== 'rekap_siswa' && c !== 'all' && c !== '__all__') {
+        clsSet.add(c);
+      }
+    };
+    classList.forEach(addClass);
+    if (attendanceScope === 'wali_kelas') {
+      addClass(homeroomClass);
+    }
+    addClass(cleanDefaultClass);
+    students.forEach(s => addClass(s.class));
+    attendanceSessions.forEach(s => addClass(s.className));
     return Array.from(clsSet).sort(compareClasses);
-  }, [homeroomClass, students, attendanceSessions]);
+  }, [isHomeroomLocked, homeroomClass, attendanceScope, classList, cleanDefaultClass, students, attendanceSessions]);
+
+  const studentCountByClass = useMemo(() => {
+    const counts: Record<string, number> = {};
+    students.forEach(s => {
+      const cls = String(s.class || '').trim();
+      if (cls) {
+        counts[cls] = (counts[cls] || 0) + 1;
+      }
+    });
+    return counts;
+  }, [students]);
 
   const [selectedClass, setSelectedClass] = useState<string>(() => {
-    if (homeroomClass && homeroomClass !== 'rekap_siswa') return homeroomClass;
+    if (isHomeroomLocked && homeroomClass) return homeroomClass;
+    if (cleanDefaultClass && cleanDefaultClass !== 'rekap_siswa' && cleanDefaultClass !== 'all') {
+      return cleanDefaultClass;
+    }
+    if (attendanceScope !== 'mapel' && homeroomClass) return homeroomClass;
     return availableClasses[0] || '';
   });
 
   useEffect(() => {
-    if (!selectedClass && availableClasses.length > 0) {
-      setSelectedClass(homeroomClass || availableClasses[0]);
+    if (isHomeroomLocked && homeroomClass) {
+      if (selectedClass !== homeroomClass) setSelectedClass(homeroomClass);
+    } else if (
+      (!selectedClass || (selectedClass !== '__all__' && !availableClasses.includes(selectedClass))) &&
+      availableClasses.length > 0
+    ) {
+      const fallback =
+        cleanDefaultClass && availableClasses.includes(cleanDefaultClass)
+          ? cleanDefaultClass
+          : availableClasses[0];
+      setSelectedClass(fallback);
     }
-  }, [homeroomClass, selectedClass, availableClasses]);
+  }, [isHomeroomLocked, homeroomClass, selectedClass, availableClasses, cleanDefaultClass]);
 
-  // Students in selected class
+  // Students in selected class (or across all classes when "__all__" is chosen in mapel mode)
   const classStudents = useMemo(() => {
     if (!selectedClass) return [];
+    if (selectedClass === '__all__') {
+      return students
+        .slice()
+        .sort((a, b) => {
+          const cmp = compareClasses(a.class || '', b.class || '');
+          if (cmp !== 0) return cmp;
+          return a.name.localeCompare(b.name, 'id');
+        });
+    }
+    const targetCls = selectedClass.trim();
     return students
-      .filter(s => s.class === selectedClass)
+      .filter(s => String(s.class || '').trim() === targetCls)
       .sort((a, b) => a.name.localeCompare(b.name, 'id'));
   }, [students, selectedClass]);
 
@@ -224,6 +271,13 @@ export default function StudentAttendanceRecapView({
   const selectedStudent = useMemo(() => {
     return classStudents.find(s => s.id === selectedStudentId) || classStudents[0] || null;
   }, [classStudents, selectedStudentId]);
+
+  const activeDisplayClass = useMemo(() => {
+    const stuCls = String(selectedStudent?.class || '').trim();
+    if (stuCls) return stuCls;
+    if (selectedClass && selectedClass !== '__all__') return selectedClass.trim();
+    return '';
+  }, [selectedStudent?.class, selectedClass]);
 
   // Period filter
   const [periodType, setPeriodType] = useState<'all' | 'monthly' | 'custom'>('all');
@@ -259,9 +313,11 @@ export default function StudentAttendanceRecapView({
 
   // Filtered attendance sessions for this student's class and selected period
   const studentSessions = useMemo(() => {
-    if (!selectedClass || !selectedStudent) return [];
+    if (!selectedStudent || !activeDisplayClass) return [];
 
-    let sessions = attendanceSessions.filter(s => s.className === selectedClass);
+    let sessions = attendanceSessions.filter(
+      s => String(s.className || '').trim() === activeDisplayClass
+    );
 
     if (periodType === 'monthly') {
       sessions = sessions.filter(s => s.date && s.date.startsWith(selectedMonth));
@@ -272,7 +328,7 @@ export default function StudentAttendanceRecapView({
 
     // Sort chronologically ascending
     return sessions.sort((a, b) => a.date.localeCompare(b.date));
-  }, [selectedClass, selectedStudent, attendanceSessions, periodType, selectedMonth, startDate, endDate]);
+  }, [activeDisplayClass, selectedStudent, attendanceSessions, periodType, selectedMonth, startDate, endDate]);
 
   // Individual attendance rows
   const recapRows = useMemo(() => {
@@ -799,7 +855,7 @@ export default function StudentAttendanceRecapView({
     const afterStatsY = (doc as any).lastAutoTable?.finalY || (statsY + 14);
 
     // 6. Tanda Tangan Formal (Tepat di bawah tabel)
-    const SIG_HEIGHT = 42;
+    const SIG_HEIGHT = 46;
     let sigY = afterStatsY + 6;
     if (sigY + SIG_HEIGHT > pageHeight - 14) {
       doc.addPage();
@@ -828,10 +884,10 @@ export default function StudentAttendanceRecapView({
         });
       }
       doc.setFont('helvetica', 'bold');
-      doc.text(leftSigner.name, leftX, sigY + 28);
+      doc.text(leftSigner.name, leftX, sigY + 30.5);
       doc.setFont('helvetica', 'normal');
       if (leftSigner.nip) {
-        doc.text(leftSigner.nip, leftX, sigY + 33);
+        doc.text(leftSigner.nip, leftX, sigY + 34.5);
       }
     }
 
@@ -849,10 +905,10 @@ export default function StudentAttendanceRecapView({
         });
       }
       doc.setFont('helvetica', 'bold');
-      doc.text(midSigner.name, midX, sigY + 28);
+      doc.text(midSigner.name, midX, sigY + 30.5);
       doc.setFont('helvetica', 'normal');
       if (midSigner.nip) {
-        doc.text(midSigner.nip, midX, sigY + 33);
+        doc.text(midSigner.nip, midX, sigY + 34.5);
       }
     }
 
@@ -869,10 +925,10 @@ export default function StudentAttendanceRecapView({
       });
     }
     doc.setFont('helvetica', 'bold');
-    doc.text(teacherName, rightX, sigY + 28);
+    doc.text(teacherName, rightX, sigY + 30.5);
     doc.setFont('helvetica', 'normal');
     if (teacherNIP) {
-      doc.text(teacherNIP, rightX, sigY + 33);
+      doc.text(teacherNIP, rightX, sigY + 34.5);
     }
 
     const safeName = selectedStudent.name.replace(/\s+/g, '_');
@@ -1021,9 +1077,10 @@ export default function StudentAttendanceRecapView({
   const filteredStudents = useMemo(() => {
     if (!studentSearch.trim()) return classStudents;
     const q = studentSearch.toLowerCase();
-    return classStudents.filter(s => 
-      s.name.toLowerCase().includes(q) || 
-      (s.nisn && s.nisn.toLowerCase().includes(q))
+    return classStudents.filter(s =>
+      s.name.toLowerCase().includes(q) ||
+      (s.nisn && s.nisn.toLowerCase().includes(q)) ||
+      (s.class && s.class.toLowerCase().includes(q))
     );
   }, [classStudents, studentSearch]);
 
@@ -1043,11 +1100,17 @@ export default function StudentAttendanceRecapView({
                 <ArrowLeft className="w-4 h-4" />
               </button>
             )}
-            <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
-              Role Wali Kelas
+            <span
+              className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md border ${
+                attendanceScope === 'mapel'
+                  ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                  : 'bg-amber-100 text-amber-800 border-amber-200'
+              }`}
+            >
+              {attendanceScope === 'mapel' ? 'Presensi Mapel' : 'Role Wali Kelas'}
             </span>
             <span className="text-xs font-bold text-slate-500">
-              Kelas {selectedClass}
+              {activeDisplayClass ? `Kelas ${activeDisplayClass}` : 'Pilih Kelas'}
             </span>
             {isWaliKelas && profileData?.waliKelasClass && onBackToClassReport && (
               <button
@@ -1115,24 +1178,24 @@ export default function StudentAttendanceRecapView({
                   <Building2 className="w-3.5 h-3.5 text-emerald-600" />
                   Kelas
                 </label>
-                {isWaliKelas && profileData?.waliKelasClass && (
+                {isHomeroomLocked && homeroomClass && (
                   <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-                    Wali Kelas {profileData.waliKelasClass}
+                    Wali Kelas {homeroomClass}
                   </span>
                 )}
               </div>
 
               {/* Tombol Kelas yang diwali-kelasi & Rekap Persiswa agar tidak hilang */}
-              {isWaliKelas && profileData?.waliKelasClass && (
+              {isHomeroomLocked && homeroomClass && (
                 <div className="grid grid-cols-2 gap-1.5 mb-2 bg-slate-100 p-1 rounded-xl">
                   <button
                     type="button"
                     onClick={onBackToClassReport}
                     className="py-2 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer text-slate-700 hover:bg-white hover:text-slate-900 flex items-center justify-center gap-1.5 border border-transparent hover:border-slate-200 shadow-none hover:shadow-xs"
-                    title={`Pindah ke Laporan Rekap Kelas ${profileData.waliKelasClass}`}
+                    title={`Pindah ke Laporan Rekap Kelas ${homeroomClass}`}
                   >
                     <Building2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>Kelas {profileData.waliKelasClass}</span>
+                    <span>Kelas {homeroomClass}</span>
                   </button>
                   <button
                     type="button"
@@ -1146,12 +1209,23 @@ export default function StudentAttendanceRecapView({
 
               <select
                 value={selectedClass}
-                onChange={(e) => setSelectedClass(e.target.value)}
-                disabled={isWaliKelas && !!profileData?.waliKelasClass}
-                className="w-full p-2.5 bg-slate-50 border-2 border-slate-300 rounded-xl font-bold text-xs text-slate-800 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 disabled:bg-slate-100 disabled:cursor-not-allowed"
+                onChange={(e) => {
+                  setSelectedClass(e.target.value);
+                  setStudentSearch('');
+                }}
+                disabled={isHomeroomLocked}
+                className="w-full p-2.5 bg-slate-50 border-2 border-slate-300 rounded-xl font-bold text-xs text-slate-800 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 disabled:bg-slate-100 disabled:cursor-not-allowed cursor-pointer"
               >
+                {!isHomeroomLocked && availableClasses.length === 0 && (
+                  <option value="">-- Belum ada kelas tersedia --</option>
+                )}
+                {!isHomeroomLocked && availableClasses.length > 1 && (
+                  <option value="__all__">Semua Kelas ({students.length} Siswa)</option>
+                )}
                 {availableClasses.map(c => (
-                  <option key={c} value={c}>{c}</option>
+                  <option key={c} value={c}>
+                    Kelas {c} ({studentCountByClass[c] || 0} Siswa)
+                  </option>
                 ))}
               </select>
             </div>
@@ -1162,14 +1236,18 @@ export default function StudentAttendanceRecapView({
                 Pilih Siswa ({classStudents.length} Terdaftar)
               </label>
 
-              {classStudents.length > 8 && (
+              {(classStudents.length > 8 || selectedClass === '__all__') && classStudents.length > 0 && (
                 <div className="relative mb-2">
                   <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     value={studentSearch}
                     onChange={(e) => setStudentSearch(e.target.value)}
-                    placeholder="Cari nama atau NIS..."
+                    placeholder={
+                      selectedClass === '__all__'
+                        ? 'Cari nama, NIS, atau kelas...'
+                        : 'Cari nama atau NIS...'
+                    }
                     className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-medium text-slate-700 focus:outline-none focus:border-emerald-600"
                   />
                 </div>
@@ -1178,14 +1256,16 @@ export default function StudentAttendanceRecapView({
               <select
                 value={selectedStudentId}
                 onChange={(e) => setSelectedStudentId(e.target.value)}
-                className="w-full p-2.5 bg-slate-50 border-2 border-slate-300 rounded-xl font-bold text-xs text-slate-800 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
+                className="w-full p-2.5 bg-slate-50 border-2 border-slate-300 rounded-xl font-bold text-xs text-slate-800 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 cursor-pointer"
               >
                 {filteredStudents.length === 0 ? (
                   <option value="" disabled>-- Tidak ada siswa ditemukan --</option>
                 ) : (
                   filteredStudents.map((s, idx) => (
                     <option key={s.id} value={s.id}>
-                      {idx + 1}. {s.name} {s.nisn ? `(NIS: ${s.nisn})` : ''}
+                      {idx + 1}. {s.name}
+                      {selectedClass === '__all__' && s.class ? ` — Kelas ${s.class}` : ''}
+                      {s.nisn ? ` (NIS: ${s.nisn})` : ''}
                     </option>
                   ))
                 )}
@@ -1627,78 +1707,84 @@ export default function StudentAttendanceRecapView({
                   {/* Left Signer */}
                   {leftSigner.enabled ? (
                     <div className={leftSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
-                      <div className="relative inline-block space-y-1">
-                        <p className="text-black relative z-10">Mengetahui,</p>
-                        <p className="font-medium text-black relative z-10">{leftSigner.title}</p>
-                        <div className="h-20 relative flex items-center my-1">
+                      <div className="relative inline-block">
+                        <p className="text-black leading-snug relative z-10">Mengetahui,</p>
+                        <p className="font-medium text-black leading-snug relative z-10">{leftSigner.title}</p>
+                        <div className="h-[84px] relative flex items-center mt-1.5 mb-1">
                           {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                             <img
                               src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                               alt="Stempel Sekolah"
-                              className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                              className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                             />
                           )}
                           {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                             <img
                               src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                               alt="Tanda Tangan Kepala Sekolah"
-                              className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
+                              className="max-h-[76px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                             />
                           )}
                         </div>
-                        <p className="font-bold underline text-black relative z-10">{leftSigner.name}</p>
-                        {leftSigner.nip && <p className="text-[11px] text-slate-700 relative z-10">{leftSigner.nip}</p>}
+                        <div className="leading-tight relative z-10">
+                          <p className="font-bold underline text-black">{leftSigner.name}</p>
+                          {leftSigner.nip && <p className="text-[11px] text-slate-700 mt-[2px]">{leftSigner.nip}</p>}
+                        </div>
                       </div>
                     </div>
                   ) : null}
 
                   {/* Mid Signer (if enabled) */}
                   {is3Signers ? (
-                    <div className={midSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'space-y-1 text-center min-w-[210px]'}>
-                      <div className="relative inline-block space-y-1">
-                        <p className="text-black relative z-10">Mengetahui,</p>
-                        <p className="font-medium text-black relative z-10">{midSigner.title}</p>
-                        <div className="h-20 relative flex items-center my-1">
+                    <div className={midSignerRole === 'kepala_sekolah' ? 'pl-16 sm:pl-24 text-left min-w-[210px]' : 'text-center min-w-[210px]'}>
+                      <div className="relative inline-block">
+                        <p className="text-black leading-snug relative z-10">Mengetahui,</p>
+                        <p className="font-medium text-black leading-snug relative z-10">{midSigner.title}</p>
+                        <div className="h-[84px] relative flex items-center mt-1.5 mb-1">
                           {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                             <img
                               src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                               alt="Stempel Sekolah"
-                              className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                              className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                             />
                           )}
                           {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                             <img
                               src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                               alt="Tanda Tangan Kepala Sekolah"
-                              className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
+                              className="max-h-[76px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                             />
                           )}
                         </div>
-                        <p className="font-bold underline text-black relative z-10">{midSigner.name}</p>
-                        {midSigner.nip && <p className="text-[11px] text-slate-700 relative z-10">{midSigner.nip}</p>}
+                        <div className="leading-tight relative z-10">
+                          <p className="font-bold underline text-black">{midSigner.name}</p>
+                          {midSigner.nip && <p className="text-[11px] text-slate-700 mt-[2px]">{midSigner.nip}</p>}
+                        </div>
                       </div>
                     </div>
                   ) : null}
 
                   {/* Right Signer (Wali Kelas / Guru Mapel) - Posisikan pasti di sebelah kanan & TTD sejajar ujung kiri teks */}
-                  <div className="space-y-1 text-left min-w-[220px] ml-auto">
-                    <p className="text-black">Cililin, {format(new Date(), 'dd MMMM yyyy', { locale: id })}</p>
-                    <p className="font-medium text-black">{rightSignerTitle}</p>
-                    <div className="h-20 relative flex items-center justify-start my-1">
+                  <div className="text-left min-w-[220px] ml-auto">
+                    <p className="text-black leading-snug">Cililin, {format(new Date(), 'dd MMMM yyyy', { locale: id })}</p>
+                    <p className="font-medium text-black leading-snug">{rightSignerTitle}</p>
+                    <div className="h-[84px] relative flex items-center justify-start mt-1.5 mb-1">
                       {pegawaiSigUrl && (
                         <img
                           src={pegawaiSigUrl}
                           alt="Tanda Tangan Pegawai"
-                          className="max-h-24 max-w-[150px] object-contain object-left relative z-10"
+                          className="max-h-[76px] max-w-[150px] object-contain object-left relative z-10"
                         />
                       )}
                     </div>
-                    <p className="font-bold underline text-black">
-                      {teacherName}
-                    </p>
-                    <p className="text-[11px] text-slate-700">
-                      {teacherNIP || 'NIP. -'}
-                    </p>
+                    <div className="leading-tight">
+                      <p className="font-bold underline text-black">
+                        {teacherName}
+                      </p>
+                      <p className="text-[11px] text-slate-700 mt-[2px]">
+                        {teacherNIP || 'NIP. -'}
+                      </p>
+                    </div>
                   </div>
                 </div>
               </div>

@@ -65,6 +65,17 @@ iframe[src*="app.netlify.com"] {
     background: #ffffff !important;
   }
 
+  .iki-a4-scale-outer {
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .iki-a4-scale-inner {
+    width: 100% !important;
+    transform: none !important;
+  }
+
   .iki-a4-page {
     width: 100% !important;
     min-height: 0 !important;

@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { isWaliKelasOnly } from './roleUtils';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Building2,
@@ -25,9 +24,11 @@ import {
   Plus,
   Eye,
   Sliders,
-  ArrowLeft,
   Upload,
-  Lock
+  Lock,
+  RefreshCw,
+  Send,
+  Loader2
 } from 'lucide-react';
 import { collection, query, where, getDocs, Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
@@ -42,8 +43,7 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { kopSuratBase64 } from './kop-surat-b64';
-import { compareClasses } from './classSortUtils';
-import StudentAttendanceRecapView from './StudentAttendanceRecapView';
+import PdfCanvasViewer from './PdfCanvasViewer';
 import {
   OfficialSignaturesData,
   getCachedOfficialSignatures,
@@ -439,7 +439,6 @@ function StudentMultiSelectDropdown({
 }
 
 export default function HomeroomReportView({
-  classList,
   students,
   attendanceSessions,
   activeDb,
@@ -473,32 +472,15 @@ export default function HomeroomReportView({
       showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
     }
   };
-  // Jika role pengguna hanya Wali Kelas (bukan Dual Role), hilangkan kelas lain dan hanya tampilkan kelas binaannya
-  const isWaliKelas = isWaliKelasOnly(profileData?.role);
-  const effectiveClassList = useMemo(() => {
-    if (isWaliKelas && profileData?.waliKelasClass) {
-      return [profileData.waliKelasClass];
-    }
-    return classList.slice().sort(compareClasses);
-  }, [isWaliKelas, profileData?.waliKelasClass, classList]);
-
-  const [selectedClass, setSelectedClass] = useState<string>(() => {
-    if (isWaliKelas && profileData?.waliKelasClass) {
-      return profileData.waliKelasClass;
-    }
-    return profileData?.waliKelasClass || classList[0] || '';
-  });
+  // Menu Laporan Wali Kelas hanya menampilkan kelas yang menjadi perwalian guru
+  const homeroomClass = (profileData?.waliKelasClass || '').trim();
+  const [selectedClass, setSelectedClass] = useState<string>(() => homeroomClass || '');
 
   useEffect(() => {
-    // Hanya atur selectedClass awal jika belum ada kelas yang dipilih sama sekali
-    if (!selectedClass) {
-      if (isWaliKelas && profileData?.waliKelasClass) {
-        setSelectedClass(profileData.waliKelasClass);
-      } else if (effectiveClassList.length > 0) {
-        setSelectedClass(effectiveClassList[0]);
-      }
+    if (selectedClass !== homeroomClass) {
+      setSelectedClass(homeroomClass);
     }
-  }, [isWaliKelas, profileData?.waliKelasClass, effectiveClassList, selectedClass]);
+  }, [homeroomClass, selectedClass]);
   const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString().substring(0, 10));
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
   const [terlambat, setTerlambat] = useState<string>('Tidak Pernah');
@@ -515,9 +497,19 @@ export default function HomeroomReportView({
   const [midSignerRole, setMidSignerRole] = useState<HomeroomSignerRoleType>('none');
   const [kopSuratHeight, setKopSuratHeight] = useState<number>(52); // Tinggi kop surat ideal (mm) - proporsional, logo bulat sempurna tidak meleyot / gepeng
 
-  // Preview Modal States
+  // Collapsible Configuration & Direct Inline PDF Preview States
+  const [showDocConfig, setShowDocConfig] = useState<boolean>(false);
+  const [inlinePdfBytes, setInlinePdfBytes] = useState<Uint8Array | null>(null);
+  const [inlinePdfPageCount, setInlinePdfPageCount] = useState<number>(1);
+  const [isInlinePdfLoading, setIsInlinePdfLoading] = useState<boolean>(false);
+  const [previewRefreshNonce, setPreviewRefreshNonce] = useState<number>(0);
+  const [isReporting, setIsReporting] = useState<boolean>(false);
+  const [lastDraftSavedAt, setLastDraftSavedAt] = useState<string>('');
+
+  // Fullscreen Preview Modal States
   const [showPreviewModal, setShowPreviewModal] = useState<boolean>(false);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewPdfBytes, setPreviewPdfBytes] = useState<Uint8Array | null>(null);
   const [previewFileName, setPreviewFileName] = useState<string>('');
   const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false);
 
@@ -1457,7 +1449,7 @@ export default function HomeroomReportView({
 
     // --- SIGNATURE SECTION ---
     let sigY = finalY3 + 12;
-    if (sigY + 38 > pageHeight) {
+    if (sigY + 46 > pageHeight) {
        doc.addPage();
        sigY = 20;
     }
@@ -1475,8 +1467,8 @@ export default function HomeroomReportView({
     const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
     const pegawaiSigUrl = localPegawaiSigUrl || profileData?.pegawaiSignatureUrl || '';
     const sigImageY = sigY + 7;
-    const nameY = sigY + 27;
-    const nipY = sigY + 32;
+    const nameY = sigY + 30.5;
+    const nipY = sigY + 34.5;
     
     if (is3Signers) {
       // Format 3 Tanda Tangan: Kiri (Mengetahui 1), Tengah (Mengetahui 2), Kanan (Wali Kelas)
@@ -1618,11 +1610,13 @@ export default function HomeroomReportView({
     setTimeout(async () => {
       try {
         const { doc, fileName } = await generateHomeroomPDFDocument(overrideHeight);
-        const blob = doc.output('blob');
+        const bytes = new Uint8Array(doc.output('arraybuffer'));
+        const blob = new Blob([bytes], { type: 'application/pdf' });
         if (previewPdfUrl) {
           URL.revokeObjectURL(previewPdfUrl);
         }
         const url = URL.createObjectURL(blob);
+        setPreviewPdfBytes(bytes);
         setPreviewPdfUrl(url);
         setPreviewFileName(fileName);
         setShowPreviewModal(true);
@@ -1640,68 +1634,190 @@ export default function HomeroomReportView({
       URL.revokeObjectURL(previewPdfUrl);
     }
     setPreviewPdfUrl(null);
+    setPreviewPdfBytes(null);
     setShowPreviewModal(false);
   };
 
-  if (selectedClass === 'rekap_siswa') {
-    return (
-      <div className="max-w-5xl mx-auto space-y-6 pb-12">
-        {/* Navigasi Pilihan Rekapitulasi Wali Kelas - Tombol Kelas & Rekap Persiswa Tetap Muncul */}
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border-2 border-slate-300 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
-              Pilihan Laporan Wali Kelas
-            </span>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {profileData?.waliKelasClass && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedClass(profileData.waliKelasClass || '')}
-                  className="py-2 px-3.5 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 flex items-center gap-2 shadow-xs border border-slate-200/60"
-                  title={`Pindah ke Laporan Tindak Lanjut Kelas ${profileData.waliKelasClass}`}
-                >
-                  <Building2 className="w-4 h-4 text-amber-500 shrink-0" />
-                  <span>🏫 Kelas {profileData.waliKelasClass} (Laporan Binaan)</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="py-2 px-3.5 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer bg-amber-500 text-white shadow-xs flex items-center gap-2"
-              >
-                <UserIcon className="w-4 h-4 shrink-0 text-white" />
-                <span>👤 Rekap Persiswa (Aktif)</span>
-              </button>
-            </div>
-          </div>
+  // Muat status draft terakhir saat kelas/bulan berubah
+  useEffect(() => {
+    if (!selectedClass) {
+      setLastDraftSavedAt('');
+      return;
+    }
+    try {
+      const savedDraftRaw = localStorage.getItem(`kaguci_homeroom_report_draft_${selectedClass}_${currentMonth}`);
+      if (savedDraftRaw) {
+        const parsed = JSON.parse(savedDraftRaw) as { savedAtLabel?: string };
+        setLastDraftSavedAt(parsed.savedAtLabel || '');
+      } else {
+        setLastDraftSavedAt('');
+      }
+    } catch {
+      setLastDraftSavedAt('');
+    }
+  }, [selectedClass, currentMonth]);
 
-          {profileData?.waliKelasClass && (
-            <button
-              type="button"
-              onClick={() => setSelectedClass(profileData.waliKelasClass || '')}
-              className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3.5 py-2.5 rounded-xl transition-all cursor-pointer self-start sm:self-auto"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              Kembali ke Kelas {profileData.waliKelasClass}
-            </button>
-          )}
-        </div>
+  // Tombol Laporkan: Menyimpan Draf sekaligus mengunduh ke file PDF
+  const handleLaporkan = async () => {
+    if (!selectedClass) {
+      showToast?.('Silakan atur Kelas Perwalian pada menu Profil terlebih dahulu.', 'error');
+      return;
+    }
 
-        <StudentAttendanceRecapView
-          students={students}
-          attendanceSessions={attendanceSessions}
-          attendanceScope="wali_kelas"
-          profileData={profileData}
-          officialSignatures={officialSignatures}
-          activeDb={activeDb}
-          activeAuth={activeAuth}
-          defaultClass={profileData?.waliKelasClass || effectiveClassList[0]}
-          showToast={showToast}
-          onPegawaiSignatureUpdated={handleSelfSignatureChange}
-          onBackToClassReport={() => setSelectedClass(profileData?.waliKelasClass || effectiveClassList[0] || '')}
-        />
-      </div>
-    );
-  }
+    setIsReporting(true);
+    try {
+      const uid = activeAuth?.currentUser?.uid;
+      const now = new Date();
+      const timeLabel = `${now.toLocaleDateString('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      })} · ${now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}`;
+
+      // 1. Jika form rekap memiliki isian atau sedang mode edit rekap, simpan ke Rekap Bulanan
+      const hasRecapFormContent =
+        Boolean(recapEditId) ||
+        recapForm.pembinaanMurid.length > 0 ||
+        recapForm.kontakOrangTua.length > 0 ||
+        recapForm.koordinasiBK.length > 0 ||
+        recapForm.koordinasiGuruWali.length > 0 ||
+        recapForm.koordinasiGuruMapel.length > 0 ||
+        recapForm.kasusBelumSelesai.length > 0 ||
+        Boolean(recapForm.keterangan.trim());
+
+      if (hasRecapFormContent) {
+        const classStudents = students.filter(s => s.class === selectedClass);
+        const getNames = (ids: string[]) => ids.map(id => classStudents.find(s => s.id === id)?.name || id);
+        const recapId = recapEditId || `recap_${selectedClass}_${currentMonth}`;
+        const recapItem: HomeroomMonthlyRecap = {
+          id: recapId,
+          className: selectedClass,
+          month: currentMonth,
+          startDate,
+          endDate,
+          pembinaanMurid: recapForm.pembinaanMurid,
+          kontakOrangTua: recapForm.kontakOrangTua,
+          koordinasiBK: recapForm.koordinasiBK,
+          koordinasiGuruWali: recapForm.koordinasiGuruWali,
+          koordinasiGuruMapel: recapForm.koordinasiGuruMapel,
+          kasusBelumSelesai: recapForm.kasusBelumSelesai,
+          pembinaanMuridNames: getNames(recapForm.pembinaanMurid),
+          kontakOrangTuaNames: getNames(recapForm.kontakOrangTua),
+          koordinasiBKNames: getNames(recapForm.koordinasiBK),
+          koordinasiGuruWaliNames: getNames(recapForm.koordinasiGuruWali),
+          koordinasiGuruMapelNames: getNames(recapForm.koordinasiGuruMapel),
+          kasusBelumSelesaiNames: getNames(recapForm.kasusBelumSelesai),
+          keterangan: recapForm.keterangan || '',
+          userId: uid || 'anonymous',
+          updatedAt: now.toISOString()
+        };
+
+        setMonthlyRecaps(prev => {
+          const filtered = prev.filter(r => r.id !== recapId);
+          const updated = [recapItem, ...filtered];
+          localStorage.setItem(`kaguci_homeroom_recaps_${selectedClass}_${currentMonth}`, JSON.stringify(updated));
+          return updated;
+        });
+
+        if (uid) {
+          await saveSupabaseDocument(uid, 'homeroom_monthly_recaps', recapId, {
+            ...recapItem,
+            userId: uid
+          } as unknown as Record<string, unknown>);
+        }
+      }
+
+      // 2. Simpan snapshot Draf Laporan Wali Kelas (lokal + cloud Supabase)
+      const draftPayload = {
+        className: selectedClass,
+        month: currentMonth,
+        startDate,
+        endDate,
+        printSelection,
+        kopSuratHeight,
+        leftSignerRole,
+        midSignerRole,
+        totalReports: savedReports.length,
+        totalRecaps: monthlyRecaps.length,
+        savedAt: now.toISOString(),
+        savedAtLabel: timeLabel,
+        userId: uid || 'anonymous'
+      };
+      localStorage.setItem(
+        `kaguci_homeroom_report_draft_${selectedClass}_${currentMonth}`,
+        JSON.stringify(draftPayload)
+      );
+      if (uid) {
+        await saveSupabaseDocument(
+          uid,
+          'homeroom_report_drafts',
+          `homeroom_draft_${selectedClass}_${currentMonth}`,
+          draftPayload
+        );
+      }
+      setLastDraftSavedAt(timeLabel);
+
+      // 3. Generate & Unduh file PDF
+      const { doc, fileName } = await generateHomeroomPDFDocument(undefined, true);
+      doc.save(fileName);
+      showToast?.('Draf Laporan Wali Kelas tersimpan dan file PDF berhasil diunduh.', 'success');
+    } catch (err) {
+      console.error('Gagal menyimpan draf dan mengunduh PDF Laporan Wali Kelas:', err);
+      showToast?.('Gagal menyimpan draf atau mengunduh PDF.', 'error');
+    } finally {
+      setIsReporting(false);
+    }
+  };
+
+  // Auto-generate Pratinjau PDF Langsung (persis hasil download PDF)
+  useEffect(() => {
+    if (!selectedClass) {
+      setInlinePdfBytes(null);
+      return;
+    }
+
+    let cancelled = false;
+    setIsInlinePdfLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const { doc } = await generateHomeroomPDFDocument();
+        if (!cancelled) {
+          const bytes = new Uint8Array(doc.output('arraybuffer'));
+          setInlinePdfBytes(bytes);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Gagal menyiapkan pratinjau PDF langsung:', err);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsInlinePdfLoading(false);
+        }
+      }
+    }, 280);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    selectedClass,
+    currentMonth,
+    startDate,
+    endDate,
+    savedReports,
+    monthlyRecaps,
+    printSelection,
+    kopSuratHeight,
+    leftSignerRole,
+    midSignerRole,
+    localPegawaiSigUrl,
+    profileData,
+    officialSignatures,
+    classAccumulationStats,
+    previewRefreshNonce
+  ]);
 
   return (
     <div className="max-w-5xl mx-auto space-y-6 pb-12">
@@ -1723,7 +1839,7 @@ export default function HomeroomReportView({
           </div>
 
           {/* Profile gender summary tag */}
-          {profileData?.role === 'Wali Kelas' && (
+          {(profileData?.role === 'Wali Kelas' || Boolean(homeroomClass)) && (
             <div className="flex flex-wrap items-center gap-2 bg-slate-50 border-2 border-slate-400 px-4 py-2 rounded-2xl text-xs font-bold text-slate-700">
               <Users className="w-4 h-4 text-emerald-600" />
               <span>Siswa: <strong className="text-emerald-700">{profileData?.jumlahSiswaLakiLaki || 0} L</strong> / <strong className="text-emerald-700">{profileData?.jumlahSiswaPerempuan || 0} P</strong></span>
@@ -1801,79 +1917,39 @@ export default function HomeroomReportView({
             </div>
           </div>
 
-          {/* Pilih Kelas */}
+          {/* Kelas Perwalian (Tanpa Rekap Persiswa) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
                 <Building2 className="w-3.5 h-3.5 text-amber-500" />
-                Pilih Kelas
+                Kelas Perwalian
               </label>
-              {isWaliKelas && profileData?.waliKelasClass && (
+              {homeroomClass && (
                 <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-                  Wali Kelas {profileData.waliKelasClass}
+                  Wali Kelas {homeroomClass}
                 </span>
               )}
             </div>
 
-            {isWaliKelas && profileData?.waliKelasClass && (
-              <div className="grid grid-cols-2 gap-1.5 mb-1.5 bg-slate-100 p-1 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => setSelectedClass(profileData.waliKelasClass || '')}
-                  className={`py-1.5 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
-                    selectedClass !== 'rekap_siswa'
-                      ? 'bg-amber-500 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  🏫 Kelas {profileData.waliKelasClass}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedClass('rekap_siswa')}
-                  className={`py-1.5 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
-                    selectedClass === 'rekap_siswa'
-                      ? 'bg-amber-500 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  👤 Rekap Persiswa
-                </button>
-              </div>
-            )}
-
             <select 
               value={selectedClass} 
               onChange={(e) => setSelectedClass(e.target.value)}
-              className="w-full px-3 py-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl text-slate-700 font-bold focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all text-xs"
+              disabled={!homeroomClass}
+              className="w-full px-3 py-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl text-slate-700 font-bold focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all text-xs disabled:opacity-70"
             >
-              {isWaliKelas ? (
-                <>
-                  {profileData?.waliKelasClass && (
-                    <option value={profileData.waliKelasClass}>
-                      {profileData.waliKelasClass} (Kelas yang Diwali Kelasi)
-                    </option>
-                  )}
-                  <option value="rekap_siswa">
-                    👤 Rekap Persiswa {profileData?.waliKelasClass ? `(${profileData.waliKelasClass})` : ''}
-                  </option>
-                </>
+              {homeroomClass ? (
+                <option value={homeroomClass}>
+                  {homeroomClass} (Kelas Perwalian Anda)
+                </option>
               ) : (
-                <>
-                  {effectiveClassList.length === 0 ? (
-                    <option value="" disabled>-- Tidak ada kelas --</option>
-                  ) : (
-                    effectiveClassList.map(cls => (
-                      <option key={cls} value={cls}>{cls}</option>
-                    ))
-                  )}
-                  <option value="rekap_siswa">👤 Rekap Persiswa</option>
-                </>
+                <option value="" disabled>
+                  -- Belum ada Kelas Perwalian (atur di Profil) --
+                </option>
               )}
             </select>
-            {isWaliKelas && !profileData?.waliKelasClass && (
+            {!homeroomClass && (
               <p className="text-[10px] text-amber-600 font-medium mt-1">
-                * Anda berstatus Wali Kelas, silakan pilih Kelas yang Diwalikan di menu Profil Pengguna.
+                * Silakan pilih Kelas yang Diwalikan pada menu Profil Pengguna terlebih dahulu.
               </p>
             )}
           </div>
@@ -2596,216 +2672,311 @@ export default function HomeroomReportView({
             </>
           )}
 
-          {/* Opsi & Tombol Cetak / Preview di Bawah Tabel */}
-          <div className="mt-8 p-6 bg-gradient-to-b from-slate-50 to-slate-100/90 border-2 border-slate-200/90 rounded-2xl print:hidden shadow-sm space-y-6">
-            {/* Header Konfigurasi */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-200 gap-2">
-              <div>
-                <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-amber-600" />
-                  Konfigurasi & Cetak Dokumen Laporan Wali Kelas
-                </h4>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Atur cakupan siswa dan tanda tangan dokumen, tinjau pratinjau (preview), lalu cetak atau unduh dokumen PDF resmi.
-                </p>
-              </div>
-              <span className="text-[11px] font-bold px-2.5 py-1 bg-amber-100 text-amber-800 rounded-lg border border-amber-200 whitespace-nowrap">
-                Standar Legal Landscape
+          {/* 1 Tombol Konfigurasi & Cetak Dokumen (Collapsible) + Pratinjau PDF Langsung */}
+          <div className="mt-8 space-y-5 print:hidden">
+            {/* Tombol Tunggal Konfigurasi & Cetak Dokumen */}
+            <button
+              type="button"
+              onClick={() => setShowDocConfig((prev) => !prev)}
+              aria-expanded={showDocConfig}
+              className="w-full h-12 px-5 rounded-2xl bg-gradient-to-r from-slate-50 to-amber-50/70 hover:to-amber-100/70 text-slate-800 border-2 border-slate-300 hover:border-amber-400 font-extrabold text-xs sm:text-sm transition-all flex items-center justify-center gap-2.5 cursor-pointer shadow-xs"
+            >
+              <Sliders className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                {showDocConfig ? 'Tutup Konfigurasi & Cetak Dokumen' : 'Konfigurasi & Cetak Dokumen'}
               </span>
-            </div>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-500 transition-transform duration-200 ${
+                  showDocConfig ? 'rotate-180 text-amber-700' : ''
+                }`}
+              />
+            </button>
 
-            {/* Grid 4 Kolom Simetris & Presisi untuk Dropdown */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {/* Kolom 1: Filter Cakupan Siswa */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-slate-500" />
-                  Filter Cakupan Cetak Siswa
-                </label>
-                <div className="relative">
-                  <select
-                    value={printSelection}
-                    onChange={(e) => setPrintSelection(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
-                  >
-                    <option value="all">Semua Siswa Tercatat ({savedReports.length} Catatan)</option>
-                    {savedReports.length > 0 && (
-                      <optgroup label="Cetak Per Siswa Tertentu">
-                        {savedReports.map(r => (
-                          <option key={r.id} value={r.id!}>{r.studentName}</option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
-                </div>
-              </div>
-
-              {/* Kolom 2: Pengaturan Tinggi Kop Surat */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <Sliders className="w-3.5 h-3.5 text-amber-600" />
-                  Tinggi Kop Surat (Presisi)
-                </label>
-                <div className="relative">
-                  <select
-                    value={kopSuratHeight}
-                    onChange={(e) => {
-                      const newH = Number(e.target.value);
-                      setKopSuratHeight(newH);
-                    }}
-                    className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
-                  >
-                    <option value={45}>45 mm (Kompak)</option>
-                    <option value={50}>50 mm (Sedang Proporsional)</option>
-                    <option value={52}>52 mm (Presisi Alami - Rekomendasi)</option>
-                    <option value={56}>56 mm (Tinggi Maksimal Proporsional)</option>
-                    <option value={60}>60 mm (Lebar & Tinggi Maksimal)</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Kolom 3: Tanda Tangan Kiri */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <UserCheck className="w-3.5 h-3.5 text-slate-500" />
-                  1. Ttd Kiri (Mengetahui 1)
-                </label>
-                <div className="relative">
-                  <select
-                    value={leftSignerRole}
-                    onChange={(e) => setLeftSignerRole(e.target.value as HomeroomSignerRoleType)}
-                    className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
-                  >
-                    <option value="kepala_sekolah">🏫 Kepala Sekolah ({profileData?.namaKepalaSekolah || 'Belum diisi'})</option>
-                    <option value="kurikulum">📚 Pihak Kurikulum ({profileData?.namaKurikulum || 'Belum diisi'})</option>
-                    <option value="kesiswaan">👥 Pihak Kesiswaan ({profileData?.namaKesiswaan || 'Belum diisi'})</option>
-                    <option value="humas">📢 Pihak Humas ({profileData?.namaHumas || 'Belum diisi'})</option>
-                    <option value="guru_bk">🤝 Guru BK ({profileData?.namaBK || 'Belum diisi'})</option>
-                    <option value="guru_wali">🎓 Guru Wali ({profileData?.namaGuruWali || 'Belum diisi'})</option>
-                    <option value="none">➖ Tanpa Ttd Kiri</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Kolom 4: Tanda Tangan Tengah */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <UserCheck className="w-3.5 h-3.5 text-slate-500" />
-                  2. Ttd Tengah (Mengetahui 2)
-                </label>
-                <div className="relative">
-                  <select
-                    value={midSignerRole}
-                    onChange={(e) => setMidSignerRole(e.target.value as HomeroomSignerRoleType)}
-                    className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
-                  >
-                    <option value="none">➖ Tanpa Ttd Tengah (Format 2 TTD)</option>
-                    <option value="kurikulum">📚 Pihak Kurikulum ({profileData?.namaKurikulum || 'Belum diisi'})</option>
-                    <option value="kesiswaan">👥 Pihak Kesiswaan ({profileData?.namaKesiswaan || 'Belum diisi'})</option>
-                    <option value="humas">📢 Pihak Humas ({profileData?.namaHumas || 'Belum diisi'})</option>
-                    <option value="guru_bk">🤝 Guru BK ({profileData?.namaBK || 'Belum diisi'})</option>
-                    <option value="guru_wali">🎓 Guru Wali ({profileData?.namaGuruWali || 'Belum diisi'})</option>
-                    <option value="kepala_sekolah">🏫 Kepala Sekolah ({profileData?.namaKepalaSekolah || 'Belum diisi'})</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            {/* Informasi Tanda Tangan Kanan (Wali Kelas) & Upload TTD Sendiri */}
-            <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-xl text-xs space-y-2.5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-bold text-amber-900">Tanda Tangan Kanan (Wali Kelas {selectedClass || profileData?.waliKelasClass || ''}):</span>
-                  <span className="font-bold text-slate-800">{profileData?.namaGuruMapel || profileData?.namaGuruWali || '(Belum diisi di profil: Nama Guru)'}</span>
-                  <span className="text-[11px] text-slate-500 font-mono">
-                    {profileData?.nipGuruMapel ? `NIP. ${profileData.nipGuruMapel}` : (profileData?.nipGuruWali ? `NIP. ${profileData.nipGuruWali}` : 'NIP. -')}
-                  </span>
-                </div>
-                <span className="text-[10px] text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-full font-bold self-start sm:self-auto">
-                  Diambil dari Nama Guru di Profil
-                </span>
-              </div>
-
-              <div className="pt-2 border-t border-amber-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-14 h-10 rounded-lg border border-amber-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
-                    {localPegawaiSigUrl ? (
-                      <img src={localPegawaiSigUrl} alt="TTD Wali Kelas" className="w-full h-full object-contain" />
-                    ) : (
-                      <UserCheck className="w-4 h-4 text-slate-400" />
-                    )}
-                  </div>
+            {showDocConfig && (
+              <div className="p-5 sm:p-6 bg-gradient-to-b from-slate-50 to-slate-100/90 border-2 border-slate-200/90 rounded-2xl shadow-sm space-y-6">
+                {/* Header Konfigurasi */}
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-200 gap-2">
                   <div>
-                    <p className="text-[11px] font-bold text-slate-800">TTD Wali Kelas / Guru (Upload Sendiri)</p>
-                    <p className="text-[10px] text-slate-500 flex items-center gap-1">
-                      <Lock className="w-3 h-3 text-amber-700 shrink-0" />
-                      <span>TTD Kepala Sekolah &amp; Stempel hanya dapat diisi oleh Admin.</span>
+                    <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                      <FileText className="w-4 h-4 text-amber-600" />
+                      Konfigurasi &amp; Cetak Dokumen Laporan Wali Kelas
+                    </h4>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Atur cakupan siswa, tinggi kop surat, dan tanda tangan dokumen PDF resmi.
                     </p>
                   </div>
+                  <span className="text-[11px] font-bold px-2.5 py-1 bg-amber-100 text-amber-800 rounded-lg border border-amber-200 whitespace-nowrap">
+                    Standar Legal Landscape
+                  </span>
                 </div>
+
+                {/* Grid 4 Kolom Simetris & Presisi untuk Dropdown */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {/* Kolom 1: Filter Cakupan Siswa */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-slate-500" />
+                      Filter Cakupan Cetak Siswa
+                    </label>
+                    <div className="relative">
+                      <select
+                        value={printSelection}
+                        onChange={(e) => setPrintSelection(e.target.value)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
+                      >
+                        <option value="all">Semua Siswa Tercatat ({savedReports.length} Catatan)</option>
+                        {savedReports.length > 0 && (
+                          <optgroup label="Cetak Per Siswa Tertentu">
+                            {savedReports.map(r => (
+                              <option key={r.id} value={r.id!}>{r.studentName}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Kolom 2: Pengaturan Tinggi Kop Surat */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <Sliders className="w-3.5 h-3.5 text-amber-600" />
+                      Tinggi Kop Surat (Presisi)
+                    </label>
+                    <div className="relative">
+                      <select
+                        value={kopSuratHeight}
+                        onChange={(e) => {
+                          const newH = Number(e.target.value);
+                          setKopSuratHeight(newH);
+                        }}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
+                      >
+                        <option value={45}>45 mm (Kompak)</option>
+                        <option value={50}>50 mm (Sedang Proporsional)</option>
+                        <option value={52}>52 mm (Presisi Alami - Rekomendasi)</option>
+                        <option value={56}>56 mm (Tinggi Maksimal Proporsional)</option>
+                        <option value={60}>60 mm (Lebar &amp; Tinggi Maksimal)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Kolom 3: Tanda Tangan Kiri */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-slate-500" />
+                      1. Ttd Kiri (Mengetahui 1)
+                    </label>
+                    <div className="relative">
+                      <select
+                        value={leftSignerRole}
+                        onChange={(e) => setLeftSignerRole(e.target.value as HomeroomSignerRoleType)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
+                      >
+                        <option value="kepala_sekolah">🏫 Kepala Sekolah ({profileData?.namaKepalaSekolah || 'Belum diisi'})</option>
+                        <option value="kurikulum">📚 Pihak Kurikulum ({profileData?.namaKurikulum || 'Belum diisi'})</option>
+                        <option value="kesiswaan">👥 Pihak Kesiswaan ({profileData?.namaKesiswaan || 'Belum diisi'})</option>
+                        <option value="humas">📢 Pihak Humas ({profileData?.namaHumas || 'Belum diisi'})</option>
+                        <option value="guru_bk">🤝 Guru BK ({profileData?.namaBK || 'Belum diisi'})</option>
+                        <option value="guru_wali">🎓 Guru Wali ({profileData?.namaGuruWali || 'Belum diisi'})</option>
+                        <option value="none">➖ Tanpa Ttd Kiri</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Kolom 4: Tanda Tangan Tengah */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-slate-500" />
+                      2. Ttd Tengah (Mengetahui 2)
+                    </label>
+                    <div className="relative">
+                      <select
+                        value={midSignerRole}
+                        onChange={(e) => setMidSignerRole(e.target.value as HomeroomSignerRoleType)}
+                        className="w-full px-3.5 py-2.5 bg-white border-2 border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 transition-all shadow-sm"
+                      >
+                        <option value="none">➖ Tanpa Ttd Tengah (Format 2 TTD)</option>
+                        <option value="kurikulum">📚 Pihak Kurikulum ({profileData?.namaKurikulum || 'Belum diisi'})</option>
+                        <option value="kesiswaan">👥 Pihak Kesiswaan ({profileData?.namaKesiswaan || 'Belum diisi'})</option>
+                        <option value="humas">📢 Pihak Humas ({profileData?.namaHumas || 'Belum diisi'})</option>
+                        <option value="guru_bk">🤝 Guru BK ({profileData?.namaBK || 'Belum diisi'})</option>
+                        <option value="guru_wali">🎓 Guru Wali ({profileData?.namaGuruWali || 'Belum diisi'})</option>
+                        <option value="kepala_sekolah">🏫 Kepala Sekolah ({profileData?.namaKepalaSekolah || 'Belum diisi'})</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Informasi Tanda Tangan Kanan (Wali Kelas) & Upload TTD Sendiri */}
+                <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-xl text-xs space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-amber-900">Tanda Tangan Kanan (Wali Kelas {selectedClass || homeroomClass || ''}):</span>
+                      <span className="font-bold text-slate-800">{profileData?.namaGuruMapel || profileData?.namaGuruWali || '(Belum diisi di profil: Nama Guru)'}</span>
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        {profileData?.nipGuruMapel ? `NIP. ${profileData.nipGuruMapel}` : (profileData?.nipGuruWali ? `NIP. ${profileData.nipGuruWali}` : 'NIP. -')}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-full font-bold self-start sm:self-auto">
+                      Diambil dari Nama Guru di Profil
+                    </span>
+                  </div>
+
+                  <div className="pt-2 border-t border-amber-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-14 h-10 rounded-lg border border-amber-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                        {localPegawaiSigUrl ? (
+                          <img src={localPegawaiSigUrl} alt="TTD Wali Kelas" className="w-full h-full object-contain" />
+                        ) : (
+                          <UserCheck className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-bold text-slate-800">TTD Wali Kelas / Guru (Upload Sendiri)</p>
+                        <p className="text-[10px] text-slate-500 flex items-center gap-1">
+                          <Lock className="w-3 h-3 text-amber-700 shrink-0" />
+                          <span>TTD Kepala Sekolah &amp; Stempel hanya dapat diisi oleh Admin.</span>
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => pegawaiSigUploadRef.current?.click()}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-xs font-bold text-amber-900 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{localPegawaiSigUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
+                      </button>
+                      {localPegawaiSigUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelfSignatureChange('');
+                            showToast?.('TTD Wali Kelas dihapus.', 'info');
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-rose-700 cursor-pointer"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                      <input
+                        ref={pegawaiSigUploadRef}
+                        type="file"
+                        accept="image/png, image/jpeg"
+                        onChange={handleUploadSelfSignatureFile}
+                        className="hidden"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tombol Aksi Simetris di Dalam Konfigurasi */}
+                <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewPDF()}
+                    disabled={isPreviewLoading || isExporting}
+                    className="w-full h-11 px-5 bg-white hover:bg-amber-50 text-amber-700 border-2 border-amber-300 hover:border-amber-400 rounded-xl font-bold flex items-center justify-center gap-2 transition-all text-xs sm:text-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    {isPreviewLoading ? (
+                      <div className="w-4 h-4 border-2 border-amber-600/30 border-t-amber-600 rounded-full animate-spin"></div>
+                    ) : (
+                      <Eye className="w-4 h-4 text-amber-600" />
+                    )}
+                    <span>{isPreviewLoading ? 'Menyiapkan Pratinjau...' : 'Pratinjau Layar Penuh'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportPDF}
+                    disabled={isExporting || isPreviewLoading}
+                    className="w-full h-11 px-5 bg-slate-900 hover:bg-black text-white rounded-xl font-bold flex items-center justify-center gap-2 transition-all shadow-sm text-xs sm:text-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    {isExporting ? (
+                      <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
+                    ) : (
+                      <Printer className="w-4 h-4 text-amber-400" />
+                    )}
+                    <span>{isExporting ? 'Mengekspor PDF Lengkap...' : 'Cetak / Unduh Laporan Wali Kelas (PDF)'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* PRATINJAU PDF LANGSUNG (Persis Hasil Download PDF - Geser Kiri/Kanan & Atas/Bawah) */}
+            <div className="bg-slate-50/80 border-2 border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-extrabold text-slate-800 flex items-center gap-2">
+                    <Eye className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Pratinjau PDF Langsung (Sesuai Hasil Unduh)</span>
+                  </h4>
+                  <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                    Kelas {selectedClass} · Periode {currentMonth} · {inlinePdfPageCount} Halaman Legal Landscape
+                  </p>
+                </div>
+
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => pegawaiSigUploadRef.current?.click()}
-                    className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-xs font-bold text-amber-900 flex items-center gap-1.5 cursor-pointer"
+                    onClick={() => setPreviewRefreshNonce((n) => n + 1)}
+                    disabled={isInlinePdfLoading}
+                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="Muat Ulang Pratinjau PDF"
                   >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{localPegawaiSigUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${isInlinePdfLoading ? 'animate-spin' : ''}`} />
+                    <span>Muat Ulang</span>
                   </button>
-                  {localPegawaiSigUrl && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleSelfSignatureChange('');
-                        showToast?.('TTD Wali Kelas dihapus.', 'info');
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-rose-700 cursor-pointer"
-                    >
-                      Hapus
-                    </button>
-                  )}
-                  <input
-                    ref={pegawaiSigUploadRef}
-                    type="file"
-                    accept="image/png, image/jpeg"
-                    onChange={handleUploadSelfSignatureFile}
-                    className="hidden"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewPDF()}
+                    disabled={isPreviewLoading}
+                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-xs font-bold text-amber-800 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Eye className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Layar Penuh</span>
+                  </button>
                 </div>
               </div>
-            </div>
 
-            {/* Tombol Aksi Simetris & Presisi: Preview & Cetak */}
-            <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-center gap-4">
-              {/* Tombol Preview Sebelum Cetak */}
-              <button
-                type="button"
-                onClick={() => handlePreviewPDF()}
-                disabled={isPreviewLoading || isExporting}
-                className="w-full sm:w-1/2 max-w-sm px-6 py-3 bg-white hover:bg-amber-50 text-amber-700 border-2 border-amber-300 hover:border-amber-400 rounded-xl font-bold flex items-center justify-center gap-2.5 transition-all active:scale-[0.98] shadow-sm hover:shadow text-xs sm:text-sm disabled:opacity-50"
-              >
-                {isPreviewLoading ? (
-                  <div className="w-4 h-4 border-2 border-amber-600/30 border-t-amber-600 rounded-full animate-spin"></div>
-                ) : (
-                  <Eye className="w-4 h-4 text-amber-600" />
-                )}
-                <span>{isPreviewLoading ? 'Menyiapkan Pratinjau...' : 'Pratinjau / Preview Dokumen'}</span>
-              </button>
+              <PdfCanvasViewer
+                pdfBytes={inlinePdfBytes}
+                isLoading={isInlinePdfLoading}
+                heightClassName="h-[440px] sm:h-[560px]"
+                initialZoom={100}
+                onPageCountChange={setInlinePdfPageCount}
+              />
 
-              {/* Tombol Cetak / Unduh PDF */}
-              <button
-                type="button"
-                onClick={handleExportPDF}
-                disabled={isExporting || isPreviewLoading}
-                className="w-full sm:w-1/2 max-w-sm px-6 py-3 bg-slate-900 hover:bg-black text-white rounded-xl font-bold flex items-center justify-center gap-2.5 transition-all active:scale-[0.98] shadow-md hover:shadow-lg text-xs sm:text-sm disabled:opacity-50"
-              >
-                {isExporting ? (
-                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                ) : (
-                  <Printer className="w-4 h-4 text-amber-400" />
+              {/* Tombol Laporkan (Mirip IKI Bulanan: Menyimpan Draf sekaligus Unduh ke file PDF) */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => void handleLaporkan()}
+                  disabled={isReporting || isExporting || !selectedClass}
+                  className="w-full h-12 px-5 rounded-2xl bg-[#0d5bd9] hover:bg-[#0a46b0] disabled:opacity-60 text-white font-extrabold text-sm transition-colors flex items-center justify-center gap-2 shadow-sm shadow-blue-600/20 cursor-pointer"
+                >
+                  {isReporting ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Send className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isReporting
+                      ? 'Menyimpan Draf & Mengunduh PDF...'
+                      : 'Laporkan'}
+                  </span>
+                </button>
+                <p className="text-[11px] font-medium text-slate-500 text-center leading-snug">
+                  Menyimpan Draf laporan kelas {selectedClass || '-'} ({currentMonth}) sekaligus mengunduh ke file PDF.
+                </p>
+                {lastDraftSavedAt && (
+                  <p className="text-[11px] font-bold text-emerald-700 text-center flex items-center justify-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Draf tersimpan ({lastDraftSavedAt})</span>
+                  </p>
                 )}
-                <span>{isExporting ? 'Mengekspor PDF Lengkap...' : 'Cetak / Unduh Laporan Wali Kelas (PDF)'}</span>
-              </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2873,38 +3044,14 @@ export default function HomeroomReportView({
                 </div>
               </div>
 
-              {/* Modal Body: PDF Viewer */}
+              {/* Modal Body: Direct Pannable PDF Viewer */}
               <div className="flex-1 p-3 sm:p-4 bg-slate-100 overflow-hidden flex flex-col">
-                <div className="mb-2 sm:hidden px-3 py-2 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between text-[11px] text-amber-800">
-                  <span>📱 Di browser HP, jika tampilan PDF kosong:</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (previewPdfUrl) {
-                        const a = document.createElement('a');
-                        a.href = previewPdfUrl;
-                        a.download = previewFileName || `Laporan_Wali_Kelas_${selectedClass}_${currentMonth}.pdf`;
-                        a.click();
-                      }
-                    }}
-                    className="font-bold underline text-amber-900 ml-2 whitespace-nowrap cursor-pointer"
-                  >
-                    Unduh / Buka PDF
-                  </button>
-                </div>
-                <div className="w-full flex-1 bg-white rounded-xl shadow-inner border border-slate-300 overflow-hidden">
-                  <object
-                    data={previewPdfUrl}
-                    type="application/pdf"
-                    className="w-full h-full min-h-[50vh] sm:min-h-[62vh]"
-                  >
-                    <iframe
-                      src={previewPdfUrl}
-                      className="w-full h-full min-h-[50vh] sm:min-h-[62vh]"
-                      title="Pratinjau PDF Laporan Wali Kelas"
-                    />
-                  </object>
-                </div>
+                <PdfCanvasViewer
+                  pdfBytes={previewPdfBytes}
+                  isLoading={isPreviewLoading}
+                  heightClassName="h-[58vh] sm:h-[68vh]"
+                  initialZoom={100}
+                />
               </div>
 
               {/* Modal Footer: Simetris & Presisi */}

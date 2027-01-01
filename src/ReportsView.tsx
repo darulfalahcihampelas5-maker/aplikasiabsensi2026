@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { type AttendanceScope, getSessionScope, hasWaliKelasRole, isDualRole, isWaliKelasOnly } from './roleUtils';
+import { type AttendanceScope, getSessionScope, hasWaliKelasRole, isWaliKelasOnly } from './roleUtils';
 import * as XLSX from 'xlsx-js-style';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -21,11 +21,12 @@ import {
   Upload,
   Trash2,
   Lock,
-  X
+  X,
+  ChevronDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, parseISO } from 'date-fns';
-import { id } from 'date-fns/locale';
+import { id } from 'date-fns/locale/id';
 import { kopSuratBase64 } from './kop-surat-b64';
 import HomeroomReportView from './HomeroomReportView';
 import StudentAttendanceRecapView from './StudentAttendanceRecapView';
@@ -153,7 +154,6 @@ export default function ReportsView({
   };
   const isWaliKelas = isWaliKelasOnly(profileData?.role);
   const canAccessHomeroom = hasWaliKelasRole(profileData?.role);
-  const hasDualRole = isDualRole(profileData?.role);
   const effectiveClassList = useMemo(() => {
     if (isWaliKelas && profileData?.waliKelasClass) {
       return [profileData.waliKelasClass];
@@ -173,6 +173,56 @@ export default function ReportsView({
     setActiveReportFrame(resolveFrame(initialFrame));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialFrame, isWaliKelas, canAccessHomeroom]);
+  const [isReportMenuOpen, setIsReportMenuOpen] = useState(false);
+  const reportMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!isReportMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (reportMenuRef.current && !reportMenuRef.current.contains(event.target as Node)) {
+        setIsReportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isReportMenuOpen]);
+
+  const reportMenuOptions = useMemo(() => {
+    const opts: Array<{
+      value: 'presensi' | 'nilai' | 'presensi_wali_kelas' | 'wali_kelas';
+      label: string;
+      accent: 'emerald' | 'amber';
+    }> = [
+      {
+        value: 'presensi',
+        label: 'Laporan Presensi Mapel',
+        accent: 'emerald'
+      }
+    ];
+    if (!isWaliKelas) {
+      opts.push({
+        value: 'nilai',
+        label: 'Laporan Nilai Mapel',
+        accent: 'emerald'
+      });
+    }
+    if (canAccessHomeroom) {
+      opts.push({
+        value: 'presensi_wali_kelas',
+        label: `Laporan Presensi Wali Kelas${profileData?.waliKelasClass ? ` (${profileData.waliKelasClass})` : ''}`,
+        accent: 'amber'
+      });
+      opts.push({
+        value: 'wali_kelas',
+        label: 'Laporan Wali Kelas',
+        accent: 'amber'
+      });
+    }
+    return opts;
+  }, [isWaliKelas, canAccessHomeroom, profileData?.waliKelasClass]);
+
+  const activeReportMenuOption = useMemo(() => {
+    return reportMenuOptions.find((opt) => opt.value === activeReportFrame) || reportMenuOptions[0];
+  }, [reportMenuOptions, activeReportFrame]);
   const [gradesSubTab, setGradesSubTab] = useState<'input' | 'preview'>('input');
   const [sigPromptState, setSigPromptState] = useState<{ open: boolean; format: 'PDF' | 'Excel' }>({
     open: false,
@@ -198,6 +248,13 @@ export default function ReportsView({
     }
     return '';
   });
+  const [lastMapelClass, setLastMapelClass] = useState<string>('');
+
+  useEffect(() => {
+    if (!isHomeroomPresensiFrame && selectedClass && selectedClass !== 'rekap_siswa') {
+      setLastMapelClass(selectedClass);
+    }
+  }, [isHomeroomPresensiFrame, selectedClass]);
 
   useEffect(() => {
     if ((isWaliKelas || isHomeroomPresensiFrame) && profileData?.waliKelasClass) {
@@ -1150,8 +1207,8 @@ export default function ReportsView({
               : 'Guru Mata Pelajaran');
 
         const sigImageY = sigY + 7;
-        const nameY = sigY + 27;
-        const nipY = sigY + 32;
+        const nameY = sigY + 30.5;
+        const nipY = sigY + 34.5;
 
         doc.setFont("helvetica", "normal");
         
@@ -1248,69 +1305,86 @@ export default function ReportsView({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6">
-      {/* Top-Level Switcher: Separated Presensi Mapel / Presensi Wali Kelas / Nilai Siswa / Laporan Wali Kelas */}
-      <div className={`bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 shadow-sm grid grid-cols-1 gap-2.5 ${hasDualRole ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-2'}`}>
+      {/* Top-Level Dropdown: Pilih Laporan Anda */}
+      <div className="relative max-w-xl" ref={reportMenuRef}>
         <button
           type="button"
-          onClick={() => setActiveReportFrame('presensi')}
-          className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
-            activeReportFrame === 'presensi'
-              ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-white'
-          }`}
+          onClick={() => setIsReportMenuOpen((prev) => !prev)}
+          aria-expanded={isReportMenuOpen}
+          className="w-full px-4 py-3.5 bg-white hover:bg-slate-50 border-2 border-slate-200 hover:border-slate-300 rounded-2xl shadow-sm transition-all flex items-center justify-between gap-3 cursor-pointer"
         >
-          <FileSpreadsheet className="w-4 h-4 shrink-0" />
-          <span>{hasDualRole ? 'Presensi Mapel' : 'Laporan Presensi Siswa'}</span>
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                activeReportMenuOption.accent === 'amber'
+                  ? 'bg-amber-100 text-amber-700'
+                  : 'bg-[#8dc63f]/15 text-[#5b8c1d]'
+              }`}
+            >
+              {activeReportMenuOption.value === 'presensi' ? (
+                <FileSpreadsheet className="w-5 h-5" />
+              ) : activeReportMenuOption.value === 'presensi_wali_kelas' ? (
+                <Calendar className="w-5 h-5" />
+              ) : (
+                <ClipboardList className="w-5 h-5" />
+              )}
+            </div>
+            <div className="text-left min-w-0">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                Pilih Laporan Anda
+              </div>
+              <div className="text-sm sm:text-base font-black text-slate-800 truncate">
+                {activeReportMenuOption.label}
+              </div>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-5 h-5 text-slate-500 shrink-0 transition-transform duration-200 ${
+              isReportMenuOpen ? 'rotate-180' : ''
+            }`}
+          />
         </button>
 
-        {canAccessHomeroom && (
-          <button
-            type="button"
-            onClick={() => {
-              setActiveReportFrame('presensi_wali_kelas');
-              if (profileData?.waliKelasClass) {
-                setSelectedClass(profileData.waliKelasClass);
-              }
-            }}
-            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
-              activeReportFrame === 'presensi_wali_kelas'
-                ? 'bg-amber-500 text-white shadow-md shadow-amber-500/30'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
-            }`}
-          >
-            <Calendar className="w-4 h-4 shrink-0" />
-            <span>Presensi Wali Kelas{profileData?.waliKelasClass ? ` (${profileData.waliKelasClass})` : ''}</span>
-          </button>
-        )}
-
-        {!isWaliKelas && (
-          <button
-            type="button"
-            onClick={() => setActiveReportFrame('nilai')}
-            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
-              activeReportFrame === 'nilai'
-                ? 'bg-[#8dc63f] text-white shadow-md shadow-[#8dc63f]/30'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
-            }`}
-          >
-            <ClipboardList className="w-4 h-4 shrink-0" />
-            <span>{hasDualRole ? 'Nilai Siswa' : 'Laporan Nilai Siswa'}</span>
-          </button>
-        )}
-
-        {canAccessHomeroom && (
-          <button
-            type="button"
-            onClick={() => setActiveReportFrame('wali_kelas')}
-            className={`w-full h-12 flex items-center justify-center gap-2 px-4 rounded-xl font-black text-xs sm:text-sm transition-all whitespace-nowrap cursor-pointer ${
-              activeReportFrame === 'wali_kelas'
-                ? 'bg-amber-500 text-white shadow-md shadow-amber-500/30'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
-            }`}
-          >
-            <ClipboardList className="w-4 h-4 shrink-0" />
-            <span>Laporan Wali Kelas</span>
-          </button>
+        {isReportMenuOpen && (
+          <div className="absolute left-0 right-0 top-full mt-2 z-40 bg-white rounded-2xl border-2 border-slate-200 shadow-xl p-1.5 space-y-1">
+            {reportMenuOptions.map((opt) => {
+              const isSelected = activeReportFrame === opt.value;
+              const Icon =
+                opt.value === 'presensi'
+                  ? FileSpreadsheet
+                  : opt.value === 'presensi_wali_kelas'
+                  ? Calendar
+                  : ClipboardList;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    setActiveReportFrame(opt.value);
+                    if (opt.value === 'presensi_wali_kelas' && profileData?.waliKelasClass) {
+                      setSelectedClass(profileData.waliKelasClass);
+                    } else if (opt.value === 'presensi' && selectedClass === profileData?.waliKelasClass && !isWaliKelas) {
+                      setSelectedClass(lastMapelClass || '');
+                    }
+                    setIsReportMenuOpen(false);
+                  }}
+                  className={`w-full px-3.5 py-3 rounded-xl text-left text-xs sm:text-sm font-bold transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+                    isSelected
+                      ? opt.accent === 'amber'
+                        ? 'bg-amber-500 text-white shadow-sm'
+                        : 'bg-[#8dc63f] text-white shadow-sm'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{opt.label}</span>
+                  </span>
+                  {isSelected && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
         )}
       </div>
 
@@ -1387,32 +1461,56 @@ export default function ReportsView({
           <div className="bg-white p-4 sm:p-5 rounded-2xl border-2 border-slate-300 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="flex items-center gap-2.5 text-slate-800 font-bold text-xs sm:text-sm">
               <SlidersHorizontal className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Pilihan Rekapitulasi Presensi</span>
+              <span>
+                {isHomeroomPresensiFrame
+                  ? 'Pilihan Rekapitulasi Presensi Wali Kelas'
+                  : 'Pilihan Rekapitulasi Presensi Mapel'}
+              </span>
             </div>
 
-            <div className="flex items-center gap-2.5 w-full lg:w-auto">
-              {profileData?.waliKelasClass && (
+            <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+              {isHomeroomPresensiFrame ? (
+                profileData?.waliKelasClass && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedClass(profileData.waliKelasClass!)}
+                    className="flex-1 lg:flex-none py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 flex items-center justify-center gap-2 shadow-xs border border-slate-200/80"
+                    title={`Pindah ke Laporan Rekap Presensi Kelas ${profileData.waliKelasClass}`}
+                  >
+                    <Building2 className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Kelas {profileData.waliKelasClass} (Laporan Kelas)</span>
+                  </button>
+                )
+              ) : (
                 <button
                   type="button"
-                  onClick={() => setSelectedClass(profileData.waliKelasClass!)}
+                  onClick={() => setSelectedClass(lastMapelClass || 'all')}
                   className="flex-1 lg:flex-none py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-slate-900 flex items-center justify-center gap-2 shadow-xs border border-slate-200/80"
-                  title={`Pindah ke Laporan Rekap Presensi Kelas ${profileData.waliKelasClass}`}
+                  title="Kembali ke Laporan Rekap Presensi Kelas"
                 >
                   <Building2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>🏫 Kelas {profileData.waliKelasClass} (Laporan Kelas)</span>
+                  <span>
+                    {lastMapelClass && lastMapelClass !== 'all'
+                      ? `Laporan Kelas ${lastMapelClass}`
+                      : 'Laporan Presensi Kelas'}
+                  </span>
                 </button>
               )}
               <button
                 type="button"
-                className="flex-1 lg:flex-none py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer bg-emerald-600 text-white shadow-xs flex items-center justify-center gap-2"
+                className={`flex-1 lg:flex-none py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-default text-white shadow-xs flex items-center justify-center gap-2 ${
+                  isHomeroomPresensiFrame ? 'bg-amber-500' : 'bg-emerald-600'
+                }`}
               >
                 <UserIcon className="w-4 h-4 shrink-0 text-white" />
-                <span>👤 Rekap Persiswa (Aktif)</span>
+                <span>Rekap Persiswa (Aktif)</span>
               </button>
             </div>
           </div>
 
           <StudentAttendanceRecapView
+            key={isHomeroomPresensiFrame ? 'recap-wali-kelas' : 'recap-mapel'}
+            classList={effectiveClassList}
             students={students}
             attendanceSessions={activePresensiSessions}
             attendanceScope={isHomeroomPresensiFrame ? 'wali_kelas' : 'mapel'}
@@ -1420,10 +1518,22 @@ export default function ReportsView({
             officialSignatures={effectiveOfficialSig}
             activeDb={activeDb}
             activeAuth={activeAuth}
-            defaultClass={profileData?.waliKelasClass || effectiveClassList[0]}
+            defaultClass={
+              isHomeroomPresensiFrame
+                ? profileData?.waliKelasClass
+                : lastMapelClass && lastMapelClass !== 'all'
+                ? lastMapelClass
+                : effectiveClassList[0]
+            }
             showToast={showToast}
             onPegawaiSignatureUpdated={handleSelfSignatureChange}
-            onBackToClassReport={() => setSelectedClass(profileData?.waliKelasClass || effectiveClassList[0] || '')}
+            onBackToClassReport={() =>
+              setSelectedClass(
+                isHomeroomPresensiFrame
+                  ? profileData?.waliKelasClass || ''
+                  : lastMapelClass || 'all'
+              )
+            }
           />
         </div>
       ) : (

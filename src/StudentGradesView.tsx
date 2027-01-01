@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { isWaliKelasOnly } from './roleUtils';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
@@ -28,10 +29,11 @@ import {
   MessageCircle,
   Copy,
   Check,
-  Send
+  Send,
+  ChevronDown
 } from 'lucide-react';
 import { format } from 'date-fns';
-import { id } from 'date-fns/locale';
+import { id } from 'date-fns/locale/id';
 import { collection, doc, getDoc, getDocs, query, where, Firestore } from 'firebase/firestore';
 import { Auth } from 'firebase/auth';
 import * as XLSX from 'xlsx-js-style';
@@ -252,7 +254,11 @@ export default function StudentGradesView({
     }
   }, [initialSubTab]);
 
+  // Task & Class Configuration panel state (1 collapsible toggle button)
+  const [showTaskConfigPanel, setShowTaskConfigPanel] = useState<boolean>(false);
+
   // Weighting percentages & KKTP/KKM states
+  const [showWeightKktpPanel, setShowWeightKktpPanel] = useState<boolean>(false);
   const [weightAttendance, setWeightAttendance] = useState<number | ''>(10);
   const [weightAssignments, setWeightAssignments] = useState<number | ''>(50);
   const [weightPTS, setWeightPTS] = useState<number | ''>(20);
@@ -305,10 +311,13 @@ export default function StudentGradesView({
 
   // Excel Export Preview Modal states
   const [isExcelPreviewModalOpen, setIsExcelPreviewModalOpen] = useState<boolean>(false);
+  const [excelExportScope, setExcelExportScope] = useState<'single' | 'all'>('single');
+  const [excelPreviewAllClassTarget, setExcelPreviewAllClassTarget] = useState<string>('');
   const [excelPreviewFilter, setExcelPreviewFilter] = useState<'all' | 'complete' | 'incomplete'>('all');
   const [includeStatusColInExcel, setIncludeStatusColInExcel] = useState<boolean>(false);
 
   // Signer states for official reports & Excel export
+  const [showSignatureFormatPanel, setShowSignatureFormatPanel] = useState<boolean>(false);
   const [leftSignerRole, setLeftSignerRole] = useState<SignerRoleType>('kepala_sekolah');
   const [midSignerRole, setMidSignerRole] = useState<SignerRoleType>('none');
   const [selectedMapelForSign, setSelectedMapelForSign] = useState<string>(() => {
@@ -1413,6 +1422,98 @@ export default function StudentGradesView({
     return studentsInPreviewClass;
   }, [excelPreviewFilter, studentsInPreviewClass, completeStudentsPreview, incompleteStudentsPreview]);
 
+  const sortedClassList = useMemo(() => {
+    return classList.slice().sort(compareClasses);
+  }, [classList]);
+
+  const allClassesExcelSummary = useMemo(() => {
+    const classEntries = sortedClassList
+      .map((cls) => {
+        const clsStudents = students.filter((s) => s.class === cls).slice().sort(compareStudentsByClass);
+        const clsAssignments = assignments
+          .filter((a) => a.className === cls)
+          .sort((a, b) => a.date.localeCompare(b.date));
+        const compMap: Record<
+          string,
+          { isComplete: boolean; missingTitles: string[]; filledCount: number; requiredCount: number; requiredIds: Set<string> }
+        > = {};
+        let completeCount = 0;
+        let incompleteCount = 0;
+        clsStudents.forEach((student) => {
+          const comp = getStudentCompleteness(student.id, clsAssignments, false);
+          compMap[student.id] = comp;
+          if (comp.isComplete) {
+            completeCount++;
+          } else {
+            incompleteCount++;
+          }
+        });
+        return {
+          className: cls,
+          students: clsStudents,
+          assignments: clsAssignments,
+          completenessMap: compMap,
+          completeCount,
+          incompleteCount
+        };
+      })
+      .filter((entry) => entry.students.length > 0);
+
+    const totalStudents = classEntries.reduce((sum, item) => sum + item.students.length, 0);
+    const totalComplete = classEntries.reduce((sum, item) => sum + item.completeCount, 0);
+    const totalIncomplete = classEntries.reduce((sum, item) => sum + item.incompleteCount, 0);
+
+    return {
+      entries: classEntries,
+      classCount: classEntries.length,
+      totalStudents,
+      totalComplete,
+      totalIncomplete
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sortedClassList, students, assignments]);
+
+  const activeModalAllClassEntry = useMemo(() => {
+    if (allClassesExcelSummary.entries.length === 0) return null;
+    const found = allClassesExcelSummary.entries.find((e) => e.className === excelPreviewAllClassTarget);
+    return found || allClassesExcelSummary.entries[0];
+  }, [allClassesExcelSummary, excelPreviewAllClassTarget]);
+
+  const modalPreviewStudents = useMemo(() => {
+    if (excelExportScope === 'single') {
+      return excelPreviewStudents;
+    }
+    if (!activeModalAllClassEntry) return [];
+    if (excelPreviewFilter === 'complete') {
+      return activeModalAllClassEntry.students.filter(
+        (s) => activeModalAllClassEntry.completenessMap[s.id]?.isComplete
+      );
+    }
+    if (excelPreviewFilter === 'incomplete') {
+      return activeModalAllClassEntry.students.filter(
+        (s) => !activeModalAllClassEntry.completenessMap[s.id]?.isComplete
+      );
+    }
+    return activeModalAllClassEntry.students;
+  }, [excelExportScope, excelPreviewStudents, activeModalAllClassEntry, excelPreviewFilter]);
+
+  const modalTargetClass =
+    excelExportScope === 'single' ? selectedClassPreview : activeModalAllClassEntry?.className || '';
+  const modalClassAssignments =
+    excelExportScope === 'single' ? classAssignmentsPreview : activeModalAllClassEntry?.assignments || [];
+  const modalAssignmentsColumns =
+    excelExportScope === 'single' ? activeAssignmentsColumns : activeModalAllClassEntry?.assignments || [];
+  const modalCompletenessMap =
+    excelExportScope === 'single' ? studentCompletenessMap : activeModalAllClassEntry?.completenessMap || {};
+  const modalDownloadCount =
+    excelExportScope === 'single'
+      ? excelPreviewStudents.length
+      : excelPreviewFilter === 'complete'
+      ? allClassesExcelSummary.totalComplete
+      : excelPreviewFilter === 'incomplete'
+      ? allClassesExcelSummary.totalIncomplete
+      : allClassesExcelSummary.totalStudents;
+
   // Compute incomplete students list for WhatsApp notification (supports live scoresInput on Input tab)
   const computeWaIncompleteData = (scope: 'selected' | 'all', sourceTab: 'input' | 'preview') => {
     const className = sourceTab === 'input' ? selectedClassInput : selectedClassPreview;
@@ -1631,8 +1732,8 @@ export default function StudentGradesView({
     return Math.round(weightedAtt + weightedAsgn + weightedPTS + weightedASAS);
   };
 
-  // Handler: Build and export Styled Excel Workbook with official school header
-  const generateAndExportExcel = (
+  // Helper: Build a styled Excel worksheet for a single class
+  const buildClassExcelWorksheet = (
     targetClass: string,
     studentList: Student[],
     assignmentList: StudentAssignment[],
@@ -1641,13 +1742,12 @@ export default function StudentGradesView({
       completenessFilter?: 'all' | 'complete' | 'incomplete';
       includeStatusColumn?: boolean;
       includeSignatures?: boolean;
+      completenessOverrideMap?: Record<
+        string,
+        { isComplete: boolean; missingTitles: string[]; filledCount: number; requiredCount: number; requiredIds: Set<string> }
+      >;
     }
   ) => {
-    if (studentList.length === 0) {
-      showToast?.('Tidak ada data siswa untuk diekspor.', 'error');
-      return;
-    }
-
     const completenessFilter = options?.completenessFilter || 'all';
     const includeStatusColumn = Boolean(options?.includeStatusColumn);
     const includeSignatures = options?.includeSignatures !== false;
@@ -1699,7 +1799,9 @@ export default function StudentGradesView({
       });
 
       if (includeStatusColumn) {
-        const comp = getStudentCompleteness(student.id, assignmentList);
+        const comp =
+          options?.completenessOverrideMap?.[student.id] ||
+          getStudentCompleteness(student.id, assignmentList);
         rowData.push(
           comp.isComplete
             ? 'Sudah Lengkap'
@@ -1761,12 +1863,10 @@ export default function StudentGradesView({
     const is3Signers = leftSigner.enabled && midSigner.enabled;
     const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo(mapel);
 
-    // Calculate symmetrical column span for signatures
-    // Ensure both left and right blocks have the exact same width (span)
-    const colSpan = is3Signers 
+    const colSpan = is3Signers
       ? Math.max(2, Math.floor(numCols / 4))
       : Math.max(2, Math.min(4, Math.floor(numCols / 3)));
-    
+
     const leftStartCol = 0;
     const leftEndCol = leftStartCol + colSpan - 1;
 
@@ -1788,9 +1888,9 @@ export default function StudentGradesView({
     if (is3Signers) sigRow2[midStartCol] = midSigner.title;
     sigRow2[rightStartCol] = teacherTitle;
 
-    const sigRow3 = createSigRow(); // Ruang TTD 1
-    const sigRow4 = createSigRow(); // Ruang TTD 2
-    const sigRow5 = createSigRow(); // Ruang TTD 3
+    const sigRow3 = createSigRow();
+    const sigRow4 = createSigRow();
+    const sigRow5 = createSigRow();
 
     const sigRow6 = createSigRow();
     if (leftSigner.enabled) sigRow6[leftStartCol] = leftSigner.name;
@@ -1806,30 +1906,30 @@ export default function StudentGradesView({
     const emptySigSpacer2 = createSigRow();
 
     const aoa: (string | number)[][] = [
-      rowTitle1, // Row 0
-      rowTitle2, // Row 1
-      rowTitle3, // Row 2
-      rowTitle4, // Row 3
-      rowTitle5, // Row 4 (Alamat)
-      rowTitle6, // Row 5 (Kontak/Website dengan garis ganda pembatas kop surat)
-      emptyRow1, // Row 6 (Pemisah)
-      rowTitle7, // Row 7 (Judul Rekapitulasi Mapel)
-      rowTitle8, // Row 8 (Tahun Pelajaran)
-      rowTitle9, // Row 9 (Tanggal Update Data di kiri, Kelas di kanan)
-      emptyRow2, // Row 10 (Pemisah sebelum tabel)
-      tableHeaders, // Row 11 (Table Header)
-      ...tableDataRows, // Rows 12+ (Data Siswa)
+      rowTitle1,
+      rowTitle2,
+      rowTitle3,
+      rowTitle4,
+      rowTitle5,
+      rowTitle6,
+      emptyRow1,
+      rowTitle7,
+      rowTitle8,
+      rowTitle9,
+      emptyRow2,
+      tableHeaders,
+      ...tableDataRows,
       ...(includeSignatures
         ? [
-            emptySigSpacer1, // Spacer 1
-            emptySigSpacer2, // Spacer 2
-            sigRow1, // Row Sig 1: Mengetahui & Tanggal
-            sigRow2, // Row Sig 2: Jabatan
-            sigRow3, // Row Sig 3: Ruang TTD
-            sigRow4, // Row Sig 4: Ruang TTD
-            sigRow5, // Row Sig 5: Ruang TTD
-            sigRow6, // Row Sig 6: Nama (Bold Underline)
-            sigRow7  // Row Sig 7: NIP
+            emptySigSpacer1,
+            emptySigSpacer2,
+            sigRow1,
+            sigRow2,
+            sigRow3,
+            sigRow4,
+            sigRow5,
+            sigRow6,
+            sigRow7
           ]
         : [])
     ];
@@ -1839,8 +1939,8 @@ export default function StudentGradesView({
     // 5. Merge Title Rows & Signature Rows across used columns for perfect symmetry
     const startDataRow = 12;
     const endDataRow = startDataRow + tableDataRows.length - 1;
-    const sigStartRow = endDataRow + 3; // +1 & +2 are spacers
-    const sigRowIndices = includeSignatures ? [0, 1, 2, 3, 4, 5, 6].map(offset => sigStartRow + offset) : [];
+    const sigStartRow = endDataRow + 3;
+    const sigRowIndices = includeSignatures ? [0, 1, 2, 3, 4, 5, 6].map((offset) => sigStartRow + offset) : [];
 
     worksheet['!merges'] = [
       { s: { r: 0, c: 0 }, e: { r: 0, c: numCols - 1 } },
@@ -1851,12 +1951,10 @@ export default function StudentGradesView({
       { s: { r: 5, c: 0 }, e: { r: 5, c: numCols - 1 } },
       { s: { r: 7, c: 0 }, e: { r: 7, c: numCols - 1 } },
       { s: { r: 8, c: 0 }, e: { r: 8, c: numCols - 1 } },
-      // Row 9: Left merged for Tanggal Update Data, Right merged for Kelas
       { s: { r: 9, c: 0 }, e: { r: 9, c: splitCol - 1 } },
       { s: { r: 9, c: splitCol }, e: { r: 9, c: numCols - 1 } }
     ];
 
-    // Add Symmetrical Signature Merges
     const merges = worksheet['!merges'] ?? [];
     if (includeSignatures) {
       sigRowIndices.forEach((r) => {
@@ -1871,7 +1969,7 @@ export default function StudentGradesView({
     }
     worksheet['!merges'] = merges;
 
-    // 6. Column Widths: Kolom tugas-tugas disamakan ukuran 15 dengan wrap text
+    // 6. Column Widths
     worksheet['!cols'] = tableHeaders.map((header) => {
       if (header === 'No') return { wch: 6 };
       if (header === 'Nis') return { wch: 14 };
@@ -1880,48 +1978,43 @@ export default function StudentGradesView({
       if (header === 'Nilai Rapor') return { wch: 15 };
       if (header.startsWith('Ketuntasan')) return { wch: 18 };
       if (header === 'Nama Lengkap Siswa' || header === 'Nama Siswa') return { wch: 28 };
-      // Seluruh kolom Tugas-Tugas berukuran presisi 15
       return { wch: 15 };
     });
 
     // 7. Row Heights
     worksheet['!rows'] = [
-      { hpt: 20 }, // Row 0
-      { hpt: 20 }, // Row 1
-      { hpt: 20 }, // Row 2
-      { hpt: 24 }, // Row 3 (SMA NEGERI 1 CILILIN)
-      { hpt: 16 }, // Row 4
-      { hpt: 18 }, // Row 5 (Kop line dengan double border)
-      { hpt: 10 }, // Row 6 (Pemisah)
-      { hpt: 22 }, // Row 7
-      { hpt: 20 }, // Row 8
-      { hpt: 18 }, // Row 9
-      { hpt: 10 }, // Row 10 (Pemisah)
-      { hpt: 40 }  // Row 11 (Table Header dengan wrapText yang lapang)
+      { hpt: 20 },
+      { hpt: 20 },
+      { hpt: 20 },
+      { hpt: 24 },
+      { hpt: 16 },
+      { hpt: 18 },
+      { hpt: 10 },
+      { hpt: 22 },
+      { hpt: 20 },
+      { hpt: 18 },
+      { hpt: 10 },
+      { hpt: 40 }
     ];
 
-    // Data rows heights
     for (let r = 0; r < tableDataRows.length; r++) {
       worksheet['!rows'].push({ hpt: 20 });
     }
 
-    // Signature spacers and rows heights
     worksheet['!rows'].push(
-      { hpt: 12 }, // emptySigSpacer1
-      { hpt: 12 }, // emptySigSpacer2
-      { hpt: 20 }, // sigRow1
-      { hpt: 20 }, // sigRow2
-      { hpt: 16 }, // sigRow3
-      { hpt: 16 }, // sigRow4
-      { hpt: 16 }, // sigRow5
-      { hpt: 22 }, // sigRow6 (Nama - bold)
-      { hpt: 18 }  // sigRow7 (NIP)
+      { hpt: 12 },
+      { hpt: 12 },
+      { hpt: 20 },
+      { hpt: 20 },
+      { hpt: 16 },
+      { hpt: 16 },
+      { hpt: 16 },
+      { hpt: 22 },
+      { hpt: 18 }
     );
 
     // 8. Styling Cells
-    // Style Kop Surat & Title Rows (0 to 9)
     for (let c = 0; c < numCols; c++) {
-      // Rows 0-2: Font 13, Bold, Centered
       for (let r = 0; r <= 2; r++) {
         const ref = XLSX.utils.encode_cell({ r, c });
         if (worksheet[ref]) {
@@ -1932,7 +2025,6 @@ export default function StudentGradesView({
         }
       }
 
-      // Row 3: SMA NEGERI 1 CILILIN (Font 16, Bold, Centered)
       const ref3 = XLSX.utils.encode_cell({ r: 3, c });
       if (worksheet[ref3]) {
         worksheet[ref3].s = {
@@ -1941,7 +2033,6 @@ export default function StudentGradesView({
         };
       }
 
-      // Row 4: Alamat (Font 9.5, Italic, Centered)
       const ref4 = XLSX.utils.encode_cell({ r: 4, c });
       if (worksheet[ref4]) {
         worksheet[ref4].s = {
@@ -1950,7 +2041,6 @@ export default function StudentGradesView({
         };
       }
 
-      // Row 5: Kontak & Website dengan Double Bottom Border (Garis Resmi Kop Surat)
       const ref5 = XLSX.utils.encode_cell({ r: 5, c });
       if (worksheet[ref5]) {
         worksheet[ref5].s = {
@@ -1960,7 +2050,6 @@ export default function StudentGradesView({
         };
       }
 
-      // Row 7: REKAPITULASI NILAI MATA PELAJARAN (Font 14, Bold, Centered)
       const ref7 = XLSX.utils.encode_cell({ r: 7, c });
       if (worksheet[ref7]) {
         worksheet[ref7].s = {
@@ -1969,7 +2058,6 @@ export default function StudentGradesView({
         };
       }
 
-      // Row 8: TAHUN PELAJARAN (Font 12, Bold, Centered)
       const ref8 = XLSX.utils.encode_cell({ r: 8, c });
       if (worksheet[ref8]) {
         worksheet[ref8].s = {
@@ -1978,7 +2066,6 @@ export default function StudentGradesView({
         };
       }
 
-      // Row 9: Left side: Tanggal Update Data, Right side: Kelas
       if (c < splitCol) {
         const ref9Left = XLSX.utils.encode_cell({ r: 9, c });
         if (!worksheet[ref9Left]) worksheet[ref9Left] = { t: 's', v: '' };
@@ -1996,7 +2083,6 @@ export default function StudentGradesView({
       }
     }
 
-    // Solid default borders for all table columns and rows (No, Nama, Nis, Nilai Kehadiran, Tugas-Tugas, Nilai Rapor)
     const tableBorder = {
       top: { style: 'thin', color: { rgb: '000000' } },
       bottom: { style: 'thin', color: { rgb: '000000' } },
@@ -2004,28 +2090,25 @@ export default function StudentGradesView({
       right: { style: 'thin', color: { rgb: '000000' } }
     };
 
-    // Row 11: Table Header dengan Wrap Text dan border lengkap
     for (let c = 0; c < numCols; c++) {
       const ref = XLSX.utils.encode_cell({ r: 11, c });
       if (!worksheet[ref]) {
         worksheet[ref] = { t: 's', v: tableHeaders[c] || '' };
       }
       const isRaporCol = tableHeaders[c] === 'Nilai Rapor';
-      const isKetuntasanHeader = tableHeaders[c]?.startsWith('Ketuntasan');
       worksheet[ref].s = {
         font: {
           bold: true,
-          color: { rgb: isRaporCol ? '15803D' : isKetuntasanHeader ? '0F172A' : '0F172A' },
+          color: { rgb: isRaporCol ? '15803D' : '0F172A' },
           sz: 11,
           name: 'Calibri'
         },
-        fill: { fgColor: { rgb: isRaporCol ? 'DCFCE7' : isKetuntasanHeader ? 'E2E8F0' : 'E2E8F0' } },
+        fill: { fgColor: { rgb: isRaporCol ? 'DCFCE7' : 'E2E8F0' } },
         alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
         border: tableBorder
       };
     }
 
-    // Rows 12+: Data Rows dengan border lengkap di setiap sel
     for (let r = startDataRow; r <= endDataRow; r++) {
       const studentForRow = studentList[r - startDataRow];
       const rowRaporScore =
@@ -2097,7 +2180,6 @@ export default function StudentGradesView({
       }
     }
 
-    // Symmetrical Signature Cells: Presisi, Rapih, Centered, Tanpa Border Tabel
     sigRowIndices.forEach((r, idx) => {
       const isNameRow = idx === 5;
       const isNipRow = idx === 6;
@@ -2121,13 +2203,11 @@ export default function StudentGradesView({
       }
     });
 
-    // 9. Page Setup: Ukuran Kertas F4 (Folio 215 x 330 mm)
-    // Posisi Potrait, jika kolom tugas banyak (> 3 tugas / > 7 kolom) posisi otomatis jadi Landscape
     const isAutoLandscape = assignmentList.length > 3 || numCols > 7;
 
     worksheet['!pageSetup'] = {
       orientation: isAutoLandscape ? 'landscape' : 'portrait',
-      paperSize: 41, // 41 is Folio / F4 (8.5 x 13 in / 215 x 330 mm)
+      paperSize: 41,
       fitToWidth: 1,
       fitToHeight: 0,
       fitToPage: true
@@ -2146,9 +2226,31 @@ export default function StudentGradesView({
       pageSetUpPr: { fitToPage: true }
     };
 
-    // 10. Create workbook & save
+    return { worksheet, isAutoLandscape };
+  };
+
+  // Handler: Build and export Styled Excel Workbook for a single class
+  const generateAndExportExcel = (
+    targetClass: string,
+    studentList: Student[],
+    assignmentList: StudentAssignment[],
+    options?: {
+      allClassAssignmentsForRapor?: StudentAssignment[];
+      completenessFilter?: 'all' | 'complete' | 'incomplete';
+      includeStatusColumn?: boolean;
+      includeSignatures?: boolean;
+    }
+  ) => {
+    if (studentList.length === 0) {
+      showToast?.('Tidak ada data siswa untuk diekspor.', 'error');
+      return;
+    }
+
+    const completenessFilter = options?.completenessFilter || 'all';
+    const { worksheet, isAutoLandscape } = buildClassExcelWorksheet(targetClass, studentList, assignmentList, options);
+
     const workbook = XLSX.utils.book_new();
-    const cleanSheetName = `Nilai ${targetClass}`.substring(0, 31);
+    const cleanSheetName = `Nilai ${targetClass}`.replace(/[:\\/?*[\]]/g, '-').substring(0, 31);
     XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName);
 
     const dateStr = format(new Date(), 'yyyyMMdd');
@@ -2169,6 +2271,81 @@ export default function StudentGradesView({
         : '';
     showToast?.(
       `Rekap nilai${filterLabelToast} kelas ${targetClass} berhasil diekspor (Format Cetak F4 ${isAutoLandscape ? 'Landscape' : 'Portrait'})!`,
+      'success'
+    );
+  };
+
+  // Handler: Build and export Multi-Sheet Styled Excel Workbook for ALL classes
+  const generateAndExportAllClassesExcel = (options?: {
+    completenessFilter?: 'all' | 'complete' | 'incomplete';
+    includeStatusColumn?: boolean;
+    includeSignatures?: boolean;
+  }) => {
+    const completenessFilter = options?.completenessFilter || 'all';
+    const includeStatusColumn = Boolean(options?.includeStatusColumn);
+    const includeSignatures = options?.includeSignatures !== false;
+
+    const workbook = XLSX.utils.book_new();
+    const usedSheetNames = new Set<string>();
+    let exportedClassCount = 0;
+    let totalExportedStudents = 0;
+
+    allClassesExcelSummary.entries.forEach((entry) => {
+      const filteredStudents =
+        completenessFilter === 'complete'
+          ? entry.students.filter((s) => entry.completenessMap[s.id]?.isComplete)
+          : completenessFilter === 'incomplete'
+          ? entry.students.filter((s) => !entry.completenessMap[s.id]?.isComplete)
+          : entry.students;
+
+      if (filteredStudents.length === 0) return;
+
+      const { worksheet } = buildClassExcelWorksheet(entry.className, filteredStudents, entry.assignments, {
+        allClassAssignmentsForRapor: entry.assignments,
+        completenessFilter,
+        includeStatusColumn,
+        includeSignatures,
+        completenessOverrideMap: entry.completenessMap
+      });
+
+      const rawBase = `Nilai ${entry.className}`.replace(/[:\\/?*[\]]/g, '-').trim() || `Kelas ${exportedClassCount + 1}`;
+      let sheetName = rawBase.substring(0, 31);
+      let suffixNum = 2;
+      while (usedSheetNames.has(sheetName)) {
+        const suffix = ` (${suffixNum})`;
+        sheetName = `${rawBase.substring(0, 31 - suffix.length)}${suffix}`;
+        suffixNum++;
+      }
+      usedSheetNames.add(sheetName);
+      XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
+
+      exportedClassCount++;
+      totalExportedStudents += filteredStudents.length;
+    });
+
+    if (exportedClassCount === 0) {
+      showToast?.('Tidak ada data siswa yang sesuai filter pada semua kelas untuk diekspor.', 'error');
+      return;
+    }
+
+    const dateStr = format(new Date(), 'yyyyMMdd');
+    const filterFileSuffix =
+      completenessFilter === 'complete'
+        ? '_Sudah_Lengkap'
+        : completenessFilter === 'incomplete'
+        ? '_Belum_Lengkap'
+        : '';
+    const filename = `Rekap_Nilai_Semua_Kelas${filterFileSuffix}_${dateStr}.xlsx`;
+    XLSX.writeFile(workbook, filename);
+
+    const filterLabelToast =
+      completenessFilter === 'complete'
+        ? ' (Sudah Lengkap)'
+        : completenessFilter === 'incomplete'
+        ? ' (Belum Lengkap)'
+        : '';
+    showToast?.(
+      `Rekap nilai${filterLabelToast} untuk ${exportedClassCount} kelas (${totalExportedStudents} siswa) berhasil diekspor ke Excel!`,
       'success'
     );
   };
@@ -2374,8 +2551,8 @@ export default function StudentGradesView({
     const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
     const dateStr = `Cililin, ${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
     const sigImageY = sigY + 7;
-    const nameY = sigY + 27;
-    const nipY = sigY + 32;
+    const nameY = sigY + 30.5;
+    const nipY = sigY + 34.5;
 
     doc.setFontSize(9.5);
     doc.setFont('helvetica', 'normal');
@@ -2509,19 +2686,35 @@ export default function StudentGradesView({
   };
 
   // Handler: Open Excel Export Preview Modal before downloading (.xlsx)
-  const handleExportExcelPreview = () => {
+  const handleExportExcelPreview = (scope: 'single' | 'all' = 'single') => {
+    setExcelExportScope(scope);
+    if (scope === 'all') {
+      const firstValidClass =
+        allClassesExcelSummary.entries.find((e) => e.className === selectedClassPreview)?.className ||
+        allClassesExcelSummary.entries[0]?.className ||
+        '';
+      setExcelPreviewAllClassTarget(firstValidClass);
+    }
     setExcelPreviewFilter(completenessFilterPreview);
     setIsExcelPreviewModalOpen(true);
   };
 
   // Handler: Confirm and download Excel from Preview Modal (prompts signature option)
   const runExecuteExcelExport = (includeSignatures: boolean) => {
-    generateAndExportExcel(selectedClassPreview, excelPreviewStudents, activeAssignmentsColumns, {
-      allClassAssignmentsForRapor: classAssignmentsPreview,
-      completenessFilter: excelPreviewFilter,
-      includeStatusColumn: includeStatusColInExcel,
-      includeSignatures
-    });
+    if (excelExportScope === 'all') {
+      generateAndExportAllClassesExcel({
+        completenessFilter: excelPreviewFilter,
+        includeStatusColumn: includeStatusColInExcel,
+        includeSignatures
+      });
+    } else {
+      generateAndExportExcel(selectedClassPreview, excelPreviewStudents, activeAssignmentsColumns, {
+        allClassAssignmentsForRapor: classAssignmentsPreview,
+        completenessFilter: excelPreviewFilter,
+        includeStatusColumn: includeStatusColInExcel,
+        includeSignatures
+      });
+    }
     setIsExcelPreviewModalOpen(false);
   };
 
@@ -2597,24 +2790,41 @@ export default function StudentGradesView({
             transition={{ duration: 0.2 }}
             className="space-y-6"
           >
-            {/* Form Control Box */}
-            <div className="bg-white rounded-3xl p-6 sm:p-8 border-2 border-slate-400 shadow-sm space-y-6">
-              <div className="flex items-center gap-3 pb-4 border-b-2 border-slate-200">
-                <div className="w-10 h-10 rounded-2xl bg-[#8dc63f]/15 text-[#7bc025] flex items-center justify-center font-bold shrink-0">
-                  <BookOpen className="w-5 h-5" />
+            {/* Form Control Box (1 Tombol Buka/Tutup Konfigurasi Tugas & Kelas) */}
+            <div className="bg-white rounded-3xl p-4 sm:p-6 border-2 border-slate-400 shadow-sm space-y-5">
+              <button
+                type="button"
+                onClick={() => setShowTaskConfigPanel((prev) => !prev)}
+                aria-expanded={showTaskConfigPanel}
+                className="w-full px-4 py-3.5 rounded-2xl bg-slate-50 hover:bg-emerald-50/70 border-2 border-slate-200 hover:border-[#8dc63f] transition-all flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div className="flex items-center gap-3 text-left min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-[#8dc63f]/15 text-[#7bc025] flex items-center justify-center font-bold shrink-0">
+                    <BookOpen className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-black text-slate-800 truncate">
+                      Konfigurasi Tugas &amp; Kelas
+                    </h3>
+                    <p className="text-[11px] sm:text-xs text-slate-500 font-medium truncate">
+                      {selectedClassInput ? `Kelas ${selectedClassInput}` : 'Pilih kelas'}
+                      {selectedAssignmentObj ? ` • ${selectedAssignmentObj.title}` : ' • Atur tanggal, kelas, tugas, bobot & KKTP'}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-base sm:text-lg font-black text-slate-800">
-                    Konfigurasi Tugas & Kelas
-                  </h3>
-                  <p className="text-xs text-slate-500 font-medium">
-                    Atur tanggal, pilih kelas, buat tugas baru, atau pilih &amp; kelola tugas yang sudah ada.
-                  </p>
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#5a8c20] shrink-0">
+                  <span className="hidden sm:inline">{showTaskConfigPanel ? 'Tutup' : 'Buka'}</span>
+                  <ChevronDown
+                    className={`w-5 h-5 text-slate-500 transition-transform duration-200 ${
+                      showTaskConfigPanel ? 'rotate-180 text-[#5a8c20]' : ''
+                    }`}
+                  />
                 </div>
-              </div>
+              </button>
 
               {/* Form Section */}
-              <div className="space-y-5">
+              {showTaskConfigPanel && (
+                <div className="space-y-5 pt-2 border-t-2 border-slate-100">
                 {/* Row 1: Tanggal & Pilih Kelas */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                   {/* 1. Tanggal (Date) */}
@@ -2696,12 +2906,14 @@ export default function StudentGradesView({
                     <FileText className="w-3.5 h-3.5 text-[#8dc63f]" />
                     Pilih Tugas Dibuat
                   </label>
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-stretch">
                     <select
                       value={selectedAssignmentId}
                       onChange={(e) => setSelectedAssignmentId(e.target.value)}
                       disabled={currentClassAssignmentsInput.length === 0}
-                      className="flex-1 h-12 px-4 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                      className={`${
+                        selectedAssignmentId ? 'sm:col-span-2' : 'sm:col-span-3'
+                      } w-full h-12 min-h-[48px] px-4 py-3 bg-slate-50 border-2 border-slate-200 rounded-2xl font-bold text-slate-800 text-xs sm:text-sm focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] transition-all outline-none disabled:bg-slate-100 disabled:text-slate-400`}
                     >
                       {currentClassAssignmentsInput.length === 0 ? (
                         <option value="">-- Belum ada tugas dibuat untuk kelas {selectedClassInput} --</option>
@@ -2715,11 +2927,11 @@ export default function StudentGradesView({
                     </select>
 
                     {selectedAssignmentId && (
-                      <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-[290px]">
+                      <div className="sm:col-span-1 grid grid-cols-2 gap-2.5">
                         <button
                           type="button"
                           onClick={handleOpenEditModal}
-                          className="w-full h-12 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
+                          className="w-full h-12 px-3 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
                           title="Edit Judul & Tanggal Tugas"
                         >
                           <Edit3 className="w-4 h-4 text-white shrink-0" />
@@ -2729,7 +2941,7 @@ export default function StudentGradesView({
                         <button
                           type="button"
                           onClick={() => handleOpenDeleteConfirm(selectedAssignmentId)}
-                          className="w-full h-12 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
+                          className="w-full h-12 px-3 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-2xl transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 shadow-md hover:shadow-lg"
                           title="Hapus Tugas Ini"
                         >
                           <Trash2 className="w-4 h-4 text-white shrink-0" />
@@ -2740,137 +2952,172 @@ export default function StudentGradesView({
                   </div>
                 </div>
 
-                {/* Row 4: Konfigurasi Bobot Penilaian */}
-                <div className="space-y-3 pt-3 border-t border-slate-100">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-black text-slate-700 flex items-center gap-1.5 uppercase tracking-wider">
-                      <Sliders className="w-3.5 h-3.5 text-[#8dc63f]" />
-                      Konfigurasi Bobot Penilaian Rapor (%)
-                    </label>
-                    <button
-                      type="button"
-                      disabled={isSavingWeight}
-                      onClick={handleSaveWeights}
-                      className="px-3.5 py-1.5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white text-[11px] font-black rounded-lg transition-all shadow-sm flex items-center gap-1.5 cursor-pointer active:scale-95"
-                    >
-                      {isSavingWeight ? (
-                        <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                      ) : (
-                        <Save className="w-3 h-3" />
-                      )}
-                      <span>{isSavingWeight ? 'Menyimpan...' : 'Simpan Bobot'}</span>
-                    </button>
-                  </div>
+                {/* Row 4: 1 Tombol Atur Bobot & KKTP (Collapsible) */}
+                <div className="pt-3 border-t border-slate-100 space-y-4">
+                  <button
+                    type="button"
+                    onClick={() => setShowWeightKktpPanel((prev) => !prev)}
+                    aria-expanded={showWeightKktpPanel}
+                    className="w-full h-12 px-5 rounded-2xl bg-slate-50 hover:bg-emerald-50/70 text-slate-800 border-2 border-slate-200 hover:border-[#8dc63f] font-extrabold text-xs sm:text-sm transition-all flex items-center justify-center gap-2.5 cursor-pointer shadow-xs"
+                  >
+                    <Sliders className="w-4 h-4 text-[#7bc025] shrink-0" />
+                    <span>
+                      {showWeightKktpPanel ? 'Tutup Atur Bobot & KKTP' : 'Atur Bobot & KKTP'}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-500 transition-transform duration-200 ${
+                        showWeightKktpPanel ? 'rotate-180 text-[#5a8c20]' : ''
+                      }`}
+                    />
+                  </button>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-500 uppercase">Kehadiran (%)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        disabled={isSavingWeight}
-                        value={weightAttendance}
-                        onChange={(e) => setWeightAttendance(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-500 uppercase">Tugas & UH (%)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        disabled={isSavingWeight}
-                        value={weightAssignments}
-                        onChange={(e) => setWeightAssignments(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-500 uppercase">PTS (%)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        disabled={isSavingWeight}
-                        value={weightPTS}
-                        onChange={(e) => setWeightPTS(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-500 uppercase">ASAS (%)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        disabled={isSavingWeight}
-                        value={weightASAS}
-                        onChange={(e) => setWeightASAS(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full p-2.5 bg-slate-50 border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
-                      />
-                    </div>
-                  </div>
-                  <div className={`text-[10px] font-bold text-center py-1 rounded-lg ${Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) === 100 ? 'text-emerald-700 bg-emerald-50' : 'text-rose-600 bg-rose-50'}`}>
-                    Total Bobot: {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0)}% {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) !== 100 && '(Idealnya 100%)'}
-                  </div>
-
-                  {/* KKTP / KKM Configuration */}
-                  <div className="mt-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                    <div className="space-y-1.5 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <label className="text-[11px] font-black text-slate-700 uppercase tracking-wider">
-                          Nilai KKTP / KKM (0–100)
+                  {showWeightKktpPanel && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/70 border-2 border-slate-200/80 space-y-5">
+                      {/* Konfigurasi Bobot Penilaian */}
+                      <div className="space-y-3">
+                        <label className="text-xs font-black text-slate-700 flex items-center gap-1.5 uppercase tracking-wider">
+                          <Sliders className="w-3.5 h-3.5 text-[#8dc63f]" />
+                          Konfigurasi Bobot Penilaian Rapor (%)
                         </label>
-                        {isKktpLocked && (
-                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-extrabold rounded-md border border-emerald-200">
-                            Tersimpan ({effectiveKktp})
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500 font-medium">
-                        Jika Nilai Rapor &ge; <b>{effectiveKktp}</b> maka <span className="text-emerald-700 font-bold">Tuntas</span>, jika di bawah <b>{effectiveKktp}</b> maka <span className="text-rose-600 font-bold">Belum Tuntas</span>.
-                      </p>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        placeholder="Contoh: 75"
-                        disabled={isSavingKktp || isKktpLocked}
-                        value={kktpValue}
-                        onChange={(e) => setKktpValue(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full sm:w-44 p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-                      />
-                    </div>
 
-                    <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-[290px]">
-                      <button
-                        type="button"
-                        disabled={isSavingKktp || isKktpLocked}
-                        onClick={handleSaveKktp}
-                        className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
-                      >
-                        {isSavingKktp ? (
-                          <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                        ) : (
-                          <Save className="w-3.5 h-3.5 shrink-0" />
-                        )}
-                        <span>{isSavingKktp ? 'Menyimpan...' : 'Simpan KKTP/KKM'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isSavingKktp || !isKktpLocked}
-                        onClick={handleEditKktp}
-                        className="w-full h-11 px-4 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                        <span>Edit</span>
-                      </button>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-bold text-slate-500 uppercase">Kehadiran (%)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              disabled={isSavingWeight}
+                              value={weightAttendance}
+                              onChange={(e) => setWeightAttendance(e.target.value === '' ? '' : Number(e.target.value))}
+                              className="w-full p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-bold text-slate-500 uppercase">Tugas &amp; UH (%)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              disabled={isSavingWeight}
+                              value={weightAssignments}
+                              onChange={(e) => setWeightAssignments(e.target.value === '' ? '' : Number(e.target.value))}
+                              className="w-full p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-bold text-slate-500 uppercase">PTS (%)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              disabled={isSavingWeight}
+                              value={weightPTS}
+                              onChange={(e) => setWeightPTS(e.target.value === '' ? '' : Number(e.target.value))}
+                              className="w-full p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-bold text-slate-500 uppercase">ASAS (%)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              disabled={isSavingWeight}
+                              value={weightASAS}
+                              onChange={(e) => setWeightASAS(e.target.value === '' ? '' : Number(e.target.value))}
+                              className="w-full p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100/50 disabled:text-slate-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Total Bobot & Tombol Simpan Bobot sejajar presisi di bawahnya */}
+                        <div className="space-y-2.5 pt-1">
+                          <div
+                            className={`w-full text-xs font-extrabold text-center py-2.5 px-4 rounded-xl border ${
+                              Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) === 100
+                                ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                : 'text-rose-600 bg-rose-50 border-rose-200'
+                            }`}
+                          >
+                            Total Bobot: {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0)}%{' '}
+                            {Number(weightAttendance || 0) + Number(weightAssignments || 0) + Number(weightPTS || 0) + Number(weightASAS || 0) !== 100 && '(Idealnya 100%)'}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isSavingWeight}
+                            onClick={handleSaveWeights}
+                            className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 text-white text-xs sm:text-sm font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
+                          >
+                            {isSavingWeight ? (
+                              <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                            ) : (
+                              <Save className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>{isSavingWeight ? 'Menyimpan...' : 'Simpan Bobot'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* KKTP / KKM Configuration */}
+                      <div className="pt-4 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                        <div className="space-y-1.5 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                              Nilai KKTP / KKM (0–100)
+                            </label>
+                            {isKktpLocked && (
+                              <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-extrabold rounded-md border border-emerald-200">
+                                Tersimpan ({effectiveKktp})
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 font-medium">
+                            Jika Nilai Rapor &ge; <b>{effectiveKktp}</b> maka <span className="text-emerald-700 font-bold">Tuntas</span>, jika di bawah <b>{effectiveKktp}</b> maka <span className="text-rose-600 font-bold">Belum Tuntas</span>.
+                          </p>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            placeholder="Contoh: 75"
+                            disabled={isSavingKktp || isKktpLocked}
+                            value={kktpValue}
+                            onChange={(e) => setKktpValue(e.target.value === '' ? '' : Number(e.target.value))}
+                            className="w-full sm:w-44 p-2.5 bg-white border-2 border-slate-200 rounded-xl font-black text-slate-800 text-xs focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none transition-all disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-[290px]">
+                          <button
+                            type="button"
+                            disabled={isSavingKktp || isKktpLocked}
+                            onClick={handleSaveKktp}
+                            className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
+                          >
+                            {isSavingKktp ? (
+                              <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                            ) : (
+                              <Save className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{isSavingKktp ? 'Menyimpan...' : 'Simpan KKTP/KKM'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingKktp || !isKktpLocked}
+                            onClick={handleEditKktp}
+                            className="w-full h-11 px-4 bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                            <span>Edit</span>
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
               </div>
+              )}
             </div>
 
             {/* Table Input Nilai Box */}
@@ -3131,7 +3378,7 @@ export default function StudentGradesView({
                   {/* Export Excel Button (opens Preview Modal first) */}
                   <button
                     type="button"
-                    onClick={handleExportExcelPreview}
+                    onClick={() => handleExportExcelPreview('single')}
                     className="w-full h-11 px-4 bg-[#8dc63f] hover:bg-[#7bc025] text-white font-black text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-md shadow-[#8dc63f]/30 active:scale-95"
                     title="Lihat Preview Nilai Sudah Lengkap / Belum Lengkap sebelum Ekspor Excel (.xlsx)"
                   >
@@ -3220,58 +3467,47 @@ export default function StudentGradesView({
                 </div>
               </div>
 
-              {/* Status Kelengkapan Nilai Filter Buttons (Symmetrical Grid) */}
-              {studentsInPreviewClass.length > 0 && (
-                <div className="pt-3 border-t border-slate-100 space-y-2.5">
-                  <span className="text-xs font-extrabold text-slate-700 flex items-center gap-1.5">
-                    <Filter className="w-3.5 h-3.5 text-[#8dc63f] shrink-0" />
-                    Filter Kelengkapan Nilai:
-                  </span>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 w-full">
-                    <button
-                      type="button"
-                      onClick={() => setCompletenessFilterPreview('all')}
-                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center whitespace-nowrap ${
-                        completenessFilterPreview === 'all'
-                          ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                      }`}
+              {/* Filter Kelengkapan Nilai (1 Dropdown), Preview Ekspor Excel & Ekspor Semua Kelas */}
+              {(studentsInPreviewClass.length > 0 || allClassesExcelSummary.classCount > 0) && (
+                <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-extrabold text-slate-700 flex items-center gap-1.5">
+                      <Filter className="w-3.5 h-3.5 text-[#8dc63f] shrink-0" />
+                      <span>Filter Kelengkapan Nilai</span>
+                    </label>
+                    <select
+                      value={completenessFilterPreview}
+                      onChange={(e) =>
+                        setCompletenessFilterPreview(e.target.value as 'all' | 'complete' | 'incomplete')
+                      }
+                      className="w-full h-11 px-3.5 bg-slate-50 border-2 border-slate-200 rounded-xl text-xs sm:text-sm font-extrabold text-slate-800 focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none cursor-pointer"
                     >
-                      Semua ({studentsInPreviewClass.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCompletenessFilterPreview('complete')}
-                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                        completenessFilterPreview === 'complete'
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                      }`}
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCompletenessFilterPreview('incomplete')}
-                      className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                        completenessFilterPreview === 'incomplete'
-                          ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                          : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                      }`}
-                    >
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportExcelPreview}
-                      className="w-full h-10 px-4 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5 shrink-0" />
-                      <span>Preview Ekspor Excel</span>
-                    </button>
+                      <option value="all">Semua ({studentsInPreviewClass.length} Siswa)</option>
+                      <option value="complete">Sudah Lengkap ({completeStudentsPreview.length} Siswa)</option>
+                      <option value="incomplete">Belum Lengkap ({incompleteStudentsPreview.length} Siswa)</option>
+                    </select>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcelPreview('single')}
+                    disabled={studentsInPreviewClass.length === 0}
+                    className="w-full h-11 px-4 bg-emerald-50 hover:bg-emerald-100 disabled:bg-slate-100 disabled:text-slate-400 text-emerald-800 border-2 border-emerald-200 disabled:border-slate-200 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all cursor-pointer"
+                  >
+                    <Eye className="w-4 h-4 shrink-0" />
+                    <span>Preview Ekspor Excel</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcelPreview('all')}
+                    disabled={allClassesExcelSummary.classCount === 0}
+                    className="w-full h-11 px-4 bg-[#8dc63f]/15 hover:bg-[#8dc63f]/25 disabled:bg-slate-100 disabled:text-slate-400 text-[#4c7a19] border-2 border-[#8dc63f]/50 disabled:border-slate-200 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all cursor-pointer"
+                    title="Ekspor rekap nilai seluruh kelas ke dalam 1 file Excel (masing-masing kelas 1 sheet)"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                    <span>Ekspor Semua Kelas ({allClassesExcelSummary.classCount})</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -3459,14 +3695,33 @@ export default function StudentGradesView({
                     </table>
                   </div>
 
-                  {/* Symmetrical Signatures Preview & Settings */}
-                  <div className="mt-8 pt-6 border-t border-slate-200 space-y-6">
-                    {/* Header bar of signature section */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-[#8dc63f]/20 text-[#7bc025] flex items-center justify-center font-bold">
-                          <UserCheck className="w-4 h-4" />
-                        </div>
+                  {/* 1 Tombol Format Tanda Tangan (Collapsible) */}
+                  <div className="mt-6 pt-5 border-t border-slate-200 space-y-5">
+                    <button
+                      type="button"
+                      onClick={() => setShowSignatureFormatPanel((prev) => !prev)}
+                      aria-expanded={showSignatureFormatPanel}
+                      className="w-full h-12 px-5 rounded-2xl bg-slate-50 hover:bg-emerald-50/70 text-slate-800 border-2 border-slate-200 hover:border-[#8dc63f] font-extrabold text-xs sm:text-sm transition-all flex items-center justify-center gap-2.5 cursor-pointer shadow-xs"
+                    >
+                      <UserCheck className="w-4 h-4 text-[#7bc025] shrink-0" />
+                      <span>
+                        {showSignatureFormatPanel ? 'Tutup Format Tanda Tangan' : 'Format Tanda Tangan'}
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 text-slate-500 transition-transform duration-200 ${
+                          showSignatureFormatPanel ? 'rotate-180 text-[#5a8c20]' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {showSignatureFormatPanel && (
+                      <div className="space-y-6">
+                        {/* Header bar of signature section */}
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 rounded-xl bg-[#8dc63f]/20 text-[#7bc025] flex items-center justify-center font-bold">
+                              <UserCheck className="w-4 h-4" />
+                            </div>
                         <div>
                           <h4 className="text-xs font-black text-slate-800 uppercase tracking-wider">
                             Format Tanda Tangan Dokumen (Presisi &amp; Simetris)
@@ -3581,25 +3836,25 @@ export default function StudentGradesView({
                           }`}>
                             {/* Kiri */}
                             {leftSig.enabled ? (
-                              <div className={leftSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[160px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[160px]'}>
+                              <div className={leftSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[160px] pl-12 sm:pl-16' : 'flex flex-col items-center justify-between min-h-[160px]'}>
                                 <div className={leftSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
-                                  {leftSignerRole === 'kepala_sekolah' && stampImgUrl && (
-                                    <img
-                                      src={stampImgUrl}
-                                      alt="Stempel Sekolah"
-                                      className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                                    />
-                                  )}
                                   <div className="relative z-10">
                                     <p className="text-slate-600 font-medium">Mengetahui,</p>
                                     <p className="font-extrabold text-slate-800">{leftSig.title}</p>
                                   </div>
-                                  <div className={`h-20 w-[210px] relative flex items-end my-2 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                  <div className={`h-[84px] w-[210px] relative flex items-center mt-2 mb-1 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                    {leftSignerRole === 'kepala_sekolah' && stampImgUrl && (
+                                      <img
+                                        src={stampImgUrl}
+                                        alt="Stempel Sekolah"
+                                        className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                      />
+                                    )}
                                     {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) ? (
                                       <img
                                         src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                         alt="Tanda Tangan Kepala Sekolah"
-                                        className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                                        className="max-h-[76px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                       />
                                     ) : (
                                       leftSignerRole === 'kepala_sekolah' ? (
@@ -3611,12 +3866,12 @@ export default function StudentGradesView({
                                       )
                                     )}
                                   </div>
-                                  <div className="relative z-10">
+                                  <div className="leading-tight relative z-10">
                                     <p className="font-black text-slate-900 underline text-sm tracking-wide">{leftSig.name}</p>
                                     {leftSig.nip ? (
-                                      <p className="text-slate-600 font-semibold text-[11px]">{leftSig.nip}</p>
+                                      <p className="text-slate-600 font-semibold text-[11px] mt-[2px]">{leftSig.nip}</p>
                                     ) : (
-                                      <p className="text-slate-400 text-[11px]">-</p>
+                                      <p className="text-slate-400 text-[11px] mt-[2px]">-</p>
                                     )}
                                   </div>
                                 </div>
@@ -3627,25 +3882,25 @@ export default function StudentGradesView({
 
                             {/* Tengah (jika 3 TTD) */}
                             {is3Sig && (
-                              <div className={midSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[160px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[160px]'}>
+                              <div className={midSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[160px] pl-12 sm:pl-16' : 'flex flex-col items-center justify-between min-h-[160px]'}>
                                 <div className={midSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
-                                  {midSignerRole === 'kepala_sekolah' && stampImgUrl && (
-                                    <img
-                                      src={stampImgUrl}
-                                      alt="Stempel Sekolah"
-                                      className="w-[124px] h-[124px] object-contain absolute -left-[92px] -top-1 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                                    />
-                                  )}
                                   <div className="relative z-10">
                                     <p className="text-slate-600 font-medium">Mengetahui,</p>
                                     <p className="font-extrabold text-slate-800">{midSig.title}</p>
                                   </div>
-                                  <div className={`h-20 w-[210px] relative flex items-end my-2 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                  <div className={`h-[84px] w-[210px] relative flex items-center mt-2 mb-1 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                                    {midSignerRole === 'kepala_sekolah' && stampImgUrl && (
+                                      <img
+                                        src={stampImgUrl}
+                                        alt="Stempel Sekolah"
+                                        className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                      />
+                                    )}
                                     {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) ? (
                                       <img
                                         src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                         alt="Tanda Tangan Kepala Sekolah"
-                                        className="max-h-[78px] max-w-[205px] w-auto object-contain absolute -left-[38px] -bottom-1 z-10 pointer-events-none"
+                                        className="max-h-[76px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                       />
                                     ) : (
                                       midSignerRole === 'kepala_sekolah' ? (
@@ -3657,12 +3912,12 @@ export default function StudentGradesView({
                                       )
                                     )}
                                   </div>
-                                  <div className="relative z-10">
+                                  <div className="leading-tight relative z-10">
                                     <p className="font-black text-slate-900 underline text-sm tracking-wide">{midSig.name}</p>
                                     {midSig.nip ? (
-                                      <p className="text-slate-600 font-semibold text-[11px]">{midSig.nip}</p>
+                                      <p className="text-slate-600 font-semibold text-[11px] mt-[2px]">{midSig.nip}</p>
                                     ) : (
-                                      <p className="text-slate-400 text-[11px]">-</p>
+                                      <p className="text-slate-400 text-[11px] mt-[2px]">-</p>
                                     )}
                                   </div>
                                 </div>
@@ -3675,23 +3930,23 @@ export default function StudentGradesView({
                                 <p className="text-slate-600 font-medium">Cililin, {dateNowStr}</p>
                                 <p className="font-extrabold text-slate-800">{teacherTitle}</p>
                               </div>
-                              <div className="h-20 relative flex items-center justify-center my-2">
+                              <div className="h-[84px] relative flex items-center justify-center mt-2 mb-1">
                                 {pegawaiSigUrl ? (
                                   <img
                                     src={pegawaiSigUrl}
                                     alt="Tanda Tangan Pegawai"
-                                    className="max-h-24 max-w-[150px] object-contain relative z-10"
+                                    className="max-h-[76px] max-w-[150px] object-contain relative z-10"
                                   />
                                 ) : (
                                   <span className="text-slate-300 italic text-[11px]">(Ruang Tanda Tangan)</span>
                                 )}
                               </div>
-                              <div>
+                              <div className="leading-tight">
                                 <p className="font-black text-slate-900 underline text-sm tracking-wide">{teacherName}</p>
                                 {teacherNIP ? (
-                                  <p className="text-slate-600 font-semibold text-[11px]">{teacherNIP}</p>
+                                  <p className="text-slate-600 font-semibold text-[11px] mt-[2px]">{teacherNIP}</p>
                                 ) : (
-                                  <p className="text-slate-400 text-[11px]">-</p>
+                                  <p className="text-slate-400 text-[11px] mt-[2px]">-</p>
                                 )}
                               </div>
                             </div>
@@ -3748,6 +4003,8 @@ export default function StudentGradesView({
                         </div>
                       );
                     })()}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -4129,100 +4386,142 @@ export default function StudentGradesView({
           </div>
         )}
 
-        {/* Excel Export Preview Modal (Sudah Lengkap & Belum Lengkap Preview before export) */}
-        {isExcelPreviewModalOpen && (
-          <div className="fixed inset-0 z-[220] flex items-center justify-center p-2 sm:p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setIsExcelPreviewModalOpen(false)}
-              className="absolute inset-0 bg-slate-900/65 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ scale: 0.96, opacity: 0, y: 10 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.96, opacity: 0, y: 10 }}
-              className="relative bg-white rounded-3xl p-4 sm:p-6 max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl border-2 border-slate-400 z-10 space-y-4"
-            >
+        {/* Excel Export Preview Modal (rendered via Portal to escape parent transforms/scroll) */}
+      </AnimatePresence>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {isExcelPreviewModalOpen && (
+              <div className="fixed inset-0 z-[990] flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setIsExcelPreviewModalOpen(false)}
+                  className="absolute inset-0 bg-slate-900/65 backdrop-blur-sm"
+                />
+                <motion.div
+                  initial={{ scale: 0.96, opacity: 0, y: 10 }}
+                  animate={{ scale: 1, opacity: 1, y: 0 }}
+                  exit={{ scale: 0.96, opacity: 0, y: 10 }}
+                  className="relative bg-white rounded-2xl sm:rounded-3xl p-3 sm:p-5 max-w-5xl w-full max-h-[calc(100dvh-20px)] sm:max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl border-2 border-slate-400 z-10 gap-2.5 sm:gap-3"
+                >
               {/* Modal Header */}
-              <div className="flex items-center justify-between pb-3 border-b border-slate-200 shrink-0">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-[#8dc63f]/20 text-[#5a8c20] flex items-center justify-center font-bold shrink-0">
-                    <FileSpreadsheet className="w-5 h-5" />
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200 shrink-0">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-[#8dc63f]/20 text-[#5a8c20] flex items-center justify-center font-bold shrink-0">
+                    <FileSpreadsheet className="w-4 h-4 sm:w-5 sm:h-5" />
                   </div>
-                  <div>
-                    <h3 className="text-base sm:text-lg font-black text-slate-800">
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-lg font-black text-slate-800 truncate">
                       Preview Ekspor Excel — Rekapitulasi Nilai
                     </h3>
-                    <p className="text-xs text-slate-500 font-medium">
+                    <p className="text-[11px] sm:text-xs text-slate-500 font-medium line-clamp-1 sm:line-clamp-none">
                       Periksa daftar nilai <span className="font-bold text-emerald-700">Sudah Lengkap</span> dan{' '}
-                      <span className="font-bold text-amber-700">Belum Lengkap</span> sebelum mencetak / mengunduh ke Excel (.xlsx).
+                      <span className="font-bold text-amber-700">Belum Lengkap</span> sebelum mengunduh ke Excel (.xlsx).
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setIsExcelPreviewModalOpen(false)}
-                  className="p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors cursor-pointer"
+                  className="p-1.5 sm:p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
-              {/* Filter Tabs & Quick Controls */}
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200 shrink-0">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full lg:w-auto lg:min-w-[490px]">
-                  <button
-                    type="button"
-                    onClick={() => setExcelPreviewFilter('all')}
-                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center whitespace-nowrap ${
-                      excelPreviewFilter === 'all'
-                        ? 'bg-slate-800 text-white border-slate-800 shadow-xs'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    Semua Siswa ({studentsInPreviewClass.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExcelPreviewFilter('complete')}
-                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                      excelPreviewFilter === 'complete'
-                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                        : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
-                    }`}
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>Sudah Lengkap ({completeStudentsPreview.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExcelPreviewFilter('incomplete')}
-                    className={`w-full h-10 px-3.5 rounded-xl text-xs font-black transition-all cursor-pointer border inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                      excelPreviewFilter === 'incomplete'
-                        ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                        : 'bg-white text-amber-800 border-amber-200 hover:bg-amber-50'
-                    }`}
-                  >
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>Belum Lengkap ({incompleteStudentsPreview.length})</span>
-                  </button>
+              {/* Scope, Filter Dropdown & Quick Controls */}
+              <div className="flex flex-col gap-2 bg-slate-50 p-2.5 sm:p-3 rounded-xl sm:rounded-2xl border border-slate-200 shrink-0">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                  {/* Cakupan Kelas */}
+                  <div className="flex items-center gap-2 w-full">
+                    <Building2 className="w-4 h-4 text-[#8dc63f] shrink-0" />
+                    <select
+                      value={excelExportScope}
+                      onChange={(e) => {
+                        const nextScope = e.target.value as 'single' | 'all';
+                        setExcelExportScope(nextScope);
+                        if (nextScope === 'all' && !excelPreviewAllClassTarget) {
+                          setExcelPreviewAllClassTarget(
+                            allClassesExcelSummary.entries[0]?.className || ''
+                          );
+                        }
+                      }}
+                      className="w-full h-9 sm:h-10 px-2.5 sm:px-3 bg-white border-2 border-slate-200 rounded-xl text-xs font-extrabold text-slate-800 focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none cursor-pointer"
+                    >
+                      <option value="single">Kelas {selectedClassPreview || '-'} Saja</option>
+                      <option value="all">
+                        Semua Kelas ({allClassesExcelSummary.classCount} Kelas • {allClassesExcelSummary.totalStudents} Siswa)
+                      </option>
+                    </select>
+                  </div>
+
+                  {/* Filter Kelengkapan Nilai */}
+                  <div className="flex items-center gap-2 w-full">
+                    <Filter className="w-4 h-4 text-[#8dc63f] shrink-0" />
+                    <select
+                      value={excelPreviewFilter}
+                      onChange={(e) =>
+                        setExcelPreviewFilter(e.target.value as 'all' | 'complete' | 'incomplete')
+                      }
+                      className="w-full h-9 sm:h-10 px-2.5 sm:px-3 bg-white border-2 border-slate-200 rounded-xl text-xs font-extrabold text-slate-800 focus:ring-2 focus:ring-[#8dc63f]/20 focus:border-[#8dc63f] outline-none cursor-pointer"
+                    >
+                      {excelExportScope === 'single' ? (
+                        <>
+                          <option value="all">Semua Siswa ({studentsInPreviewClass.length})</option>
+                          <option value="complete">Sudah Lengkap ({completeStudentsPreview.length})</option>
+                          <option value="incomplete">Belum Lengkap ({incompleteStudentsPreview.length})</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="all">Semua Siswa ({allClassesExcelSummary.totalStudents})</option>
+                          <option value="complete">Sudah Lengkap ({allClassesExcelSummary.totalComplete})</option>
+                          <option value="incomplete">Belum Lengkap ({allClassesExcelSummary.totalIncomplete})</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+
+                  <label className="h-9 sm:h-10 inline-flex items-center justify-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none bg-white px-2.5 sm:px-3 rounded-xl border border-slate-200 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={includeStatusColInExcel}
+                      onChange={(e) => setIncludeStatusColInExcel(e.target.checked)}
+                      className="w-4 h-4 accent-[#8dc63f] rounded cursor-pointer shrink-0"
+                    />
+                    <span className="truncate">Kolom &quot;Status Kelengkapan&quot;</span>
+                  </label>
                 </div>
 
-                <label className="h-10 inline-flex items-center justify-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none bg-white px-3.5 rounded-xl border border-slate-200 whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={includeStatusColInExcel}
-                    onChange={(e) => setIncludeStatusColInExcel(e.target.checked)}
-                    className="w-4 h-4 accent-[#8dc63f] rounded cursor-pointer shrink-0"
-                  />
-                  <span>Sertakan kolom &quot;Status Kelengkapan&quot; di Excel</span>
-                </label>
+                {excelExportScope === 'all' && allClassesExcelSummary.entries.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                    <span className="text-[11px] font-bold text-emerald-800">
+                      Format Multi-Sheet: 1 file Excel berisi {allClassesExcelSummary.classCount} sheet (1 sheet per kelas).
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[11px] font-extrabold text-slate-600 whitespace-nowrap">
+                        Pratinjau Sheet:
+                      </span>
+                      <select
+                        value={modalTargetClass}
+                        onChange={(e) => setExcelPreviewAllClassTarget(e.target.value)}
+                        className="h-8 sm:h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs font-extrabold text-slate-800 outline-none focus:border-[#8dc63f] cursor-pointer"
+                      >
+                        {allClassesExcelSummary.entries.map((entry) => (
+                          <option key={entry.className} value={entry.className}>
+                            Sheet: Nilai {entry.className} ({entry.students.length} Siswa)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* WYSIWYG Excel Sheet Preview */}
-              <div className="flex-1 overflow-auto bg-slate-100 p-3 sm:p-5 rounded-2xl border border-slate-300 scrollbar-thin">
+              <div className="flex-1 min-h-0 overflow-auto overscroll-contain bg-slate-100 p-2.5 sm:p-4 rounded-xl sm:rounded-2xl border border-slate-300 scrollbar-thin">
                 {(() => {
                   const rawMapel = (selectedMapelForSign || effectiveProfile.mataPelajaran || '').trim();
                   const mapel = rawMapel ? rawMapel.toUpperCase() : '';
@@ -4240,7 +4539,7 @@ export default function StudentGradesView({
                   const { teacherTitle, teacherName, teacherNIP } = getTeacherSignerInfo(mapel);
 
                   return (
-                    <div className="bg-white border border-slate-400 shadow-md p-5 sm:p-7 min-w-[720px] mx-auto space-y-4 text-slate-900">
+                    <div className="bg-white border border-slate-400 shadow-md p-4 sm:p-6 min-w-[720px] mx-auto space-y-4 text-slate-900">
                       {/* Official Kop Surat */}
                       <div className="text-center pb-2 border-b-4 border-double border-slate-900 space-y-0.5">
                         <p className="text-xs font-bold tracking-wide">PEMERINTAH PROVINSI JAWA BARAT</p>
@@ -4269,12 +4568,12 @@ export default function StudentGradesView({
                       <div className="flex items-center justify-between text-xs font-bold text-slate-700 pt-1">
                         <span>Tanggal Update Data : {tanggalUpdateStr}</span>
                         <span>
-                          Kelas : {selectedClassPreview || '-'} ({excelPreviewStudents.length} Siswa)
+                          Kelas : {modalTargetClass || '-'} ({modalPreviewStudents.length} Siswa)
                         </span>
                       </div>
 
                       {/* Sheet Table Preview */}
-                      {excelPreviewStudents.length === 0 ? (
+                      {modalPreviewStudents.length === 0 ? (
                         <div className="py-12 text-center border border-dashed border-slate-300 rounded-xl bg-slate-50 space-y-2">
                           <p className="text-sm font-extrabold text-slate-700">
                             {excelPreviewFilter === 'incomplete'
@@ -4284,7 +4583,7 @@ export default function StudentGradesView({
                               : 'Tidak ada data siswa untuk ditampilkan.'}
                           </p>
                           <p className="text-xs text-slate-500">
-                            Pilih tab filter lain di atas untuk melihat data siswa yang tersedia.
+                            Pilih filter lain di atas untuk melihat data siswa yang tersedia.
                           </p>
                         </div>
                       ) : (
@@ -4298,7 +4597,7 @@ export default function StudentGradesView({
                                 </th>
                                 <th className="border border-slate-900 px-2 py-2 w-24">Nis</th>
                                 <th className="border border-slate-900 px-2 py-2 w-24">Nilai Kehadiran</th>
-                                {activeAssignmentsColumns.map((assign) => (
+                                {modalAssignmentsColumns.map((assign) => (
                                   <th key={assign.id} className="border border-slate-900 px-2 py-2 min-w-[85px]">
                                     {assign.title}
                                   </th>
@@ -4308,7 +4607,7 @@ export default function StudentGradesView({
                                     Status Kelengkapan
                                   </th>
                                 )}
-                                {activeAssignmentsColumns.length > 0 && (
+                                {modalAssignmentsColumns.length > 0 && (
                                   <>
                                     <th className="border border-slate-900 px-2 py-2 w-24 bg-[#DCFCE7] text-[#15803D]">
                                       Nilai Rapor
@@ -4321,11 +4620,11 @@ export default function StudentGradesView({
                               </tr>
                             </thead>
                             <tbody>
-                              {excelPreviewStudents.map((student, idx) => {
-                                const comp = studentCompletenessMap[student.id];
+                              {modalPreviewStudents.map((student, idx) => {
+                                const comp = modalCompletenessMap[student.id];
                                 const raporScore =
-                                  activeAssignmentsColumns.length > 0
-                                    ? calculateRaporScore(student.id, selectedClassPreview, classAssignmentsPreview)
+                                  modalAssignmentsColumns.length > 0
+                                    ? calculateRaporScore(student.id, modalTargetClass, modalClassAssignments)
                                     : 0;
                                 const isTuntas = raporScore >= effectiveKktp;
                                 return (
@@ -4340,10 +4639,10 @@ export default function StudentGradesView({
                                       {student.nisn || '-'}
                                     </td>
                                     <td className="border border-slate-900 px-2 py-1.5 text-center font-bold">
-                                      {getStudentAttendanceScore(student.id, selectedClassPreview)}
+                                      {getStudentAttendanceScore(student.id, modalTargetClass)}
                                     </td>
 
-                                    {activeAssignmentsColumns.map((assign) => {
+                                    {modalAssignmentsColumns.map((assign) => {
                                       const val = assign.scores?.[student.id];
                                       const isPtsOrAsas =
                                         assign.title.trim().toUpperCase() === 'PTS' ||
@@ -4385,7 +4684,7 @@ export default function StudentGradesView({
                                       </td>
                                     )}
 
-                                    {activeAssignmentsColumns.length > 0 && (
+                                    {modalAssignmentsColumns.length > 0 && (
                                       <>
                                         <td
                                           className={`border border-slate-900 px-2 py-1.5 text-center font-black ${
@@ -4422,31 +4721,31 @@ export default function StudentGradesView({
                         }`}
                       >
                         {leftSig.enabled ? (
-                          <div className={leftSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[135px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[135px]'}>
+                          <div className={leftSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[140px] pl-12 sm:pl-16' : 'flex flex-col items-center justify-between min-h-[140px]'}>
                             <div className={leftSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
                               <div className="relative z-10">
                                 <p>Mengetahui,</p>
                                 <p className="font-bold">{leftSig.title}</p>
                               </div>
-                              <div className={`h-20 w-[195px] relative flex items-center my-1 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                              <div className={`h-[84px] w-[195px] relative flex items-center mt-1.5 mb-1 ${leftSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
                                 {leftSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                                   <img
                                     src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                                     alt="Stempel Sekolah"
-                                    className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                    className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                                   />
                                 )}
                                 {leftSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                                   <img
                                     src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                     alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-[72px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
+                                    className="max-h-[76px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                   />
                                 )}
                               </div>
-                              <div className="relative z-10">
+                              <div className="leading-tight relative z-10">
                                 <p className="font-bold underline">{leftSig.name}</p>
-                                {leftSig.nip && <p className="text-[10px] text-slate-600">{leftSig.nip}</p>}
+                                {leftSig.nip && <p className="text-[10px] text-slate-600 mt-[2px]">{leftSig.nip}</p>}
                               </div>
                             </div>
                           </div>
@@ -4455,54 +4754,54 @@ export default function StudentGradesView({
                         )}
 
                         {is3Sig && (
-                          <div className={midSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[135px] pl-16 sm:pl-20' : 'flex flex-col items-center justify-between min-h-[135px]'}>
+                          <div className={midSignerRole === 'kepala_sekolah' ? 'flex flex-col items-center justify-between min-h-[140px] pl-12 sm:pl-16' : 'flex flex-col items-center justify-between min-h-[140px]'}>
                             <div className={midSignerRole === 'kepala_sekolah' ? 'relative inline-flex flex-col text-left justify-between h-full' : 'flex flex-col items-center justify-between h-full'}>
                               <div className="relative z-10">
                                 <p>Mengetahui,</p>
                                 <p className="font-bold">{midSig.title}</p>
                               </div>
-                              <div className={`h-20 w-[195px] relative flex items-center my-1 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
+                              <div className={`h-[84px] w-[195px] relative flex items-center mt-1.5 mb-1 ${midSignerRole === 'kepala_sekolah' ? 'justify-start' : 'justify-center'}`}>
                                 {midSignerRole === 'kepala_sekolah' && (transparentStampUrl || effectiveOfficialSig.schoolStampUrl) && (
                                   <img
                                     src={transparentStampUrl || effectiveOfficialSig.schoolStampUrl}
                                     alt="Stempel Sekolah"
-                                    className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                                    className="w-[84px] h-[84px] object-contain absolute -left-[42px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
                                   />
                                 )}
                                 {midSignerRole === 'kepala_sekolah' && (enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl) && (
                                   <img
                                     src={enhancedKepalaSigUrl || effectiveOfficialSig.kepalaSignatureUrl}
                                     alt="Tanda Tangan Kepala Sekolah"
-                                    className="max-h-[72px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
+                                    className="max-h-[76px] max-w-[195px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
                                   />
                                 )}
                               </div>
-                              <div className="relative z-10">
+                              <div className="leading-tight relative z-10">
                                 <p className="font-bold underline">{midSig.name}</p>
-                                {midSig.nip && <p className="text-[10px] text-slate-600">{midSig.nip}</p>}
+                                {midSig.nip && <p className="text-[10px] text-slate-600 mt-[2px]">{midSig.nip}</p>}
                               </div>
                             </div>
                           </div>
                         )}
 
-                        <div className="flex flex-col items-center justify-between min-h-[135px]">
+                        <div className="flex flex-col items-center justify-between min-h-[140px]">
                           <div className="inline-flex flex-col text-left justify-between h-full">
                             <div>
                               <p>Cililin, {tanggalUpdateStr}</p>
                               <p className="font-bold">{teacherTitle}</p>
                             </div>
-                            <div className="h-20 w-[195px] relative flex items-center justify-start my-1">
+                            <div className="h-[84px] w-[195px] relative flex items-center justify-start mt-1.5 mb-1">
                               {(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl) && (
                                 <img
                                   src={String(localPegawaiSigUrl || effectiveProfile.pegawaiSignatureUrl || profileData?.pegawaiSignatureUrl)}
                                   alt="Tanda Tangan Pegawai"
-                                  className="max-h-20 max-w-[140px] object-contain object-left relative z-10"
+                                  className="max-h-[76px] max-w-[140px] object-contain object-left relative z-10"
                                 />
                               )}
                             </div>
-                            <div>
+                            <div className="leading-tight">
                               <p className="font-bold underline">{teacherName}</p>
-                              {teacherNIP && <p className="text-[10px] text-slate-600">{teacherNIP}</p>}
+                              {teacherNIP && <p className="text-[10px] text-slate-600 mt-[2px]">{teacherNIP}</p>}
                             </div>
                           </div>
                         </div>
@@ -4512,54 +4811,58 @@ export default function StudentGradesView({
                 })()}
               </div>
 
-              {/* Modal Footer */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-slate-200 shrink-0">
-                <div className="text-[11px] text-slate-500 font-semibold flex flex-wrap items-center gap-3">
+              {/* Modal Footer (Pinned inside viewport, responsive layout) */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pt-2.5 border-t border-slate-200 shrink-0 bg-white">
+                <div className="text-[10px] sm:text-[11px] text-slate-500 font-semibold flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block w-3 h-3 rounded-xs bg-amber-100 border border-amber-400"></span>
+                    <span className="inline-block w-2.5 h-2.5 rounded-xs bg-amber-100 border border-amber-400"></span>
                     <span>Kosong / 0</span>
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block w-3 h-3 rounded-xs bg-[#DCFCE7] border border-[#15803D]"></span>
+                    <span className="inline-block w-2.5 h-2.5 rounded-xs bg-[#DCFCE7] border border-[#15803D]"></span>
                     <span>Tuntas (&ge; KKM {effectiveKktp})</span>
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block w-3 h-3 rounded-xs bg-[#FEE2E2] border border-[#DC2626]"></span>
+                    <span className="inline-block w-2.5 h-2.5 rounded-xs bg-[#FEE2E2] border border-[#DC2626]"></span>
                     <span>Belum Tuntas (&lt; KKM {effectiveKktp})</span>
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full sm:w-auto sm:min-w-[360px]">
+                <div className="grid grid-cols-2 gap-2.5 w-full lg:w-auto lg:min-w-[360px]">
                   <button
                     type="button"
                     onClick={() => setIsExcelPreviewModalOpen(false)}
-                    className="w-full h-11 px-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center whitespace-nowrap cursor-pointer"
+                    className="w-full h-10 sm:h-11 px-3 sm:px-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs sm:text-sm rounded-xl transition-all flex items-center justify-center whitespace-nowrap cursor-pointer"
                   >
                     Tutup
                   </button>
                   <button
                     type="button"
-                    disabled={excelPreviewStudents.length === 0}
+                    disabled={modalDownloadCount === 0}
                     onClick={handleExecuteExcelExport}
-                    className="w-full h-11 px-5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm rounded-xl transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    className="w-full h-10 sm:h-11 px-3 sm:px-5 bg-[#8dc63f] hover:bg-[#7bc025] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-[11px] sm:text-sm rounded-xl transition-all shadow-md active:scale-95 flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer"
                   >
                     <Download className="w-4 h-4 shrink-0" />
-                    <span>
-                      Unduh Excel{' '}
-                      {excelPreviewFilter === 'complete'
-                        ? 'Lengkap'
-                        : excelPreviewFilter === 'incomplete'
-                        ? 'Belum Lengkap'
-                        : 'Semua'}{' '}
-                      ({excelPreviewStudents.length})
+                    <span className="truncate">
+                      {excelExportScope === 'all'
+                        ? `Unduh Semua Kelas (${modalDownloadCount})`
+                        : `Unduh Excel ${
+                            excelPreviewFilter === 'complete'
+                              ? 'Lengkap'
+                              : excelPreviewFilter === 'incomplete'
+                              ? 'Belum Lengkap'
+                              : 'Semua'
+                          } (${modalDownloadCount})`}
                     </span>
                   </button>
                 </div>
               </div>
             </motion.div>
           </div>
+            )}
+          </AnimatePresence>,
+          document.body
         )}
-      </AnimatePresence>
 
       {/* WhatsApp Formal Notification Modal (Siswa Belum Lengkap Tugas) */}
       <AnimatePresence>

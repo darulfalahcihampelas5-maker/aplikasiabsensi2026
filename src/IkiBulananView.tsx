@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   FileText,
-  Printer,
   Save,
   RotateCcw,
   Plus,
@@ -16,14 +15,10 @@ import {
   ClipboardList,
   Eye,
   Edit3,
-  Columns,
   ArrowLeft,
   X,
   CheckCircle2,
   RefreshCw,
-  Download,
-  Users,
-  GraduationCap,
   ChevronDown,
   ChevronUp,
   Link2,
@@ -33,7 +28,11 @@ import {
   Loader2,
   FolderOpen,
   Cloud,
-  Calendar
+  Calendar,
+  AlertCircle,
+  Clock,
+  Settings,
+  Send
 } from 'lucide-react';
 import {
   collection,
@@ -238,7 +237,137 @@ const MONTHS_ID = [
   'Desember'
 ];
 
+const MONTH_SHORT_LABELS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des'
+];
+
 const SATUAN_OPTIONS: RhkRow['satuan'][] = ['JP', 'Siswa', 'Dokumen', 'Kegiatan', 'Persen'];
+
+type RhkPresetId =
+  | 'skbm'
+  | 'penilaian_siswa'
+  | 'kehadiran_siswa'
+  | 'ekstrakurikuler'
+  | 'modul_ajar';
+
+interface RhkPresetDefinition {
+  id: RhkPresetId;
+  label: string;
+  text: string;
+  defaultSatuan: RhkRow['satuan'];
+  defaultTarget: number;
+  buildIki: (target: number | '', satuan: RhkRow['satuan']) => string;
+}
+
+const RHK_URAIAN_PRESETS: readonly RhkPresetDefinition[] = [
+  {
+    id: 'skbm',
+    label: 'SKBM',
+    text: 'Terlaksananya tugas pokok pembelajaran dan bimbingan peserta didik sesuai dengan ketetapan Surat Keputusan Pembagian Tugas Mengajar (SKBM) yang berlaku.',
+    defaultSatuan: 'Dokumen',
+    defaultTarget: 2,
+    buildIki: (target, satuan) => {
+      const qty = target === '' || target === undefined ? 2 : target;
+      if (satuan === 'Persen') {
+        return `Tersusunnya dan terlaksananya dokumen Surat Keputusan Pembagian Tugas Mengajar (SKBM) beserta jadwal pelajaran dengan tingkat kesesuaian beban kerja dan struktur kurikulum sebesar ${qty}% secara tepat waktu dalam kurun waktu 2 bulan pada awal semester.`;
+      }
+      if (satuan === 'JP') {
+        return `Tersusunnya dan terlaksananya ${qty} JP tugas pokok mengajar sesuai Surat Keputusan Pembagian Tugas Mengajar (SKBM) beserta jadwal pelajaran dengan tingkat kesesuaian beban kerja dan struktur kurikulum sebesar 100% secara tepat waktu dalam kurun waktu 2 bulan pada awal semester.`;
+      }
+      const unitLabel = satuan === 'Dokumen' ? 'dokumen' : satuan.toLowerCase();
+      return `Tersusunnya dan terlaksananya ${qty} ${unitLabel} Surat Keputusan Pembagian Tugas Mengajar (SKBM) beserta jadwal pelajaran dengan tingkat kesesuaian beban kerja dan struktur kurikulum sebesar 100% secara tepat waktu dalam kurun waktu 2 bulan pada awal semester.`;
+    }
+  },
+  {
+    id: 'penilaian_siswa',
+    label: 'Penilaian Siswa',
+    text: 'Tersusunnya rekapitulasi daftar nilai dan analisis evaluasi hasil belajar peserta didik sesuai dengan standar penilaian dan jadwal yang telah ditetapkan.',
+    defaultSatuan: 'Dokumen',
+    defaultTarget: 2,
+    buildIki: (target, satuan) => {
+      const qty = target === '' || target === undefined ? 2 : target;
+      if (satuan === 'Persen') {
+        return `Terlaksananya asesmen dan pengolahan hasil belajar peserta didik dalam bentuk laporan evaluasi nilai yang objektif serta sesuai dengan kriteria ketercapaian tujuan pembelajaran sebesar ${qty}% tepat waktu selama 12 bulan.`;
+      }
+      const unitLabel = satuan === 'Dokumen' ? 'dokumen laporan' : satuan.toLowerCase();
+      return `Terlaksananya asesmen dan pengolahan hasil belajar peserta didik dalam bentuk ${qty} ${unitLabel} evaluasi nilai yang objektif serta sesuai dengan kriteria ketercapaian tujuan pembelajaran sebesar 100% tepat waktu selama 12 bulan.`;
+    }
+  },
+  {
+    id: 'kehadiran_siswa',
+    label: 'Kehadiran Siswa',
+    text: 'Terkelolanya administrasi pencatatan dan rekapitulasi kehadiran peserta didik secara lengkap dan tepat waktu sesuai jadwal pembelajaran.',
+    defaultSatuan: 'Dokumen',
+    defaultTarget: 12,
+    buildIki: (target, satuan) => {
+      const qty = target === '' || target === undefined ? 12 : target;
+      if (satuan === 'Persen') {
+        return `Tersusunnya laporan rekapitulasi presensi (kehadiran) dan pemantauan kedisiplinan peserta didik dengan tingkat keakuratan data sebesar ${qty}% secara tertib dan tepat waktu selama 12 bulan.`;
+      }
+      const unitLabel = satuan === 'Dokumen' ? 'laporan' : satuan.toLowerCase();
+      return `Tersusunnya ${qty} ${unitLabel} rekapitulasi presensi (kehadiran) dan pemantauan kedisiplinan peserta didik dengan tingkat keakuratan data sebesar 100% secara tertib dan tepat waktu selama 12 bulan.`;
+    }
+  },
+  {
+    id: 'ekstrakurikuler',
+    label: 'Pengelolaan Nilai Ekstrakurikuler',
+    text: 'Tersusunnya laporan pelaksanaan pembinaan ekstrakurikuler beserta rekapitulasi kehadiran dan daftar nilai (predikat) capaian kompetensi peserta didik sesuai jadwal yang ditetapkan.',
+    defaultSatuan: 'Dokumen',
+    defaultTarget: 2,
+    buildIki: (target, satuan) => {
+      const qty = target === '' || target === undefined ? 2 : target;
+      if (satuan === 'Persen') {
+        return `Tersusunnya laporan pelaksanaan pembinaan ekstrakurikuler yang memuat data kehadiran, nilai perkembangan peserta didik, dan dokumentasi kegiatan dengan tingkat ketercapaian program sebesar ${qty}% secara tepat waktu selama 12 bulan.`;
+      }
+      const unitLabel = satuan === 'Dokumen' ? 'laporan' : satuan.toLowerCase();
+      return `Tersusunnya ${qty} ${unitLabel} pelaksanaan pembinaan ekstrakurikuler yang memuat data kehadiran, nilai perkembangan peserta didik, dan dokumentasi kegiatan dengan tingkat ketercapaian program sebesar 100% secara tepat waktu selama 12 bulan.`;
+    }
+  },
+  {
+    id: 'modul_ajar',
+    label: 'Modul Ajar',
+    text: 'Tersusunnya perangkat perencanaan pembelajaran berupa Modul Ajar, Alur Tujuan Pembelajaran (ATP), dan instrumen asesmen yang sesuai dengan capaian pembelajaran serta karakteristik peserta didik.',
+    defaultSatuan: 'Dokumen',
+    defaultTarget: 2,
+    buildIki: (target, satuan) => {
+      const qty = target === '' || target === undefined ? 2 : target;
+      if (satuan === 'Persen') {
+        return `Tersusunnya paket dokumen perangkat perencanaan pembelajaran (Modul Ajar) dengan tingkat kelengkapan komponen dan kesesuaian kurikulum sebesar ${qty}% yang diselesaikan secara tepat waktu dalam kurun waktu 2 bulan sebelum pelaksanaan pembelajaran.`;
+      }
+      const unitLabel = satuan === 'Dokumen' ? 'paket dokumen' : satuan.toLowerCase();
+      return `Tersusunnya ${qty} ${unitLabel} perangkat perencanaan pembelajaran (Modul Ajar) dengan tingkat kelengkapan komponen dan kesesuaian kurikulum sebesar 100% yang diselesaikan secara tepat waktu dalam kurun waktu 2 bulan sebelum pelaksanaan pembelajaran.`;
+    }
+  }
+];
+
+const isPresetGeneratedIki = (preset: RhkPresetDefinition, ikiText: string): boolean => {
+  const trimmed = (ikiText || '').trim();
+  if (!trimmed) return true;
+  if (preset.id === 'skbm') {
+    return trimmed.startsWith('Tersusunnya dan terlaksananya ') && trimmed.includes('(SKBM) beserta jadwal pelajaran');
+  }
+  if (preset.id === 'penilaian_siswa') {
+    return trimmed.startsWith('Terlaksananya asesmen dan pengolahan hasil belajar peserta didik');
+  }
+  if (preset.id === 'kehadiran_siswa') {
+    return trimmed.startsWith('Tersusunnya ') && trimmed.includes('rekapitulasi presensi (kehadiran)');
+  }
+  if (preset.id === 'ekstrakurikuler') {
+    return trimmed.startsWith('Tersusunnya ') && trimmed.includes('pelaksanaan pembinaan ekstrakurikuler');
+  }
+  return trimmed.startsWith('Tersusunnya ') && trimmed.includes('perangkat perencanaan pembelajaran (Modul Ajar)');
+};
 
 const JABATAN_OPTIONS: IkiProfileKop['jabatan'][] = [
   'Guru Mata Pelajaran',
@@ -258,6 +387,27 @@ const getDraftDocId = (uid: string, tahun: string, bulan: string): string => {
     : String(new Date().getFullYear());
   return `${uid}_${cleanYear}_${monthNum}`;
 };
+
+const getPeriodDraftStorageKey = (uid: string, tahun: string, bulan: string): string =>
+  `kaguci_iki_draft_period_${getDraftDocId(uid, tahun, bulan)}`;
+
+const createBlankDraftForPeriod = (bulan: string, tahun: string): IkiMonthlyDraft => ({
+  bulan,
+  tahun,
+  gradeScope: 'auto',
+  rhkRows: [],
+  uraianKegiatan: '',
+  kendala: '',
+  solusi: '',
+  photos: [],
+  modulAjarFiles: [],
+  skbmFiles: [],
+  checklist: createDefaultChecklist().map((item) => ({
+    ...item,
+    checked: false,
+    driveUrl: ''
+  }))
+});
 
 export interface SavedIkiFirebaseDraft extends IkiMonthlyDraft {
   id: string;
@@ -431,7 +581,6 @@ interface ComputedAppMetrics {
 export default function IkiBulananView({
   profileData,
   activeUserFullname,
-  classList = [],
   students = [],
   attendanceSessions = [],
   activeDb,
@@ -450,7 +599,8 @@ export default function IkiBulananView({
   const currentUid = activeAuth?.currentUser?.uid || 'guest';
   const profileStorageKey = `kaguci_iki_profile_kop_${currentUid}`;
   const profileLockStorageKey = `kaguci_iki_profile_locked_${currentUid}`;
-  const [sigPromptAction, setSigPromptAction] = useState<'save' | 'print' | null>(null);
+  const [sigPromptAction, setSigPromptAction] = useState<'save' | 'print' | 'report' | null>(null);
+  const [isReporting, setIsReporting] = useState<boolean>(false);
 
   const [profileKop, setProfileKop] = useState<IkiProfileKop>(() => {
     const cachedOfficial = officialSignatures || getCachedOfficialSignatures();
@@ -571,37 +721,32 @@ export default function IkiBulananView({
 
   const [draft, setDraft] = useState<IkiMonthlyDraft>(() => {
     const now = new Date();
-    const fallback: IkiMonthlyDraft = {
-      bulan: MONTHS_ID[now.getMonth()],
-      tahun: String(now.getFullYear()),
-      gradeScope: 'auto',
-      rhkRows: [],
-      uraianKegiatan: '',
-      kendala: '',
-      solusi: '',
-      photos: [],
-      modulAjarFiles: [],
-      skbmFiles: [],
-      checklist: createDefaultChecklist()
-    };
+    const initialMonth = MONTHS_ID[now.getMonth()];
+    const initialYear = String(now.getFullYear());
+    const fallback = createBlankDraftForPeriod(initialMonth, initialYear);
 
     try {
-      const saved = localStorage.getItem(DRAFT_STORAGE_KEY);
+      const periodKey = getPeriodDraftStorageKey(currentUid, initialYear, initialMonth);
+      const saved =
+        localStorage.getItem(periodKey) || localStorage.getItem(DRAFT_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        return {
-          ...fallback,
-          ...parsed,
-          gradeScope: parsed.gradeScope || 'auto',
-          rhkRows: Array.isArray(parsed.rhkRows) ? parsed.rhkRows : [],
-          photos: Array.isArray(parsed.photos) ? parsed.photos : [],
-          modulAjarFiles: Array.isArray(parsed.modulAjarFiles) ? parsed.modulAjarFiles : [],
-          skbmFiles: Array.isArray(parsed.skbmFiles) ? parsed.skbmFiles : [],
-          checklist:
-            Array.isArray(parsed.checklist) && parsed.checklist.length > 0
-              ? parsed.checklist
-              : fallback.checklist
-        };
+        // Hanya muat cache lokal jika periode bulan & tahunnya benar-benar cocok (jangan ambil bulan sebelumnya)
+        if (parsed.bulan === initialMonth && parsed.tahun === initialYear) {
+          return {
+            ...fallback,
+            ...parsed,
+            gradeScope: parsed.gradeScope || 'auto',
+            rhkRows: Array.isArray(parsed.rhkRows) ? parsed.rhkRows : [],
+            photos: Array.isArray(parsed.photos) ? parsed.photos : [],
+            modulAjarFiles: Array.isArray(parsed.modulAjarFiles) ? parsed.modulAjarFiles : [],
+            skbmFiles: Array.isArray(parsed.skbmFiles) ? parsed.skbmFiles : [],
+            checklist:
+              Array.isArray(parsed.checklist) && parsed.checklist.length > 0
+                ? parsed.checklist
+                : fallback.checklist
+          };
+        }
       }
     } catch {
       // Ignore storage read failure
@@ -704,12 +849,25 @@ export default function IkiBulananView({
 
   const [activeEditorTab, setActiveEditorTab] = useState<'profil' | 'laporan' | 'bukti'>('laporan');
   const [viewMode, setViewMode] = useState<'split' | 'editor' | 'preview'>('split');
-  const [previewSubMode, setPreviewSubMode] = useState<'pdf' | 'html'>('pdf');
+  const [showToolbarSettings, setShowToolbarSettings] = useState<boolean>(false);
+  const [previewSubMode, setPreviewSubMode] = useState<'pdf' | 'html'>(() => {
+    if (
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+    ) {
+      return 'html';
+    }
+    return 'pdf';
+  });
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewFileName, setPreviewFileName] = useState<string>('Laporan_IKI_Bulanan.pdf');
   const [previewPageCount, setPreviewPageCount] = useState<number>(1);
   const [isGeneratingPdfPreview, setIsGeneratingPdfPreview] = useState<boolean>(false);
   const previewPdfBlobUrlRef = useRef<string | null>(null);
+  const a4StageRef = useRef<HTMLDivElement | null>(null);
+  const a4SheetStackRef = useRef<HTMLDivElement | null>(null);
+  const [a4Scale, setA4Scale] = useState<number>(1);
+  const [a4StackHeight, setA4StackHeight] = useState<number>(0);
 
   const [savedFirebaseDrafts, setSavedFirebaseDrafts] = useState<SavedIkiFirebaseDraft[]>(() => {
     const uid = activeAuth?.currentUser?.uid || 'guest';
@@ -739,7 +897,7 @@ export default function IkiBulananView({
     kendala: boolean;
     solusi: boolean;
   }>({
-    uraian: true,
+    uraian: false,
     kendala: false,
     solusi: false
   });
@@ -909,9 +1067,8 @@ export default function IkiBulananView({
     };
   }, [attendanceSessions, assignments, students, draft.bulan, draft.tahun, draft.gradeScope]);
 
-  // Helper to construct the 4 required standard RHK rows synced with live app data
+  // Helper to construct the 4 standard RHK rows with integrated Quantity-Quality-Time IKI
   const buildCanonicalRhkRows = (existingRows: RhkRow[] = draft.rhkRows): RhkRow[] => {
-    const mapelLabel = profileKop.mapelTugasTambahan.trim() || 'Mata Pelajaran Diampu';
     const existingMap = new Map(existingRows.map((r) => [r.id, r]));
 
     const preserveDrive = (id: string) => {
@@ -923,78 +1080,74 @@ export default function IkiBulananView({
       };
     };
 
+    const skbmPreset = RHK_URAIAN_PRESETS[0];
+    const penilaianPreset = RHK_URAIAN_PRESETS[1];
+    const kehadiranPreset = RHK_URAIAN_PRESETS[2];
+    const modulPreset = RHK_URAIAN_PRESETS[4];
+
     const skbmPrev = existingMap.get('rhk_auto_skbm');
-    const skbmLinksCount = skbmPrev ? getRowDriveLinks(skbmPrev).length : 0;
-    const skbmSummary =
-      skbmLinksCount > 0
-        ? `Bukti SKBM terlampir (${skbmLinksCount} link Google Drive)`
-        : 'Tempelkan link Google Drive SKBM pada bukti lampiran indikator';
+    const skbmSatuan = skbmPrev?.satuan || skbmPreset.defaultSatuan;
+    const skbmTarget = skbmPrev?.target ?? skbmPreset.defaultTarget;
 
     const modulPrev = existingMap.get('rhk_auto_modul');
-    const modulLinksCount = modulPrev ? getRowDriveLinks(modulPrev).length : 0;
+    const modulSatuan = modulPrev?.satuan || modulPreset.defaultSatuan;
+    const modulTarget = modulPrev?.target ?? modulPreset.defaultTarget;
+
+    const presensiPrev = existingMap.get('rhk_auto_presensi');
+    const presensiSatuan = presensiPrev?.satuan || kehadiranPreset.defaultSatuan;
+    const presensiTarget = presensiPrev?.target ?? kehadiranPreset.defaultTarget;
+
+    const nilaiPrev = existingMap.get('rhk_auto_nilai');
+    const nilaiSatuan = nilaiPrev?.satuan || penilaianPreset.defaultSatuan;
+    const nilaiTarget = nilaiPrev?.target ?? penilaianPreset.defaultTarget;
 
     return [
       {
         id: 'rhk_auto_skbm',
         sourceKey: 'skbm',
-        rhk: `Terlaksananya kegiatan belajar mengajar (KBM) ${mapelLabel} sesuai SKBM`,
-        iki: `Keterlaksanaan pembelajaran sesuai pembagian tugas mengajar (${skbmSummary})`,
-        satuan: 'JP',
-        target: skbmPrev?.target ?? 96,
-        realisasi: skbmPrev?.realisasi ?? 96,
+        rhk: skbmPrev?.rhk?.trim() ? skbmPrev.rhk : skbmPreset.text,
+        iki: skbmPrev?.iki?.trim() ? skbmPrev.iki : skbmPreset.buildIki(skbmTarget, skbmSatuan),
+        satuan: skbmSatuan,
+        target: skbmTarget,
+        realisasi: skbmTarget,
         ...preserveDrive('rhk_auto_skbm')
       },
       {
         id: 'rhk_auto_modul',
         sourceKey: 'modul',
-        rhk: `Tersusunnya Modul Ajar / RPP Perangkat Pembelajaran ${mapelLabel}`,
-        iki:
-          modulLinksCount > 0
-            ? `Tersedianya dokumen Modul Ajar / RPP Perangkat Pembelajaran (${modulLinksCount} link Google Drive terlampir)`
-            : `Tersedianya dokumen Modul Ajar / RPP Perangkat Pembelajaran ${mapelLabel} (bukti link Google Drive)`,
-        satuan: 'Dokumen',
-        target: modulPrev?.target ?? Math.max(1, modulLinksCount),
-        realisasi: modulPrev?.realisasi ?? Math.max(1, modulLinksCount),
+        rhk: modulPrev?.rhk?.trim() ? modulPrev.rhk : modulPreset.text,
+        iki: modulPrev?.iki?.trim() ? modulPrev.iki : modulPreset.buildIki(modulTarget, modulSatuan),
+        satuan: modulSatuan,
+        target: modulTarget,
+        realisasi: modulTarget,
         ...preserveDrive('rhk_auto_modul')
       },
       {
         id: 'rhk_auto_presensi',
         sourceKey: 'presensi',
-        rhk: `Rekap Daftar Hadir Siswa — Pemantauan dan rekapitulasi presensi siswa bulan ${draft.bulan} ${draft.tahun}`,
-        iki:
-          appMetrics.totalAttendanceRecords > 0
-            ? `Persentase kehadiran siswa dari Presensi Aplikasi (${appMetrics.hadirEffective}/${appMetrics.totalAttendanceRecords} hadir pada ${appMetrics.monthlySessionsCount} pertemuan di ${appMetrics.attendanceClassesCount} kelas; S:${appMetrics.sakit}, I:${appMetrics.izin}, A:${appMetrics.alpa})`
-            : `Persentase kehadiran siswa dari Presensi Aplikasi (0 pertemuan tercatat pada bulan ${draft.bulan} ${draft.tahun})`,
-        satuan: 'Persen',
-        target: 100,
-        realisasi: appMetrics.attendanceRate,
+        rhk: presensiPrev?.rhk?.trim() ? presensiPrev.rhk : kehadiranPreset.text,
+        iki: presensiPrev?.iki?.trim()
+          ? presensiPrev.iki
+          : kehadiranPreset.buildIki(presensiTarget, presensiSatuan),
+        satuan: presensiSatuan,
+        target: presensiTarget,
+        realisasi: presensiTarget,
         ...preserveDrive('rhk_auto_presensi')
       },
       {
         id: 'rhk_auto_nilai',
         sourceKey: 'nilai',
-        rhk: `Rekap Daftar Nilai Siswa — Pelaksanaan asesmen dan rekapitulasi nilai siswa (${
-          appMetrics.gradeScopeUsed === 'month'
-            ? `Bulan ${draft.bulan} ${draft.tahun}`
-            : 'Data Input Nilai Siswa Aktif'
-        })`,
-        iki:
-          appMetrics.assignmentsCount > 0
-            ? `Persentase kelengkapan input nilai siswa (${appMetrics.filledGradeEntries}/${appMetrics.expectedGradeEntries} nilai tercatat pada ${appMetrics.assignmentsCount} penilaian di ${appMetrics.gradedClassesCount} kelas, rata-rata nilai: ${appMetrics.avgGradeScore})`
-            : `Persentase kelengkapan input nilai siswa (Belum ada penilaian pada ${
-                appMetrics.gradeScopeUsed === 'month'
-                  ? `bulan ${draft.bulan} ${draft.tahun}`
-                  : 'aplikasi'
-              })`,
-        satuan: 'Persen',
-        target: 100,
-        realisasi: appMetrics.gradeCompletenessPct,
+        rhk: nilaiPrev?.rhk?.trim() ? nilaiPrev.rhk : penilaianPreset.text,
+        iki: nilaiPrev?.iki?.trim() ? nilaiPrev.iki : penilaianPreset.buildIki(nilaiTarget, nilaiSatuan),
+        satuan: nilaiSatuan,
+        target: nilaiTarget,
+        realisasi: nilaiTarget,
         ...preserveDrive('rhk_auto_nilai')
       }
     ];
   };
 
-  // Keep canonical auto-synced rows (SKBM, Modul Ajar, Presensi, Nilai) continuously updated in MATRIKS RHK & IKI
+  // Default fresh drafts to 1 indicator only; preserve existing/user-added rows and keep realisasi = target
   useEffect(() => {
     setDraft((prev) => {
       const canonical = buildCanonicalRhkRows(prev.rhkRows);
@@ -1008,54 +1161,35 @@ export default function IkiBulananView({
       if (cleanedExisting.length === 0) {
         return {
           ...prev,
-          rhkRows: canonical
+          rhkRows: canonical.slice(0, 1)
         };
       }
 
       let changed = cleanedExisting.length !== prev.rhkRows.length;
-      const existingMap = new Map(cleanedExisting.map((r) => [r.id, r]));
       const nextRows: RhkRow[] = [];
 
-      const hasAnyAutoRow = cleanedExisting.some((r) =>
-        ['rhk_auto_skbm', 'rhk_auto_modul', 'rhk_auto_presensi', 'rhk_auto_nilai'].includes(r.id)
-      );
-
-      if (!hasAnyAutoRow) {
-        changed = true;
-        nextRows.push(...canonical, ...cleanedExisting);
-      } else {
-        for (const row of cleanedExisting) {
-          const fresh = canonicalById.get(row.id);
-          if (fresh) {
-            if (row.id === 'rhk_auto_presensi' || row.id === 'rhk_auto_nilai') {
-              const updatedRow: RhkRow = {
-                ...row,
-                sourceKey: fresh.sourceKey,
-                rhk: fresh.rhk,
-                iki: fresh.iki,
-                realisasi: fresh.realisasi
-              };
-              if (
-                updatedRow.rhk !== row.rhk ||
-                updatedRow.iki !== row.iki ||
-                updatedRow.realisasi !== row.realisasi
-              ) {
-                changed = true;
-              }
-              nextRows.push(updatedRow);
-            } else if (row.id === 'rhk_auto_modul' || row.id === 'rhk_auto_skbm') {
-              const updatedRow: RhkRow = {
-                ...row,
-                sourceKey: fresh.sourceKey,
-                iki: fresh.iki
-              };
-              if (updatedRow.iki !== row.iki) {
-                changed = true;
-              }
-              nextRows.push(updatedRow);
-            } else {
-              nextRows.push(row);
-            }
+      for (const row of cleanedExisting) {
+        const fresh = canonicalById.get(row.id);
+        if (fresh) {
+          const updatedRow: RhkRow = {
+            ...row,
+            sourceKey: fresh.sourceKey,
+            rhk: row.rhk?.trim() ? row.rhk : fresh.rhk,
+            iki: row.iki?.trim() ? row.iki : fresh.iki,
+            realisasi: row.target
+          };
+          if (
+            updatedRow.rhk !== row.rhk ||
+            updatedRow.iki !== row.iki ||
+            updatedRow.realisasi !== row.realisasi
+          ) {
+            changed = true;
+          }
+          nextRows.push(updatedRow);
+        } else {
+          if (row.realisasi !== row.target) {
+            changed = true;
+            nextRows.push({ ...row, realisasi: row.target });
           } else {
             nextRows.push(row);
           }
@@ -1109,7 +1243,7 @@ export default function IkiBulananView({
       if (!changed) return prev;
       return {
         ...prev,
-        rhkRows: existingMap.size === 0 && !hasAnyAutoRow ? canonical : nextRows,
+        rhkRows: nextRows,
         checklist: updatedChecklist
       };
     });
@@ -1384,10 +1518,12 @@ export default function IkiBulananView({
     showToast?.('Mode Edit aktif. Silakan ubah data Profil & Kop lalu klik Simpan.', 'info');
   };
 
-  // Auto-persist monthly draft to LocalStorage cache
+  // Auto-persist monthly draft per-period to LocalStorage cache (terisolasi per bulan & tahun)
   useEffect(() => {
     const uid = activeAuth?.currentUser?.uid || 'guest';
     try {
+      const periodKey = getPeriodDraftStorageKey(uid, draft.tahun, draft.bulan);
+      localStorage.setItem(periodKey, JSON.stringify(draft));
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
       localStorage.setItem(`kaguci_iki_draft_active_${uid}`, JSON.stringify(draft));
       setStorageWarning('');
@@ -1467,11 +1603,14 @@ export default function IkiBulananView({
           if (hasLocalManualEdits) return prev;
 
           const currentPeriodId = getDraftDocId(uid, prev.tahun, prev.bulan);
-          const matched = list.find((d) => d.id === currentPeriodId) || list[0];
+          const matched = list.find(
+            (d) => d.id === currentPeriodId || (d.bulan === prev.bulan && d.tahun === prev.tahun)
+          );
+          // Jika bulan aktif belum pernah dilaporkan, biarkan kosong (jangan ambil dari bulan lain)
           if (!matched) return prev;
 
           setLastSavedNotice(
-            `Draft ${matched.bulan} ${matched.tahun} dimuat dari Firebase (${matched.savedAt || formatIndoTimestampLabel(matched.updatedAt)})`
+            `Laporan ${matched.bulan} ${matched.tahun} dimuat (${matched.savedAt || formatIndoTimestampLabel(matched.updatedAt)})`
           );
           return {
             bulan: matched.bulan,
@@ -1505,25 +1644,6 @@ export default function IkiBulananView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDb, activeAuth?.currentUser?.uid]);
 
-  // Manual sync button: restore & update all 4 canonical rows while preserving Drive links & custom rows
-  const handleSyncAppDataToMatrix = () => {
-    setDraft((prev) => {
-      const canonical = buildCanonicalRhkRows(prev.rhkRows);
-      const customRows = prev.rhkRows.filter(
-        (r) =>
-          !['rhk_auto_skbm', 'rhk_auto_modul', 'rhk_auto_presensi', 'rhk_auto_nilai'].includes(r.id)
-      );
-      return {
-        ...prev,
-        rhkRows: [...canonical, ...customRows]
-      };
-    });
-    showToast?.(
-      `Data Presensi (${appMetrics.monthlySessionsCount} sesi) & Nilai (${appMetrics.assignmentsCount} penilaian) berhasil disinkronkan ke Matriks RHK & IKI!`,
-      'success'
-    );
-  };
-
   // Calculate percentage per row & overall average
   const getRowPercentage = (row: RhkRow): number => {
     const t = Number(row.target || 0);
@@ -1547,6 +1667,107 @@ export default function IkiBulananView({
     }
     return list;
   }, []);
+
+  // Status pelaporan per bulan untuk tahun terpilih (memisahkan bulan sudah & belum dilaporkan)
+  const yearSavedDraftsMap = useMemo(() => {
+    const map = new Map<string, SavedIkiFirebaseDraft>();
+    savedFirebaseDrafts.forEach((item) => {
+      if (String(item.tahun || '').trim() === String(draft.tahun || '').trim()) {
+        map.set(item.bulan, item);
+      }
+    });
+    return map;
+  }, [savedFirebaseDrafts, draft.tahun]);
+
+  const reportedMonthsForYear = useMemo(
+    () => MONTHS_ID.filter((m) => yearSavedDraftsMap.has(m)),
+    [yearSavedDraftsMap]
+  );
+
+  const unreportedMonthsForYear = useMemo(
+    () => MONTHS_ID.filter((m) => !yearSavedDraftsMap.has(m)),
+    [yearSavedDraftsMap]
+  );
+
+  // Switch periode bulan/tahun dengan isolasi data ketat (bulan belum dilaporkan WAJIB kosong/baru)
+  const handleSelectPeriod = (targetBulan: string, targetTahun: string = draft.tahun) => {
+    const cleanBulan = MONTHS_ID.includes(targetBulan) ? targetBulan : draft.bulan;
+    const cleanTahun = /^\d{4}$/.test((targetTahun || '').trim())
+      ? targetTahun.trim()
+      : draft.tahun;
+
+    if (cleanBulan === draft.bulan && cleanTahun === draft.tahun) return;
+
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    const targetDocId = uid !== 'guest' ? getDraftDocId(uid, cleanTahun, cleanBulan) : '';
+    const savedMatch = savedFirebaseDrafts.find(
+      (d) =>
+        (targetDocId && d.id === targetDocId) ||
+        (d.bulan === cleanBulan && String(d.tahun) === cleanTahun)
+    );
+
+    if (savedMatch) {
+      setDraft({
+        bulan: savedMatch.bulan,
+        tahun: String(savedMatch.tahun),
+        gradeScope: savedMatch.gradeScope || 'auto',
+        rhkRows: Array.isArray(savedMatch.rhkRows) ? savedMatch.rhkRows : [],
+        uraianKegiatan: savedMatch.uraianKegiatan || '',
+        kendala: savedMatch.kendala || '',
+        solusi: savedMatch.solusi || '',
+        photos: Array.isArray(savedMatch.photos) ? savedMatch.photos : [],
+        modulAjarFiles: Array.isArray(savedMatch.modulAjarFiles) ? savedMatch.modulAjarFiles : [],
+        skbmFiles: Array.isArray(savedMatch.skbmFiles) ? savedMatch.skbmFiles : [],
+        checklist:
+          Array.isArray(savedMatch.checklist) && savedMatch.checklist.length > 0
+            ? savedMatch.checklist
+            : createDefaultChecklist(),
+        savedAt: savedMatch.savedAt || ''
+      });
+      setLastSavedNotice(
+        `Laporan ${savedMatch.bulan} ${savedMatch.tahun} dimuat (${
+          savedMatch.savedAt || formatIndoTimestampLabel(savedMatch.updatedAt)
+        })`
+      );
+      return;
+    }
+
+    // Bulan belum pernah dilaporkan -> jangan mengambil isian dari bulan sebelumnya (mulai dari formulir kosong)
+    const blank = createBlankDraftForPeriod(cleanBulan, cleanTahun);
+    try {
+      const periodKey = getPeriodDraftStorageKey(uid, cleanTahun, cleanBulan);
+      const cached = localStorage.getItem(periodKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed.bulan === cleanBulan && String(parsed.tahun) === cleanTahun) {
+          setDraft({
+            ...blank,
+            ...parsed,
+            bulan: cleanBulan,
+            tahun: cleanTahun,
+            gradeScope: parsed.gradeScope || 'auto',
+            rhkRows: Array.isArray(parsed.rhkRows) ? parsed.rhkRows : [],
+            photos: Array.isArray(parsed.photos) ? parsed.photos : [],
+            modulAjarFiles: Array.isArray(parsed.modulAjarFiles) ? parsed.modulAjarFiles : [],
+            skbmFiles: Array.isArray(parsed.skbmFiles) ? parsed.skbmFiles : [],
+            checklist:
+              Array.isArray(parsed.checklist) && parsed.checklist.length > 0
+                ? parsed.checklist
+                : blank.checklist
+          });
+          setLastSavedNotice(
+            parsed.savedAt ? `Draft lokal ${cleanBulan} ${cleanTahun} (${parsed.savedAt})` : ''
+          );
+          return;
+        }
+      }
+    } catch {
+      // Ignore storage read error
+    }
+
+    setDraft(blank);
+    setLastSavedNotice('');
+  };
 
   // Handlers: Logo uploads (for custom Kop mode)
   const handleUploadLogo = async (
@@ -1594,11 +1815,57 @@ export default function IkiBulananView({
   const handleUpdateRhkRow = <K extends keyof RhkRow>(rowId: string, field: K, value: RhkRow[K]) => {
     setDraft((prev) => ({
       ...prev,
-      rhkRows: prev.rhkRows.map((row) => (row.id === rowId ? { ...row, [field]: value } : row))
+      rhkRows: prev.rhkRows.map((row) => {
+        if (row.id !== rowId) return row;
+        const matchedPreset = RHK_URAIAN_PRESETS.find((p) => p.text === row.rhk.trim());
+        if (field === 'target') {
+          const nextTarget = value as RhkRow['target'];
+          const nextIki =
+            matchedPreset && isPresetGeneratedIki(matchedPreset, row.iki)
+              ? matchedPreset.buildIki(nextTarget, row.satuan)
+              : row.iki;
+          return {
+            ...row,
+            target: nextTarget,
+            realisasi: nextTarget as RhkRow['realisasi'],
+            iki: nextIki
+          };
+        }
+        if (field === 'satuan') {
+          const nextSatuan = value as RhkRow['satuan'];
+          const nextIki =
+            matchedPreset && isPresetGeneratedIki(matchedPreset, row.iki)
+              ? matchedPreset.buildIki(row.target, nextSatuan)
+              : row.iki;
+          return {
+            ...row,
+            satuan: nextSatuan,
+            iki: nextIki
+          };
+        }
+        return { ...row, [field]: value };
+      })
     }));
   };
 
-  // Handler: Isi Template Otomatis (Preserves live Presensi/Nilai & Drive links + fills narrative)
+  const handleApplyRhkPreset = (rowId: string, preset: RhkPresetDefinition) => {
+    setDraft((prev) => ({
+      ...prev,
+      rhkRows: prev.rhkRows.map((row) => {
+        if (row.id !== rowId) return row;
+        return {
+          ...row,
+          rhk: preset.text,
+          satuan: preset.defaultSatuan,
+          target: preset.defaultTarget,
+          realisasi: preset.defaultTarget,
+          iki: preset.buildIki(preset.defaultTarget, preset.defaultSatuan)
+        };
+      })
+    }));
+  };
+
+  // Handler: Isi Template Otomatis (Applies standard RHK & IKI formulations + fills narrative)
   const handleFillAutoTemplate = () => {
     const tpl = getTemplateByJabatan(
       profileKop.jabatan,
@@ -1607,21 +1874,33 @@ export default function IkiBulananView({
       draft.tahun
     );
     setDraft((prev) => {
-      const canonical = buildCanonicalRhkRows(prev.rhkRows);
-      const customRows = prev.rhkRows.filter(
-        (r) =>
-          !['rhk_auto_skbm', 'rhk_auto_modul', 'rhk_auto_presensi', 'rhk_auto_nilai'].includes(r.id)
-      );
+      const canonical = buildCanonicalRhkRows([]);
+      const canonicalById = new Map(canonical.map((r) => [r.id, r]));
+      const nextRows =
+        prev.rhkRows.length === 0
+          ? canonical.slice(0, 1)
+          : prev.rhkRows.map((prevRow) => {
+              const fresh = canonicalById.get(prevRow.id);
+              if (!fresh) return prevRow;
+              return {
+                ...fresh,
+                driveUrl: prevRow.driveUrl || '',
+                driveLabel: prevRow.driveLabel || '',
+                extraDriveLinks: Array.isArray(prevRow.extraDriveLinks)
+                  ? prevRow.extraDriveLinks
+                  : []
+              };
+            });
       return {
         ...prev,
-        rhkRows: [...canonical, ...customRows],
+        rhkRows: nextRows,
         uraianKegiatan: tpl.uraianKegiatan,
         kendala: tpl.kendala,
         solusi: tpl.solusi
       };
     });
     showToast?.(
-      `Template narasi & matriks RHK (${profileKop.jabatan}) berhasil diisi dengan data Presensi & Nilai aplikasi!`,
+      `Template narasi & matriks RHK/IKI (${profileKop.jabatan}) berhasil diterapkan!`,
       'success'
     );
   };
@@ -1685,8 +1964,10 @@ export default function IkiBulananView({
 
 
 
-  // Handler: Simpan Draft secara permanen ke Firebase Firestore (+ cache lokal)
-  const handleSaveDraft = async () => {
+  // Handler: Simpan Draft secara permanen ke Supabase (+ cache lokal)
+  const handleSaveDraft = async (
+    silent = false
+  ): Promise<{ savedLocal: boolean; savedCloud: boolean; savedAtLabel: string }> => {
     const uid = activeAuth?.currentUser?.uid;
     const nowIso = new Date().toISOString();
     const savedAtLabel = `${new Date().toLocaleDateString('id-ID', {
@@ -1699,27 +1980,35 @@ export default function IkiBulananView({
     })} WIB`;
     const updatedDraft: IkiMonthlyDraft = { ...draft, savedAt: savedAtLabel };
 
+    let savedLocal = false;
     try {
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profileKop));
+      localStorage.setItem(
+        getPeriodDraftStorageKey(uid || 'guest', updatedDraft.tahun, updatedDraft.bulan),
+        JSON.stringify(updatedDraft)
+      );
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(updatedDraft));
       if (uid) {
         localStorage.setItem(`kaguci_iki_draft_active_${uid}`, JSON.stringify(updatedDraft));
       }
       setDraft(updatedDraft);
       setStorageWarning('');
+      savedLocal = true;
     } catch {
       setStorageWarning(
-        'Kapasitas penyimpanan lokal penuh. Mengutamakan penyimpanan permanen ke Firebase.'
+        'Kapasitas penyimpanan lokal penuh. Mengutamakan penyimpanan permanen ke cloud.'
       );
     }
 
-    if (!activeDb || !uid) {
+    if (!uid) {
       setLastSavedNotice(`Draft tersimpan di perangkat (${savedAtLabel})`);
-      showToast?.(
-        `Draft Laporan IKI Bulan ${draft.bulan} ${draft.tahun} tersimpan di browser.`,
-        'success'
-      );
-      return;
+      if (!silent) {
+        showToast?.(
+          `Draft Laporan IKI Bulan ${draft.bulan} ${draft.tahun} tersimpan di browser.`,
+          'success'
+        );
+      }
+      return { savedLocal, savedCloud: false, savedAtLabel };
     }
 
     const draftDocId = getDraftDocId(uid, draft.tahun, draft.bulan);
@@ -1750,7 +2039,7 @@ export default function IkiBulananView({
         'Ukuran total foto/file lampiran pada draft terlalu besar (> 5 MB). Gunakan link Google Drive untuk file besar agar draft tersimpan cepat di Supabase.',
         'error'
       );
-      return;
+      return { savedLocal, savedCloud: false, savedAtLabel };
     }
 
     setIsSavingDraft(true);
@@ -1759,33 +2048,42 @@ export default function IkiBulananView({
 
       if (!ok) {
         setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · gagal sinkron Supabase`);
-        showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi & policy RLS.', 'error');
-      } else {
-        const nextEntry: SavedIkiFirebaseDraft = {
-          ...cloudPayload,
-          id: draftDocId
-        };
-        setSavedFirebaseDrafts((prev) => {
-          const updatedList = [nextEntry, ...prev.filter((d) => d.id !== draftDocId)].sort(
-            (a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')
-          );
-          try {
-            localStorage.setItem(`kaguci_iki_drafts_list_${uid}`, JSON.stringify(updatedList));
-          } catch {
-            // Ignore local cache quota error
-          }
-          return updatedList;
-        });
-        setLastSavedNotice(`Tersimpan permanen di Supabase (${savedAtLabel})`);
+        if (!silent) {
+          showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi & policy RLS.', 'error');
+        }
+        return { savedLocal, savedCloud: false, savedAtLabel };
+      }
+
+      const nextEntry: SavedIkiFirebaseDraft = {
+        ...cloudPayload,
+        id: draftDocId
+      };
+      setSavedFirebaseDrafts((prev) => {
+        const updatedList = [nextEntry, ...prev.filter((d) => d.id !== draftDocId)].sort(
+          (a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')
+        );
+        try {
+          localStorage.setItem(`kaguci_iki_drafts_list_${uid}`, JSON.stringify(updatedList));
+        } catch {
+          // Ignore local cache quota error
+        }
+        return updatedList;
+      });
+      setLastSavedNotice(`Tersimpan permanen di Supabase (${savedAtLabel})`);
+      if (!silent) {
         showToast?.(
           `Draft Laporan IKI Bulan ${cloudPayload.bulan} ${cloudPayload.tahun} berhasil disimpan permanen di Supabase!`,
           'success'
         );
       }
+      return { savedLocal, savedCloud: true, savedAtLabel };
     } catch (err) {
       console.warn('Gagal menyimpan draft ke Supabase:', err);
       setLastSavedNotice(`Tersimpan lokal (${savedAtLabel}) · gagal sinkron Supabase`);
-      showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi atau policy RLS.', 'error');
+      if (!silent) {
+        showToast?.('Gagal menyimpan draft ke Supabase. Periksa koneksi atau policy RLS.', 'error');
+      }
+      return { savedLocal, savedCloud: false, savedAtLabel };
     } finally {
       setIsSavingDraft(false);
     }
@@ -1841,6 +2139,16 @@ export default function IkiBulananView({
         }
         return updatedList;
       });
+      const deletedDocId = getDraftDocId(uid, draft.tahun, draft.bulan);
+      if (draftId === deletedDocId) {
+        try {
+          localStorage.removeItem(getPeriodDraftStorageKey(uid, draft.tahun, draft.bulan));
+        } catch {
+          // Ignore
+        }
+        setDraft(createBlankDraftForPeriod(draft.bulan, draft.tahun));
+        setLastSavedNotice('');
+      }
       showToast?.(`Draft ${label} berhasil dihapus dari Supabase.`, 'info');
     } catch (err) {
       console.warn('Gagal menghapus draft dari Supabase:', err);
@@ -1850,32 +2158,22 @@ export default function IkiBulananView({
     }
   };
 
-  // Handler: Reset Form Bulanan
+  // Handler: Reset Form Bulanan (mempertahankan bulan & tahun aktif lalu mengosongkan seluruh isian)
   const handleConfirmResetMonthly = () => {
-    const now = new Date();
-    const fresh: IkiMonthlyDraft = {
-      bulan: MONTHS_ID[now.getMonth()],
-      tahun: String(now.getFullYear()),
-      gradeScope: 'auto',
-      rhkRows: [],
-      uraianKegiatan: '',
-      kendala: '',
-      solusi: '',
-      photos: [],
-      modulAjarFiles: [],
-      skbmFiles: [],
-      checklist: createDefaultChecklist()
-    };
+    const uid = activeAuth?.currentUser?.uid || 'guest';
+    const fresh = createBlankDraftForPeriod(draft.bulan, draft.tahun);
     setDraft(fresh);
     try {
+      localStorage.removeItem(getPeriodDraftStorageKey(uid, draft.tahun, draft.bulan));
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(fresh));
+      localStorage.removeItem(`kaguci_iki_draft_active_${uid}`);
     } catch {
       // Ignore
     }
     setShowResetConfirmModal(false);
     setLastSavedNotice('');
     showToast?.(
-      'Form laporan bulanan berhasil direset. Data Profil & Kop Instansi tetap tersimpan.',
+      `Form laporan bulan ${draft.bulan} ${draft.tahun} berhasil dikosongkan. Data Profil & Kop Instansi tetap tersimpan.`,
       'info'
     );
   };
@@ -2351,7 +2649,7 @@ export default function IkiBulananView({
 
     // 7. BLOK PENGESAHAN TANDA TANGAN (Presisi & Simetris di dalam margin A4)
     cursorY += 6;
-    ensurePageSpace(50);
+    ensurePageSpace(55);
 
     const sigBoxWidth = 68; // Lebar kotak tanda tangan kiri & kanan sama persis
     const leftSigX = marginX + 12; // 28mm (menyisakan ruang agar stempel -6mm tetap di dalam A4)
@@ -2394,7 +2692,7 @@ export default function IkiBulananView({
     const sigImageY = cursorY + maxTitleLines * 4.2 + 1;
 
     if (includeSignatures) {
-      // Kepala Sekolah + Stempel: mengikuti posisi referensi (stempel besar di kiri dari baris pertama hingga nama, TTD menyilang sisi kanan stempel)
+      // Kepala Sekolah + Stempel: sejajar simetris tepat di antara jabatan & nama tanpa menutupi nama Kepala Sekolah
       await drawKepalaSignatureAndStampPdf(doc, {
         x: leftSigX,
         sigImageY,
@@ -2402,8 +2700,8 @@ export default function IkiBulananView({
         schoolStampUrl: profileKop.schoolStampUrl,
         maxSigWidth: 48,
         maxSigHeight: 20,
-        stampWidth: 26,
-        stampMaxHeight: 26
+        stampWidth: 22,
+        stampMaxHeight: 20
       });
 
       // Pegawai yang Melaporkan: TTD PNG tepat di tengah-tengah simetris dengan teks di atas & bawahnya
@@ -2412,12 +2710,12 @@ export default function IkiBulananView({
         sigImageY,
         pegawaiSignatureUrl: profileKop.pegawaiSignatureUrl,
         maxSigWidth: 42,
-        maxSigHeight: 19,
+        maxSigHeight: 20,
         centerX: rightCenterX
       });
     }
 
-    const nameY = sigImageY + 20;
+    const nameY = sigImageY + 23.5;
     const namaAtasanStr = profileKop.namaAtasan || '(__________________________________)';
     const namaPegawaiStr = profileKop.namaPegawai || '(__________________________________)';
 
@@ -2428,21 +2726,21 @@ export default function IkiBulananView({
 
     doc.setLineWidth(0.3);
     atasanNameLines.forEach((line, i) => {
-      const yLine = nameY + i * 4.3;
+      const yLine = nameY + i * 4.1;
       doc.text(line, leftSigX, yLine);
       const lineW = Math.min(sigBoxWidth, doc.getTextWidth(line));
       doc.line(leftSigX, yLine + 0.8, leftSigX + lineW, yLine + 0.8);
     });
 
     pegawaiNameLines.forEach((line, i) => {
-      const yLine = nameY + i * 4.3;
+      const yLine = nameY + i * 4.1;
       doc.text(line, rightCenterX, yLine, { align: 'center' });
       const lineW = Math.min(sigBoxWidth, doc.getTextWidth(line));
       doc.line(rightCenterX - lineW / 2, yLine + 0.8, rightCenterX + lineW / 2, yLine + 0.8);
     });
 
     const maxNameLines = Math.max(atasanNameLines.length, pegawaiNameLines.length, 1);
-    const nipY = nameY + maxNameLines * 4.3 + 0.5;
+    const nipY = nameY + maxNameLines * 3.9 + 0.2;
     doc.setFont('times', 'normal');
     doc.setFontSize(9.2);
     const nipAtasanLines = wrapTextStrictly(
@@ -2609,15 +2907,47 @@ export default function IkiBulananView({
     };
   }, []);
 
+  // Measure preview viewport & inner A4 page stack so scaled A4 preview preserves 1:1 PDF layout on any screen width
+  useEffect(() => {
+    const stageEl = a4StageRef.current;
+    const stackEl = a4SheetStackRef.current;
+    if (!stageEl || !stackEl) return;
+
+    const A4_PX_WIDTH = 793.7; // 210mm at 96dpi
+    const updateMeasurements = () => {
+      const availableW = stageEl.clientWidth;
+      if (availableW > 0) {
+        const nextScale = Math.min(1, Math.max(0.28, (availableW - 4) / A4_PX_WIDTH));
+        setA4Scale(nextScale);
+      }
+      const stackH = stackEl.scrollHeight;
+      if (stackH > 0) {
+        setA4StackHeight(stackH);
+      }
+    };
+
+    updateMeasurements();
+    const ro = new ResizeObserver(() => updateMeasurements());
+    ro.observe(stageEl);
+    ro.observe(stackEl);
+    return () => ro.disconnect();
+  }, [viewMode, previewSubMode, draft, profileKop]);
+
   // Handler: Generate real A4 PDF via jsPDF + autoTable for Simpan PDF or Cetak (prompts signature option)
-  const runPrintOrSavePdf = async (action: 'save' | 'print', includeSignatures: boolean) => {
+  const runPrintOrSavePdf = async (
+    action: 'save' | 'print',
+    includeSignatures: boolean,
+    silent = false
+  ): Promise<{ ok: boolean; fileName?: string }> => {
     try {
       const { doc, fileName } = await buildIkiPdfDocument(includeSignatures);
 
       if (action === 'save') {
         doc.save(fileName);
-        showToast?.(`File PDF "${fileName}" berhasil diunduh!`, 'success');
-        return;
+        if (!silent) {
+          showToast?.(`File PDF "${fileName}" berhasil diunduh!`, 'success');
+        }
+        return { ok: true, fileName };
       }
 
       // Action === 'print': Cetak PDF melalui hidden iframe (kompatibel di dalam preview iframe & browser)
@@ -2666,14 +2996,53 @@ export default function IkiBulananView({
           'info'
         );
       }
+      return { ok: true, fileName };
     } catch (err) {
       console.error('PDF generation failed:', err);
-      showToast?.('Gagal membuat file PDF. Mencoba cetak halaman...', 'error');
+      if (!silent) {
+        showToast?.('Gagal membuat file PDF. Mencoba cetak halaman...', 'error');
+      }
       window.print();
+      return { ok: false };
     }
   };
 
-  const handlePrintOrSavePdf = (action: 'save' | 'print') => {
+  // Unified handler for "Laporkan": save permanently + save draft + download PDF A4
+  const handleReportAndDownloadPdf = async (includeSignatures: boolean) => {
+    setIsReporting(true);
+    try {
+      const saveResult = await handleSaveDraft(true);
+      const pdfResult = await runPrintOrSavePdf('save', includeSignatures, true);
+
+      if (saveResult.savedCloud && pdfResult.ok) {
+        showToast?.(
+          `Laporan IKI ${draft.bulan} ${draft.tahun} berhasil disimpan permanen, masuk daftar draft, dan PDF "${pdfResult.fileName}" telah diunduh!`,
+          'success'
+        );
+      } else if (pdfResult.ok && !activeAuth?.currentUser?.uid) {
+        showToast?.(
+          `Draft ${draft.bulan} ${draft.tahun} tersimpan di perangkat dan file PDF "${pdfResult.fileName}" berhasil diunduh!`,
+          'success'
+        );
+      } else if (pdfResult.ok) {
+        showToast?.(
+          `File PDF "${pdfResult.fileName}" berhasil diunduh, namun penyimpanan ke server cloud gagal. Periksa koneksi Anda.`,
+          'error'
+        );
+      } else {
+        showToast?.(
+          saveResult.savedCloud
+            ? `Laporan ${draft.bulan} ${draft.tahun} tersimpan permanen, tetapi unduhan PDF mengalami kendala.`
+            : `Gagal menyimpan laporan & mengunduh PDF. Silakan coba lagi.`,
+          'error'
+        );
+      }
+    } finally {
+      setIsReporting(false);
+    }
+  };
+
+  const handlePrintOrSavePdf = (action: 'save' | 'print' | 'report') => {
     setSigPromptAction(action);
   };
 
@@ -2947,7 +3316,7 @@ export default function IkiBulananView({
     return (
       <div
         className={`${
-          compact ? 'pt-2.5 border-t border-slate-200' : 'p-4 rounded-2xl border border-slate-200 bg-slate-50/70'
+          compact ? 'pt-3 border-t border-slate-200/80' : 'p-4 rounded-2xl border border-slate-200 bg-white'
         } space-y-2.5`}
       >
         {!compact && (
@@ -2956,19 +3325,19 @@ export default function IkiBulananView({
               <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
                 <span>Indikator #{idx + 1}</span>
                 {getRowDriveLinks(row).length > 0 && (
-                  <span className="text-[11px] font-bold text-emerald-700">
+                  <span className="text-[11px] font-bold text-[#0d5bd9]">
                     · {getRowDriveLinks(row).length} Link Drive terpasang
                   </span>
                 )}
               </div>
-              <p className="text-xs font-semibold text-slate-700 mt-0.5 leading-snug">
+              <p className="text-xs font-semibold text-slate-600 mt-0.5 leading-snug">
                 {row.rhk || 'Indikator RHK belum diisi'}
               </p>
             </div>
             <button
               type="button"
               onClick={() => handleAddExtraDriveLink(row.id)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#8dc63f] hover:bg-[#7bc025] text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-[#0d5bd9] hover:bg-[#0a46b0] text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Tambah Link</span>
@@ -2978,14 +3347,14 @@ export default function IkiBulananView({
 
         {compact && (
           <div className="flex items-center justify-between gap-2">
-            <label className="text-[11px] font-extrabold text-emerald-700 flex items-center gap-1.5">
+            <label className="text-[11px] font-extrabold text-[#0f52ba] flex items-center gap-1.5">
               <Link2 className="w-3.5 h-3.5" />
               <span>Link Bukti Dukung Google Drive</span>
             </label>
             <button
               type="button"
               onClick={() => handleAddExtraDriveLink(row.id)}
-              className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer"
+              className="text-[11px] font-bold text-[#0d5bd9] hover:underline flex items-center gap-1 cursor-pointer"
             >
               <Plus className="w-3 h-3" />
               <span>Tambah Link Lain</span>
@@ -3001,7 +3370,7 @@ export default function IkiBulananView({
               value={row.driveLabel || ''}
               onChange={(e) => handleUpdateRhkRow(row.id, 'driveLabel', e.target.value)}
               placeholder="Label (mis. SKBM / Modul / Rekap)"
-              className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-[11px] font-semibold text-slate-800 focus:border-emerald-600 outline-none"
+              className="w-full px-2.5 py-2 bg-[#f8fafc] border border-slate-200 rounded-xl text-[11px] font-semibold text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none"
             />
           </div>
           <div className="sm:col-span-8 flex items-center gap-1.5">
@@ -3010,14 +3379,14 @@ export default function IkiBulananView({
               value={row.driveUrl || ''}
               onChange={(e) => handleUpdateRhkRow(row.id, 'driveUrl', e.target.value)}
               placeholder="Tempel link Google Drive (https://drive.google.com/...)"
-              className="flex-1 min-w-0 px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-[11px] font-medium text-slate-800 focus:border-emerald-600 outline-none"
+              className="flex-1 min-w-0 px-2.5 py-2 bg-[#f8fafc] border border-slate-200 rounded-xl text-[11px] font-medium text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none"
             />
             {primaryUrlValid && (
               <a
                 href={primaryNormalized}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-2.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
+                className="px-2.5 py-2 rounded-xl bg-[#0d5bd9] hover:bg-[#0a46b0] text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
                 title="Buka & Uji Link Google Drive"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -3093,134 +3462,181 @@ export default function IkiBulananView({
   };
 
   return (
-    <div className="min-h-full bg-slate-50 font-sans text-slate-800 print:bg-white">
+    <div className="min-h-full bg-[#f4f7fb] font-sans text-slate-800 print:bg-white">
 
-      {/* Top Action & Header Bar (Uniform with My Kaguci App Theme, Hidden on Print) */}
-      <div className="max-w-[1520px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 lg:pt-8 space-y-4 print:hidden">
-        <div className="bg-white rounded-[2rem] border-2 border-slate-300 shadow-sm p-4 sm:p-6 space-y-4">
-          {/* Title Row */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              {onBack && (
-                <button
-                  type="button"
-                  onClick={onBack}
-                  className="p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition-colors shrink-0 cursor-pointer"
-                  title="Kembali ke Beranda"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
+      {/* Top Action & Header Bar (Clean Screenshot Style, Hidden on Print) */}
+      <div className="max-w-[1520px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 space-y-4 print:hidden">
+        <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-4 sm:p-5 space-y-4">
+          {/* Title Row: Full Width so Heading Never Clips */}
+          <div className="flex items-center gap-3.5 min-w-0">
+            {onBack ? (
+              <button
+                type="button"
+                onClick={onBack}
+                className="w-11 h-11 rounded-full bg-[#facc15] hover:bg-[#eab308] text-slate-900 flex items-center justify-center transition-colors shadow-xs shrink-0 cursor-pointer"
+                title="Kembali ke Beranda"
+              >
+                <ArrowLeft className="w-5 h-5 stroke-[2.5]" />
+              </button>
+            ) : (
+              <div className="w-11 h-11 rounded-full bg-[#facc15] text-slate-900 flex items-center justify-center shadow-xs shrink-0">
+                <Award className="w-5 h-5 stroke-[2.2]" />
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <h1 className="text-lg sm:text-xl lg:text-2xl font-extrabold tracking-tight text-slate-900 leading-snug">
+                Indikator Kinerja Individu
+              </h1>
+              <p className="text-[10.5px] sm:text-[11px] font-bold uppercase tracking-[0.14em] text-slate-500 mt-0.5">
+                TARGET &amp; PENCAPAIAN · IKI BULANAN ASN JAWA BARAT
+              </p>
+              {lastSavedNotice && (
+                <p className="text-[11px] text-emerald-700 font-bold mt-1">
+                  {lastSavedNotice}
+                </p>
               )}
-              <div className="w-11 h-11 rounded-2xl bg-emerald-50 border-2 border-emerald-200 flex items-center justify-center shrink-0">
-                <Award className="w-6 h-6 text-[#8dc63f]" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="text-xl sm:text-2xl lg:text-3xl font-black tracking-tight text-slate-800 truncate">
-                  IKI Bulanan ASN Jawa Barat
-                </h1>
-                {lastSavedNotice && (
-                  <p className="text-xs text-emerald-700 font-bold mt-0.5 truncate">
-                    {lastSavedNotice}
-                  </p>
-                )}
-              </div>
             </div>
           </div>
 
-          {/* Primary Toolbar Controls: Symmetrical, Equal-Height Grid */}
-          <div className="bg-slate-100 p-2 rounded-2xl border-2 border-slate-200 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-stretch">
+          {/* Bottom Header Row: Symmetrical Full-Width Buka / Tutup Pengaturan Button */}
+          <div className="pt-2.5 border-t border-slate-100">
             <button
               type="button"
-              onClick={() => setViewMode('editor')}
-              className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
-                viewMode === 'editor'
-                  ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+              onClick={() => setShowToolbarSettings((prev) => !prev)}
+              aria-expanded={showToolbarSettings}
+              className={`w-full h-10 px-4 rounded-xl text-xs font-extrabold transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer border ${
+                showToolbarSettings
+                  ? 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+                  : 'bg-[#0d5bd9] hover:bg-[#0a46b0] text-white border-[#0d5bd9] shadow-xs'
               }`}
             >
-              <Edit3 className="w-3.5 h-3.5 shrink-0" />
-              <span>Editor</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setViewMode('split')}
-              className={`hidden lg:flex w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
-                viewMode === 'split'
-                  ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Columns className="w-3.5 h-3.5 shrink-0" />
-              <span>Split</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setViewMode('preview')}
-              className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
-                viewMode === 'preview'
-                  ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Eye className="w-3.5 h-3.5 shrink-0" />
-              <span>Pratinjau A4</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isSavingDraft}
-              onClick={handleSaveDraft}
-              className="w-full h-11 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
-            >
-              {isSavingDraft ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              {showToolbarSettings ? (
+                <>
+                  <X className="w-4 h-4 shrink-0" />
+                  <span>Tutup Pengaturan</span>
+                </>
               ) : (
-                <Save className="w-3.5 h-3.5 shrink-0" />
+                <>
+                  <Settings className="w-4 h-4 shrink-0" />
+                  <span>Buka Pengaturan</span>
+                </>
               )}
-              <span>{isSavingDraft ? 'Menyimpan...' : 'Simpan Draft'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setShowSavedDraftsModal(true);
-                fetchSavedDraftsFromFirebase(false);
-              }}
-              className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-700 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-emerald-200"
-            >
-              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>Draft ({savedFirebaseDrafts.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowResetConfirmModal(true)}
-              className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-rose-200"
-            >
-              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-              <span>Reset Form</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handlePrintOrSavePdf('print')}
-              className="w-full h-11 px-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs"
-            >
-              <Printer className="w-3.5 h-3.5 shrink-0" />
-              <span>Cetak</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handlePrintOrSavePdf('save')}
-              className="w-full h-11 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 shrink-0" />
-              <span>Simpan PDF</span>
             </button>
           </div>
+
+          {/* Primary Toolbar Controls (Collapsible via Buka / Tutup Pengaturan) */}
+          {showToolbarSettings && (
+            <div className="bg-[#f4f7fb] p-3 rounded-2xl border border-slate-200/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <span className="text-[11px] font-extrabold tracking-wider text-slate-500 uppercase">
+                  Menu Pengaturan, Profil, Lampiran Drive &amp; Draft
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowToolbarSettings(false)}
+                  className="text-[11px] font-bold text-[#0f52ba] hover:underline flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Tutup Pengaturan</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 items-stretch">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEditorTab('laporan');
+                    if (viewMode !== 'split') setViewMode('split');
+                  }}
+                  className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+                    activeEditorTab === 'laporan' && viewMode !== 'preview'
+                      ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-sm shadow-blue-600/20'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+                  <span>Laporan IKI</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEditorTab('profil');
+                    if (viewMode !== 'split') setViewMode('split');
+                  }}
+                  className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+                    activeEditorTab === 'profil' && viewMode !== 'preview'
+                      ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-sm shadow-blue-600/20'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Profil &amp; Kop Surat</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEditorTab('bukti');
+                    if (viewMode !== 'split') setViewMode('split');
+                  }}
+                  className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+                    activeEditorTab === 'bukti' && viewMode !== 'preview'
+                      ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-sm shadow-blue-600/20'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Bukti Link Drive</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none tabular-nums ${
+                      activeEditorTab === 'bukti' && viewMode !== 'preview'
+                        ? 'bg-white text-[#0d5bd9]'
+                        : 'bg-[#e0f2fe] text-[#0369a1]'
+                    }`}
+                  >
+                    {totalDriveLinksCount}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setViewMode((prev) => (prev === 'preview' ? 'split' : 'preview'))
+                  }
+                  className={`w-full h-11 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+                    viewMode === 'preview'
+                      ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-sm shadow-blue-600/20'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>Pratinjau A4</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSavedDraftsModal(true);
+                    fetchSavedDraftsFromFirebase(false);
+                  }}
+                  className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-[#eff6ff] text-[#0f52ba] font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-blue-200"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span>Daftar Draft ({savedFirebaseDrafts.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowResetConfirmModal(true)}
+                  className="w-full h-11 px-2.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 font-bold text-[11px] sm:text-xs transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer border border-rose-200"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Reset Form</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -3247,108 +3663,26 @@ export default function IkiBulananView({
                 : 'max-w-4xl mx-auto w-full'
             }`}
           >
-            {/* 3-Step Workflow Tabs: Aligned, Equal-Height, Crisp & Complete Labels */}
-            <div className="bg-slate-100 rounded-2xl border-2 border-slate-200 p-2 grid grid-cols-3 gap-2 items-stretch shadow-sm">
-              <button
-                type="button"
-                onClick={() => setActiveEditorTab('profil')}
-                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
-                  activeEditorTab === 'profil'
-                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
-                }`}
-              >
-                <div className="flex items-center justify-center gap-1.5">
-                  <span
-                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
-                      activeEditorTab === 'profil'
-                        ? 'bg-white/25 text-white'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    1
-                  </span>
-                  <Building2 className="w-4 h-4 shrink-0" />
-                </div>
-                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
-                  Profil Pengguna &amp; Kop Surat
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveEditorTab('laporan')}
-                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
-                  activeEditorTab === 'laporan'
-                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
-                }`}
-              >
-                <div className="flex items-center justify-center gap-1.5">
-                  <span
-                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
-                      activeEditorTab === 'laporan'
-                        ? 'bg-white/25 text-white'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    2
-                  </span>
-                  <ClipboardList className="w-4 h-4 shrink-0" />
-                </div>
-                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
-                  Laporan IKI Bulanan
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveEditorTab('bukti')}
-                className={`w-full h-full min-h-[70px] py-2.5 px-2 sm:px-3 rounded-xl transition-all flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer border ${
-                  activeEditorTab === 'bukti'
-                    ? 'bg-[#8dc63f] text-white border-[#8dc63f] shadow-md shadow-[#8dc63f]/30'
-                    : 'bg-white text-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-slate-900'
-                }`}
-              >
-                <div className="flex items-center justify-center gap-1.5">
-                  <span
-                    className={`w-5 h-5 rounded-full text-[10px] font-black flex items-center justify-center ${
-                      activeEditorTab === 'bukti'
-                        ? 'bg-white/25 text-white'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    3
-                  </span>
-                  <Link2 className="w-4 h-4 shrink-0" />
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
-                      activeEditorTab === 'bukti'
-                        ? 'bg-white text-emerald-700'
-                        : 'bg-emerald-100 text-emerald-800'
-                    }`}
-                  >
-                    {totalDriveLinksCount}
-                  </span>
-                </div>
-                <span className="text-[11px] sm:text-xs font-extrabold leading-tight">
-                  Bukti Lampiran Link Drive
-                </span>
-              </button>
-            </div>
-
             {/* TAB 1: PENGATURAN PROFIL & KOP INSTANSI */}
             {activeEditorTab === 'profil' && (
-              <div className="bg-white rounded-2xl border-2 border-slate-300 p-5 sm:p-6 space-y-6 shadow-sm">
+              <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-6 shadow-sm">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
                   <div>
-                    <h2 className="text-lg font-bold text-slate-800 tracking-tight">
+                    <button
+                      type="button"
+                      onClick={() => setActiveEditorTab('laporan')}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#0d5bd9] hover:underline mb-2 cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                      <span>Kembali ke Laporan IKI</span>
+                    </button>
+                    <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
                       Pengaturan Profil &amp; Kop Instansi
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {isProfileLocked
                         ? 'Data tersimpan permanen dan terkunci. Klik Edit untuk mengubah data.'
-                        : 'Klik Simpan untuk mengunci input dan menyimpan permanen ke Firebase.'}
+                        : 'Klik Simpan untuk mengunci input dan menyimpan permanen ke Supabase.'}
                     </p>
                     {profileCloudStatus && (
                       <p className="text-[11px] font-bold text-emerald-700 mt-1 flex items-center gap-1">
@@ -3397,7 +3731,7 @@ export default function IkiBulananView({
                       disabled={isProfileLocked || isSavingProfile}
                       className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-colors flex items-center gap-1.5 shadow-xs cursor-pointer ${
                         !isProfileLocked
-                          ? 'bg-[#8dc63f] hover:bg-[#7bc025] text-white'
+                          ? 'bg-[#0d5bd9] hover:bg-[#0a46b0] text-white'
                           : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none'
                       }`}
                     >
@@ -3413,8 +3747,8 @@ export default function IkiBulananView({
 
                 {/* Data Instansi & Pilihan Kop Surat */}
                 <div className="space-y-4">
-                  <h3 className="text-xs font-extrabold text-emerald-700 uppercase tracking-wider flex items-center gap-1.5">
-                    <Building2 className="w-4 h-4 text-[#8dc63f]" />
+                  <h3 className="text-xs font-extrabold text-[#0f52ba] uppercase tracking-wider flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-[#0d5bd9]" />
                     <span>A. Kop Surat &amp; Data Instansi</span>
                   </h3>
 
@@ -3424,18 +3758,18 @@ export default function IkiBulananView({
                       type="button"
                       disabled={isProfileLocked}
                       onClick={() => setProfileKop((p) => ({ ...p, useCustomKop: false }))}
-                      className={`p-3 rounded-xl border-2 text-left transition-colors ${
+                      className={`p-3 rounded-xl border text-left transition-colors ${
                         isProfileLocked ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer'
                       } ${
                         !profileKop.useCustomKop
-                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          ? 'bg-[#0d5bd9] text-white border-[#0d5bd9]'
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
                       <p className="text-xs font-extrabold">Kop Surat Resmi Sekolah (Bawaan)</p>
                       <p
                         className={`text-[11px] mt-0.5 ${
-                          !profileKop.useCustomKop ? 'text-emerald-50' : 'text-slate-500'
+                          !profileKop.useCustomKop ? 'text-blue-100' : 'text-slate-500'
                         }`}
                       >
                         Menggunakan Kop Surat yang sudah ada di aplikasi.
@@ -3445,18 +3779,18 @@ export default function IkiBulananView({
                       type="button"
                       disabled={isProfileLocked}
                       onClick={() => setProfileKop((p) => ({ ...p, useCustomKop: true }))}
-                      className={`p-3 rounded-xl border-2 text-left transition-colors ${
+                      className={`p-3 rounded-xl border text-left transition-colors ${
                         isProfileLocked ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer'
                       } ${
                         profileKop.useCustomKop
-                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          ? 'bg-[#0d5bd9] text-white border-[#0d5bd9]'
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
                       <p className="text-xs font-extrabold">Kop Surat Kustom (Edit Manual)</p>
                       <p
                         className={`text-[11px] mt-0.5 ${
-                          profileKop.useCustomKop ? 'text-emerald-50' : 'text-slate-500'
+                          profileKop.useCustomKop ? 'text-blue-100' : 'text-slate-500'
                         }`}
                       >
                         Ubah teks instansi &amp; upload logo Pemprov/Sekolah sendiri.
@@ -4057,7 +4391,7 @@ export default function IkiBulananView({
                       disabled={isProfileLocked || isSavingProfile}
                       className={`px-5 py-2.5 rounded-xl text-xs font-extrabold transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer ${
                         !isProfileLocked
-                          ? 'bg-[#8dc63f] hover:bg-[#7bc025] text-white'
+                          ? 'bg-[#0d5bd9] hover:bg-[#0a46b0] text-white'
                           : 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none'
                       }`}
                     >
@@ -4073,267 +4407,280 @@ export default function IkiBulananView({
               </div>
             )}
 
-            {/* TAB 2: FORM INPUT LAPORAN IKI BULANAN */}
-            {activeEditorTab === 'laporan' && (
-              <div className="bg-white rounded-2xl border-2 border-slate-300 p-5 sm:p-6 space-y-6 shadow-sm">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
-                  <div>
-                    <h2 className="text-lg font-bold text-slate-800 tracking-tight">
-                      Form Input Laporan IKI Bulanan
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Data Presensi &amp; Input Nilai Siswa otomatis masuk ke Matriks RHK &amp; IKI.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleFillAutoTemplate}
-                    className="px-3.5 py-2 rounded-xl bg-[#8dc63f] hover:bg-[#7bc025] text-white text-xs font-extrabold transition-colors flex items-center justify-center gap-1.5 shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Sparkles className="w-4 h-4 text-white" />
-                    <span>Isi Template Otomatis</span>
-                  </button>
-                </div>
+            {/* TAB 2: FORM INPUT LAPORAN IKI BULANAN (Screenshot-Inspired Clean Design) */}
+            {activeEditorTab === 'laporan' && (() => {
+              const isCurrentMonthReported = yearSavedDraftsMap.has(draft.bulan);
 
-                {/* Periode Bulan & Tahun */}
-                <div className="grid grid-cols-2 gap-3.5">
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-700">Periode Bulan</label>
-                    <select
-                      value={draft.bulan}
-                      onChange={(e) => setDraft((p) => ({ ...p, bulan: e.target.value }))}
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:border-emerald-600 focus:bg-white outline-none"
-                    >
-                      {MONTHS_ID.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-700">Tahun</label>
-                    <select
-                      value={draft.tahun}
-                      onChange={(e) => setDraft((p) => ({ ...p, tahun: e.target.value }))}
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-800 tabular-nums focus:border-emerald-600 focus:bg-white outline-none"
-                    >
-                      {yearOptions.map((y) => (
-                        <option key={y} value={y}>
-                          {y}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Firebase Cloud Draft Status & Quick Load Bar */}
-                {(() => {
-                  const uid = activeAuth?.currentUser?.uid;
-                  const targetDocId = uid ? getDraftDocId(uid, draft.tahun, draft.bulan) : '';
-                  const matchingCloudDraft = targetDocId
-                    ? savedFirebaseDrafts.find((d) => d.id === targetDocId)
-                    : undefined;
-                  return (
-                    <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <Cloud className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-extrabold text-slate-800">
-                            {matchingCloudDraft
-                              ? `Draft ${draft.bulan} ${draft.tahun} Tersimpan di Firebase`
-                              : 'Penyimpanan Draft Permanen Firebase'}
-                          </p>
-                          <p className="text-[11px] text-slate-600 leading-snug">
-                            {matchingCloudDraft
-                              ? `Terakhir disimpan: ${
-                                  matchingCloudDraft.savedAt ||
-                                  formatIndoTimestampLabel(matchingCloudDraft.updatedAt)
-                                }.`
-                              : 'Klik "Simpan Draft" untuk menyimpan permanen ke Firebase agar bisa diambil & diedit kapan saja.'}
-                          </p>
-                        </div>
+              return (
+                <div className="space-y-5">
+                  {/* Card 1: Pilih Periode Pelaporan (Sesuai Screenshot) */}
+                  <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-5 sm:p-6 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
+                          Pilih Periode Pelaporan
+                        </h2>
+                        <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                          Pilih bulan untuk melihat indikator aktif dan status pelaporan ({reportedMonthsForYear.length}/12 bulan dilaporkan).
+                        </p>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {matchingCloudDraft && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <label
+                          htmlFor="iki-year-select"
+                          className="text-[11px] font-bold text-slate-500 uppercase tracking-wider"
+                        >
+                          Tahun
+                        </label>
+                        <select
+                          id="iki-year-select"
+                          value={draft.tahun}
+                          onChange={(e) => handleSelectPeriod(draft.bulan, e.target.value)}
+                          className="px-3 py-1.5 bg-[#f4f7fb] border border-slate-200 rounded-xl text-xs font-extrabold text-slate-900 tabular-nums focus:border-[#0d5bd9] focus:bg-white outline-none cursor-pointer"
+                        >
+                          {yearOptions.map((y) => (
+                            <option key={y} value={y}>
+                              {y}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Sky-Blue Full-Width Period Banner */}
+                    <div className="bg-[#e0f2fe] border border-[#bae6fd] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs sm:text-sm font-black tracking-[0.14em] text-[#0369a1] uppercase">
+                        {draft.bulan.toUpperCase()} {draft.tahun}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-extrabold tracking-wide uppercase ${
+                          isCurrentMonthReported
+                            ? 'bg-[#d1fae5] text-[#065f46]'
+                            : 'bg-[#fef3c7] text-[#92400e]'
+                        }`}
+                      >
+                        {isCurrentMonthReported ? (
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <Clock className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>{isCurrentMonthReported ? 'Sudah Dilaporkan' : 'Belum Dilaporkan'}</span>
+                      </span>
+                    </div>
+
+                    {/* Centered Refresh Trigger */}
+                    <div className="flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => fetchSavedDraftsFromFirebase(false)}
+                        disabled={isLoadingFirebaseDrafts}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[#0f52ba] hover:text-[#0d5bd9] hover:bg-[#eff6ff] text-xs font-extrabold tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isLoadingFirebaseDrafts ? 'animate-spin' : ''}`}
+                        />
+                        <span>{isLoadingFirebaseDrafts ? 'MEMUAT...' : 'REFRESH'}</span>
+                      </button>
+                    </div>
+
+                    {/* 12 Month Cards: Jan - Des (Menandai Bulan Sudah vs Belum Dilaporkan) */}
+                    <div className="flex gap-2.5 overflow-x-auto pb-1.5 sm:grid sm:grid-cols-6 sm:overflow-visible sm:pb-0">
+                      {MONTHS_ID.map((monthName, idx) => {
+                        const shortLabel = MONTH_SHORT_LABELS[idx] || monthName.slice(0, 3);
+                        const isSelected = draft.bulan === monthName;
+                        const isReported = yearSavedDraftsMap.has(monthName);
+
+                        return (
+                          <button
+                            key={monthName}
+                            type="button"
+                            onClick={() => handleSelectPeriod(monthName, draft.tahun)}
+                            title={`${monthName} ${draft.tahun} — ${
+                              isReported ? 'Sudah dilaporkan' : 'Belum dilaporkan (formulir kosong)'
+                            }`}
+                            className={`min-w-[78px] sm:min-w-0 px-2.5 py-3 rounded-2xl border transition-all flex flex-col items-center justify-center text-center gap-1 shrink-0 cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-md shadow-blue-600/20'
+                                : isReported
+                                ? 'bg-white text-slate-900 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/40'
+                                : 'bg-[#f8fafc] text-slate-700 border-slate-200 hover:border-[#0d5bd9]/40 hover:bg-white'
+                            }`}
+                          >
+                            <span
+                              className={`text-[9px] font-bold tracking-[0.16em] uppercase ${
+                                isSelected ? 'text-blue-100' : 'text-slate-400'
+                              }`}
+                            >
+                              BULAN
+                            </span>
+                            <span className="text-sm sm:text-base font-extrabold leading-tight">
+                              {shortLabel}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold mt-0.5 ${
+                                isSelected
+                                  ? isReported
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-amber-300/25 text-amber-100'
+                                  : isReported
+                                  ? 'bg-[#d1fae5] text-[#065f46]'
+                                  : 'bg-[#fef3c7] text-[#92400e]'
+                              }`}
+                            >
+                              {isReported ? (
+                                <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+                              ) : (
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                              )}
+                              <span>{isReported ? 'Sudah' : 'Belum'}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Quick Unreported Months Helper */}
+                    {unreportedMonthsForYear.length > 0 && (
+                      <div className="rounded-2xl bg-[#fffbeb] border border-[#fde68a] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-amber-900 leading-snug">
+                          Belum dilaporkan ({unreportedMonthsForYear.length} bulan):{' '}
+                          <span className="font-extrabold">
+                            {unreportedMonthsForYear
+                              .map((m) => MONTH_SHORT_LABELS[MONTHS_ID.indexOf(m)])
+                              .join(', ')}
+                          </span>
+                          . Mengklik bulan yang belum dilaporkan akan membuka formulir kosong.
+                        </p>
+                        {isCurrentMonthReported && (
                           <button
                             type="button"
-                            onClick={() => handleLoadDraftFromFirebase(matchingCloudDraft)}
-                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            onClick={() => handleSelectPeriod(unreportedMonthsForYear[0], draft.tahun)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold whitespace-nowrap cursor-pointer shrink-0"
                           >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Muat Draft Ini</span>
+                            Isi {unreportedMonthsForYear[0]}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowSavedDraftsModal(true);
-                            fetchSavedDraftsFromFirebase(false);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Semua Draft ({savedFirebaseDrafts.length})</span>
-                        </button>
                       </div>
-                    </div>
-                  );
-                })()}
+                    )}
 
-                {/* Live Summary Card: Data Aplikasi (Presensi, Nilai, Modul Ajar, SKBM) */}
-                <div className="p-4 rounded-2xl border border-emerald-200 bg-slate-50 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-                        <RefreshCw className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Integrasi Data Aplikasi ({draft.bulan} {draft.tahun})</span>
-                      </p>
-                      <p className="text-[10.5px] text-slate-500 mt-0.5">
-                        Terhubung ke {classList.length} kelas &amp; {students.length} siswa terdaftar
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleSyncAppDataToMatrix}
-                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>Sinkronkan ke Matriks RHK</span>
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
-                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-sky-700">
-                        <Users className="w-3.5 h-3.5" />
-                        <span>Presensi Siswa</span>
-                      </div>
-                      <p className="text-sm font-black text-slate-900 tabular-nums">
-                        {appMetrics.attendanceRate}% Hadir
-                      </p>
-                      <p className="text-[10.5px] text-slate-500 leading-tight">
-                        {appMetrics.monthlySessionsCount} pertemuan ({appMetrics.hadirEffective}/{appMetrics.totalAttendanceRecords} catatan)
-                      </p>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-700">
-                          <GraduationCap className="w-3.5 h-3.5" />
-                          <span>Input Nilai Siswa</span>
-                        </div>
-                      </div>
-                      <p className="text-sm font-black text-slate-900 tabular-nums">
-                        {appMetrics.gradeCompletenessPct}% Terinput
-                      </p>
-                      <p className="text-[10.5px] text-slate-500 leading-tight">
-                        {appMetrics.assignmentsCount} tugas/evaluasi · Rata-rata: {appMetrics.avgGradeScore}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Sumber Filter Nilai + Quick Status File SKBM & Modul Ajar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
-                    <div className="flex items-center gap-1.5 text-[11px]">
-                      <span className="font-bold text-slate-600">Cakupan Nilai:</span>
-                      <select
-                        value={draft.gradeScope}
-                        onChange={(e) =>
-                          setDraft((p) => ({
-                            ...p,
-                            gradeScope: e.target.value as IkiMonthlyDraft['gradeScope']
-                          }))
-                        }
-                        className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-[11px] font-bold text-slate-800 outline-none focus:border-emerald-600"
+                    {/* 3 Pastel-Icon Status Summary Boxes */}
+                    <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (unreportedMonthsForYear.length > 0) {
+                            handleSelectPeriod(unreportedMonthsForYear[0], draft.tahun);
+                          }
+                        }}
+                        disabled={unreportedMonthsForYear.length === 0}
+                        className="rounded-2xl border border-slate-200 bg-white hover:border-amber-300 disabled:hover:border-slate-200 p-3 sm:p-4 text-center transition-colors cursor-pointer disabled:cursor-default"
                       >
-                        <option value="auto">
-                          Otomatis ({appMetrics.monthlyAssignmentsCount > 0 ? 'Bulan Terpilih' : 'Semua Data Nilai'})
-                        </option>
-                        <option value="month">
-                          Khusus Bulan {draft.bulan} ({appMetrics.monthlyAssignmentsCount})
-                        </option>
-                        <option value="all">
-                          Semua Data Input Nilai ({appMetrics.overallAssignmentsCount})
-                        </option>
-                      </select>
+                        <div className="w-10 h-10 rounded-full bg-[#fef3c7] text-[#d97706] mx-auto flex items-center justify-center">
+                          <Clock className="w-5 h-5" />
+                        </div>
+                        <p className="text-xl font-black text-slate-900 tabular-nums mt-2">
+                          {unreportedMonthsForYear.length}
+                        </p>
+                        <p className="text-[10px] font-bold tracking-[0.08em] text-slate-500 uppercase mt-0.5">
+                          BELUM LAPOR
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSavedDraftsModal(true);
+                          fetchSavedDraftsFromFirebase(false);
+                        }}
+                        className="rounded-2xl border border-slate-200 bg-white hover:border-emerald-300 p-3 sm:p-4 text-center transition-colors cursor-pointer"
+                      >
+                        <div className="w-10 h-10 rounded-full bg-[#d1fae5] text-[#059669] mx-auto flex items-center justify-center">
+                          <CheckCircle2 className="w-5 h-5" />
+                        </div>
+                        <p className="text-xl font-black text-slate-900 tabular-nums mt-2">
+                          {reportedMonthsForYear.length}
+                        </p>
+                        <p className="text-[10px] font-bold tracking-[0.08em] text-slate-500 uppercase mt-0.5">
+                          SUDAH LAPOR
+                        </p>
+                      </button>
+
+                      <div className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 text-center">
+                        <div className="w-10 h-10 rounded-full bg-[#e0f2fe] text-[#0369a1] mx-auto flex items-center justify-center">
+                          <AlertCircle className="w-5 h-5" />
+                        </div>
+                        <p className="text-xl font-black text-slate-900 tabular-nums mt-2">
+                          {draft.rhkRows.length}
+                        </p>
+                        <p className="text-[10px] font-bold tracking-[0.08em] text-slate-500 uppercase mt-0.5">
+                          INDIKATOR
+                        </p>
+                      </div>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveEditorTab('bukti')}
-                      className="text-[11px] font-extrabold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer"
-                    >
-                      <Link2 className="w-3 h-3" />
-                      <span>Kelola Link Drive Bukti ({totalDriveLinksCount} terlampir)</span>
-                    </button>
                   </div>
-                </div>
 
-                {/* Tabel Dinamis RHK & IKI */}
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  {/* Section 2 Header: Daftar Indikator */}
+                  <div className="flex flex-wrap items-end justify-between gap-3 px-1">
                     <div>
-                      <h3 className="text-xs font-extrabold text-emerald-700 uppercase tracking-wider">
-                        Matriks Rencana Hasil Kerja (RHK) &amp; IKI
-                      </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Rata-rata capaian saat ini:{' '}
-                        <span className="font-extrabold text-emerald-700 tabular-nums">{averageCapaian}%</span>
+                      <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
+                        Daftar Indikator
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {draft.rhkRows.length} indikator ditemukan untuk {draft.bulan} {draft.tahun} · Rata-rata capaian{' '}
+                        <span className="font-extrabold text-[#0d5bd9] tabular-nums">{averageCapaian}%</span>
+                      </p>
+                      <p className="text-[10.5px] font-extrabold tracking-[0.14em] text-slate-500 uppercase mt-1">
+                        {draft.rhkRows.length} ITEM
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleAddRhkRow}
-                      className="px-3 py-1.5 rounded-lg bg-[#8dc63f] hover:bg-[#7bc025] text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Tambah Baris</span>
-                    </button>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleFillAutoTemplate}
+                        className="px-3.5 py-2 rounded-xl bg-[#0d5bd9] hover:bg-[#0a46b0] text-white text-xs font-extrabold transition-colors flex items-center gap-1.5 shadow-xs whitespace-nowrap cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Isi Template Otomatis</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddRhkRow}
+                        className="px-3 py-2 rounded-xl bg-white hover:bg-[#eff6ff] text-[#0d5bd9] border border-blue-200 text-xs font-extrabold transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Tambah Baris</span>
+                      </button>
+                    </div>
                   </div>
 
+                  {/* Matriks RHK & IKI Indicator Cards */}
                   <div className="space-y-3">
                     {draft.rhkRows.map((row, idx) => {
                       const pct = getRowPercentage(row);
-                      const sourceLabel =
-                        row.sourceKey === 'presensi'
-                          ? 'Tersinkron Presensi Aplikasi'
-                          : row.sourceKey === 'nilai'
-                          ? 'Tersinkron Input Nilai Siswa'
-                          : row.sourceKey === 'modul'
-                          ? 'Terkait Modul Ajar / RPP'
-                          : row.sourceKey === 'skbm'
-                          ? 'Terkait SKBM Mengajar'
-                          : '';
 
                       return (
                         <div
                           key={row.id}
-                          className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3"
+                          className="bg-white rounded-3xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-3"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-extrabold text-slate-800">
+                              <span className="px-2.5 py-1 rounded-lg bg-[#eff6ff] text-[#0f52ba] text-[11px] font-extrabold tracking-wide uppercase">
                                 Indikator #{idx + 1}
                               </span>
-                              {sourceLabel && (
-                                <span className="text-[10px] font-bold text-emerald-700">
-                                  · {sourceLabel}
-                                </span>
-                              )}
                             </div>
-                            <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-2.5">
                               <span
-                                className={`text-xs font-extrabold tabular-nums ${
+                                className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold tabular-nums ${
                                   pct >= 100
-                                    ? 'text-emerald-700'
+                                    ? 'bg-[#d1fae5] text-[#065f46]'
                                     : pct >= 75
-                                    ? 'text-amber-600'
-                                    : 'text-rose-600'
+                                    ? 'bg-[#fef3c7] text-[#92400e]'
+                                    : 'bg-rose-50 text-rose-700'
                                 }`}
                               >
-                                Capaian: {pct}%
+                                Capaian {pct}%
                               </span>
                               <button
                                 type="button"
@@ -4346,34 +4693,80 @@ export default function IkiBulananView({
                             </div>
                           </div>
 
-                          <div className="space-y-2">
+                          <div className="space-y-2.5">
                             <div>
-                              <label className="text-[11px] font-bold text-slate-600">Uraian RHK</label>
+                              <label className="block text-[11px] font-bold text-slate-600">Uraian RHK</label>
+                              <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5">
+                                {RHK_URAIAN_PRESETS.map((preset) => {
+                                  const isSelected = row.rhk.trim() === preset.text;
+                                  return (
+                                    <button
+                                      key={preset.id}
+                                      type="button"
+                                      onClick={() => handleApplyRhkPreset(row.id, preset)}
+                                      className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold transition-colors border cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-[#0d5bd9] text-white border-[#0d5bd9] shadow-xs'
+                                          : 'bg-[#f4f7fb] hover:bg-[#eff6ff] text-slate-700 hover:text-[#0d5bd9] border-slate-200 hover:border-blue-200'
+                                      }`}
+                                      title={preset.text}
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                               <textarea
-                                rows={2}
+                                rows={3}
                                 value={row.rhk}
                                 onChange={(e) => handleUpdateRhkRow(row.id, 'rhk', e.target.value)}
-                                placeholder="Tuliskan Rencana Hasil Kerja..."
-                                className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:border-emerald-600 outline-none resize-y"
+                                placeholder="Pilih salah satu template di atas atau tuliskan Rencana Hasil Kerja..."
+                                className="w-full px-3 py-2 bg-[#f8fafc] border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none resize-y"
                               />
                             </div>
                             <div>
-                              <label className="text-[11px] font-bold text-slate-600">
-                                Indikator Kinerja Individu (IKI)
-                              </label>
+                              {(() => {
+                                const matchedPreset = RHK_URAIAN_PRESETS.find(
+                                  (p) => p.text === row.rhk.trim()
+                                );
+                                const expectedIki = matchedPreset
+                                  ? matchedPreset.buildIki(row.target, row.satuan)
+                                  : '';
+                                const needsSyncButton =
+                                  Boolean(matchedPreset) && row.iki.trim() !== expectedIki;
+
+                                return (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <label className="block text-[11px] font-bold text-slate-600">
+                                      Indikator Kinerja Individu (IKI)
+                                    </label>
+                                    {needsSyncButton && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleUpdateRhkRow(row.id, 'iki', expectedIki)
+                                        }
+                                        className="text-[10.5px] font-bold text-[#0d5bd9] hover:underline cursor-pointer"
+                                      >
+                                        Terapkan IKI Standar
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               <textarea
-                                rows={2}
+                                rows={3}
                                 value={row.iki}
                                 onChange={(e) => handleUpdateRhkRow(row.id, 'iki', e.target.value)}
                                 placeholder="Tuliskan ukuran keberhasilan / indikator..."
-                                className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:border-emerald-600 outline-none resize-y"
+                                className="mt-1 w-full px-3 py-2 bg-[#f8fafc] border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none resize-y"
                               />
                             </div>
                           </div>
 
                           <div className="grid grid-cols-3 gap-2.5">
                             <div>
-                              <label className="text-[11px] font-bold text-slate-600">Satuan</label>
+                              <label className="block text-[11px] font-bold text-slate-600 leading-4">Satuan</label>
                               <select
                                 value={row.satuan}
                                 onChange={(e) =>
@@ -4383,7 +4776,7 @@ export default function IkiBulananView({
                                     e.target.value as RhkRow['satuan']
                                   )
                                 }
-                                className="mt-1 w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 focus:border-emerald-600 outline-none"
+                                className="mt-1 w-full h-9 px-2.5 bg-[#f8fafc] border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none"
                               >
                                 {SATUAN_OPTIONS.map((s) => (
                                   <option key={s} value={s}>
@@ -4393,7 +4786,7 @@ export default function IkiBulananView({
                               </select>
                             </div>
                             <div>
-                              <label className="text-[11px] font-bold text-slate-600">Target</label>
+                              <label className="block text-[11px] font-bold text-slate-600 leading-4">Target</label>
                               <input
                                 type="number"
                                 min="0"
@@ -4406,24 +4799,19 @@ export default function IkiBulananView({
                                     e.target.value === '' ? '' : Number(e.target.value)
                                   )
                                 }
-                                className="mt-1 w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 tabular-nums focus:border-emerald-600 outline-none"
+                                className="mt-1 w-full h-9 px-2.5 bg-[#f8fafc] border border-slate-200 rounded-xl text-xs font-bold text-slate-800 tabular-nums focus:border-[#0d5bd9] focus:bg-white outline-none"
                               />
                             </div>
                             <div>
-                              <label className="text-[11px] font-bold text-slate-600">Realisasi</label>
+                              <label className="block text-[11px] font-bold text-slate-600 leading-4">
+                                Realisasi
+                              </label>
                               <input
                                 type="number"
-                                min="0"
-                                step="any"
-                                value={row.realisasi}
-                                onChange={(e) =>
-                                  handleUpdateRhkRow(
-                                    row.id,
-                                    'realisasi',
-                                    e.target.value === '' ? '' : Number(e.target.value)
-                                  )
-                                }
-                                className="mt-1 w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 tabular-nums focus:border-emerald-600 outline-none"
+                                readOnly
+                                value={row.target}
+                                className="mt-1 w-full h-9 px-2.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 tabular-nums outline-none cursor-default"
+                                title="Realisasi otomatis mengambil nilai Target Kinerja"
                               />
                             </div>
                           </div>
@@ -4434,191 +4822,199 @@ export default function IkiBulananView({
                       );
                     })}
                   </div>
-                </div>
 
-                {/* Form Narasi Pelaksanaan Kegiatan */}
-                <div className="space-y-5 pt-4 border-t border-slate-200">
-                  <div>
-                    <h3 className="text-xs font-extrabold text-emerald-700 uppercase tracking-wider">
-                      Narasi Pelaksanaan, Kendala &amp; Solusi
-                    </h3>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      Klik opsi cepat guru mata pelajaran di bawah untuk menambahkan/menghapus poin otomatis, atau ketik/edit manual langsung pada kotak teks.
-                    </p>
-                  </div>
+                  {/* Form Narasi Pelaksanaan Kegiatan */}
+                  <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-5 sm:p-6 space-y-4">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900 tracking-tight">
+                        Narasi Pelaksanaan, Kendala &amp; Solusi
+                      </h3>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Buka Pilihan Cepat untuk menambah poin otomatis atau ketik langsung laporan bulan {draft.bulan} {draft.tahun}.
+                      </p>
+                    </div>
 
-                  {(
-                    [
-                      {
-                        key: 'uraian' as const,
-                        field: 'uraianKegiatan' as const,
-                        title: 'Uraian Pelaksanaan Kegiatan',
-                        placeholder:
-                          'Pilih dari daftar opsi cepat di atas atau ketik manual ringkasan kegiatan KBM, presensi, asesmen, dan perangkat ajar...',
-                        rows: 5,
-                        presets: guruNarrativePresets.uraian,
-                        accentBorder: 'border-sky-200',
-                        accentText: 'text-sky-700'
-                      },
-                      {
-                        key: 'kendala' as const,
-                        field: 'kendala' as const,
-                        title: 'Kendala yang Dihadapi',
-                        placeholder:
-                          'Pilih dari daftar opsi kendala di atas atau tuliskan manual hambatan teknis/non-teknis selama KBM...',
-                        rows: 4,
-                        presets: guruNarrativePresets.kendala,
-                        accentBorder: 'border-amber-200',
-                        accentText: 'text-amber-700'
-                      },
-                      {
-                        key: 'solusi' as const,
-                        field: 'solusi' as const,
-                        title: 'Solusi / Tindak Lanjut',
-                        placeholder:
-                          'Pilih dari daftar opsi solusi di atas atau tuliskan manual langkah perbaikan dan tindak lanjut...',
-                        rows: 4,
-                        presets: guruNarrativePresets.solusi,
-                        accentBorder: 'border-emerald-200',
-                        accentText: 'text-emerald-700'
-                      }
-                    ] as const
-                  ).map((section) => {
-                    const currentVal = draft[section.field] || '';
-                    const searchQuery = quickPickSearch[section.key].trim().toLowerCase();
-                    const filteredPresets = searchQuery
-                      ? section.presets.filter(
-                          (p) =>
-                            p.label.toLowerCase().includes(searchQuery) ||
-                            p.text.toLowerCase().includes(searchQuery)
-                        )
-                      : section.presets;
-                    const selectedCount = section.presets.filter((p) =>
-                      currentVal.includes(p.text)
-                    ).length;
-                    const isOpen = openQuickPick[section.key];
+                    {(
+                      [
+                        {
+                          key: 'uraian' as const,
+                          field: 'uraianKegiatan' as const,
+                          title: 'Uraian Pelaksanaan Kegiatan',
+                          placeholder:
+                            'Tuliskan atau pilih poin pelaksanaan KBM, presensi, asesmen, dan perangkat ajar bulan ini...',
+                          rows: 4,
+                          presets: guruNarrativePresets.uraian,
+                          accentBorder: 'border-blue-100',
+                          accentText: 'text-[#0f52ba]'
+                        },
+                        {
+                          key: 'kendala' as const,
+                          field: 'kendala' as const,
+                          title: 'Kendala yang Dihadapi',
+                          placeholder:
+                            'Tuliskan atau pilih hambatan teknis/non-teknis selama KBM (kosongkan jika tidak ada)...',
+                          rows: 3,
+                          presets: guruNarrativePresets.kendala,
+                          accentBorder: 'border-amber-100',
+                          accentText: 'text-amber-700'
+                        },
+                        {
+                          key: 'solusi' as const,
+                          field: 'solusi' as const,
+                          title: 'Solusi / Tindak Lanjut',
+                          placeholder:
+                            'Tuliskan atau pilih langkah perbaikan dan tindak lanjut...',
+                          rows: 3,
+                          presets: guruNarrativePresets.solusi,
+                          accentBorder: 'border-emerald-100',
+                          accentText: 'text-emerald-700'
+                        }
+                      ] as const
+                    ).map((section) => {
+                      const currentVal = draft[section.field] || '';
+                      const searchQuery = quickPickSearch[section.key].trim().toLowerCase();
+                      const filteredPresets = searchQuery
+                        ? section.presets.filter(
+                            (p) =>
+                              p.label.toLowerCase().includes(searchQuery) ||
+                              p.text.toLowerCase().includes(searchQuery)
+                          )
+                        : section.presets;
+                      const selectedCount = section.presets.filter((p) =>
+                        currentVal.includes(p.text)
+                      ).length;
+                      const isOpen = openQuickPick[section.key];
 
-                    return (
-                      <div
-                        key={section.key}
-                        className={`p-3.5 rounded-2xl border ${section.accentBorder} bg-slate-50/70 space-y-2.5`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-extrabold text-slate-800">
-                            {section.title}
-                          </label>
-                          <div className="flex items-center gap-2">
-                            {currentVal.trim() !== '' && (
+                      return (
+                        <div
+                          key={section.key}
+                          className={`p-3.5 rounded-2xl border ${section.accentBorder} bg-[#f8fafc] space-y-2.5`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="text-xs font-extrabold text-slate-800">
+                              {section.title}
+                            </label>
+                            <div className="flex items-center gap-2">
+                              {currentVal.trim() !== '' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDraft((p) => ({ ...p, [section.field]: '' }))
+                                  }
+                                  className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                >
+                                  Bersihkan
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setDraft((p) => ({ ...p, [section.field]: '' }))
+                                  setOpenQuickPick((prev) => ({
+                                    ...prev,
+                                    [section.key]: !prev[section.key]
+                                  }))
                                 }
-                                className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                className={`px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-[#0d5bd9] text-[11px] font-bold ${section.accentText} flex items-center gap-1 cursor-pointer`}
                               >
-                                Bersihkan
+                                <span>
+                                  Pilihan Cepat ({section.presets.length}
+                                  {selectedCount > 0 ? ` · ${selectedCount} dipilih` : ''})
+                                </span>
+                                {isOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOpenQuickPick((prev) => ({
-                                  ...prev,
-                                  [section.key]: !prev[section.key]
-                                }))
-                              }
-                              className={`px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-[11px] font-bold ${section.accentText} flex items-center gap-1 cursor-pointer`}
-                            >
-                              <span>
-                                Pilihan Cepat ({section.presets.length} Opsi
-                                {selectedCount > 0 ? ` · ${selectedCount} dipilih` : ''})
-                              </span>
-                              {isOpen ? (
-                                <ChevronUp className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
-
-                        {isOpen && (
-                          <div className="bg-white rounded-xl border border-slate-200 p-2.5 space-y-2">
-                            <input
-                              type="text"
-                              value={quickPickSearch[section.key]}
-                              onChange={(e) =>
-                                setQuickPickSearch((prev) => ({
-                                  ...prev,
-                                  [section.key]: e.target.value
-                                }))
-                              }
-                              placeholder={`Cari pilihan cepat ${section.title.toLowerCase()}...`}
-                              className="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-medium text-slate-800 focus:border-emerald-600 focus:bg-white outline-none"
-                            />
-                            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                              {filteredPresets.length === 0 ? (
-                                <p className="text-[11px] text-slate-500 text-center py-3">
-                                  Tidak ada opsi yang cocok dengan pencarian Anda.
-                                </p>
-                              ) : (
-                                filteredPresets.map((opt) => {
-                                  const isSelected = currentVal.includes(opt.text);
-                                  return (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={() =>
-                                        toggleQuickPickOption(section.field, opt.text)
-                                      }
-                                      className={`w-full text-left p-2.5 rounded-lg border transition-colors flex items-start gap-2 cursor-pointer ${
-                                        isSelected
-                                          ? 'bg-emerald-50/80 border-emerald-600 text-slate-900'
-                                          : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100 text-slate-700'
-                                      }`}
-                                    >
-                                      {isSelected ? (
-                                        <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                                      ) : (
-                                        <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
-                                      )}
-                                      <div className="min-w-0 flex-1">
-                                        <p className="text-[11px] font-extrabold text-slate-800 leading-snug">
-                                          {opt.label}
-                                        </p>
-                                        <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
-                                          {opt.text}
-                                        </p>
-                                      </div>
-                                    </button>
-                                  );
-                                })
-                              )}
                             </div>
                           </div>
-                        )}
 
-                        <textarea
-                          rows={section.rows}
-                          value={currentVal}
-                          onChange={(e) =>
-                            setDraft((p) => ({ ...p, [section.field]: e.target.value }))
-                          }
-                          placeholder={section.placeholder}
-                          className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-800 leading-relaxed focus:border-emerald-600 outline-none resize-y"
-                        />
-                      </div>
-                    );
-                  })}
+                          {isOpen && (
+                            <div className="bg-white rounded-xl border border-slate-200 p-2.5 space-y-2">
+                              <input
+                                type="text"
+                                value={quickPickSearch[section.key]}
+                                onChange={(e) =>
+                                  setQuickPickSearch((prev) => ({
+                                    ...prev,
+                                    [section.key]: e.target.value
+                                  }))
+                                }
+                                placeholder={`Cari pilihan cepat ${section.title.toLowerCase()}...`}
+                                className="w-full px-3 py-1.5 bg-[#f8fafc] border border-slate-200 rounded-lg text-[11px] font-medium text-slate-800 focus:border-[#0d5bd9] focus:bg-white outline-none"
+                              />
+                              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                                {filteredPresets.length === 0 ? (
+                                  <p className="text-[11px] text-slate-500 text-center py-3">
+                                    Tidak ada opsi yang cocok dengan pencarian Anda.
+                                  </p>
+                                ) : (
+                                  filteredPresets.map((opt) => {
+                                    const isSelected = currentVal.includes(opt.text);
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() =>
+                                          toggleQuickPickOption(section.field, opt.text)
+                                        }
+                                        className={`w-full text-left p-2.5 rounded-lg border transition-colors flex items-start gap-2 cursor-pointer ${
+                                          isSelected
+                                            ? 'bg-[#eff6ff] border-[#0d5bd9] text-slate-900'
+                                            : 'bg-[#f8fafc] border-slate-200 hover:bg-slate-100 text-slate-700'
+                                        }`}
+                                      >
+                                        {isSelected ? (
+                                          <CheckSquare className="w-4 h-4 text-[#0d5bd9] shrink-0 mt-0.5" />
+                                        ) : (
+                                          <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                                        )}
+                                        <div className="min-w-0 flex-1">
+                                          <p className="text-[11px] font-extrabold text-slate-800 leading-snug">
+                                            {opt.label}
+                                          </p>
+                                          <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                                            {opt.text}
+                                          </p>
+                                        </div>
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <textarea
+                            rows={section.rows}
+                            value={currentVal}
+                            onChange={(e) =>
+                              setDraft((p) => ({ ...p, [section.field]: e.target.value }))
+                            }
+                            placeholder={section.placeholder}
+                            className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 leading-relaxed focus:border-[#0d5bd9] outline-none resize-y"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* TAB 3: BUKTI LAMPIRAN LINK GOOGLE DRIVE PER INDIKATOR & CHECKLIST */}
             {activeEditorTab === 'bukti' && (
-              <div className="bg-white rounded-2xl border-2 border-slate-300 p-5 sm:p-6 space-y-6 shadow-sm">
+              <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-6 shadow-sm">
                 <div className="pb-4 border-b border-slate-200">
-                  <h2 className="text-lg font-bold text-slate-800 tracking-tight">
+                  <button
+                    type="button"
+                    onClick={() => setActiveEditorTab('laporan')}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#0d5bd9] hover:underline mb-2 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                    <span>Kembali ke Laporan IKI</span>
+                  </button>
+                  <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
                     Bukti Lampiran Link Google Drive
                   </h2>
                   <p className="text-xs text-slate-500 mt-1 leading-relaxed">
@@ -4629,8 +5025,8 @@ export default function IkiBulananView({
                 {/* A. Daftar Link Google Drive per Indikator RHK & IKI */}
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-xs font-extrabold text-emerald-700 uppercase tracking-wider flex items-center gap-1.5">
-                      <Link2 className="w-4 h-4 text-[#8dc63f]" />
+                    <h3 className="text-xs font-extrabold text-[#0f52ba] uppercase tracking-wider flex items-center gap-1.5">
+                      <Link2 className="w-4 h-4 text-[#0d5bd9]" />
                       <span>A. Link Google Drive per Indikator RHK &amp; IKI</span>
                     </h3>
                     <span className="text-[11px] font-bold text-slate-500">
@@ -4646,8 +5042,32 @@ export default function IkiBulananView({
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
 
-
+            {/* Tombol Laporkan pada mode Editor-only */}
+            {viewMode === 'editor' && (
+              <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-4 sm:p-5 space-y-2 print:hidden">
+                <button
+                  type="button"
+                  disabled={isReporting || isSavingDraft}
+                  onClick={() => handlePrintOrSavePdf('report')}
+                  className="w-full h-12 px-5 rounded-2xl bg-[#0d5bd9] hover:bg-[#0a46b0] disabled:opacity-60 text-white font-extrabold text-sm transition-colors flex items-center justify-center gap-2 shadow-sm shadow-blue-600/20 cursor-pointer"
+                >
+                  {isReporting || isSavingDraft ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Send className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isReporting || isSavingDraft
+                      ? 'Menyimpan & Mengunduh PDF...'
+                      : 'Laporkan'}
+                  </span>
+                </button>
+                <p className="text-[11px] font-medium text-slate-500 text-center leading-snug">
+                  Menyimpan laporan {draft.bulan} {draft.tahun} secara permanen, memperbarui draft, sekaligus mengunduh PDF A4.
+                </p>
               </div>
             )}
           </div>
@@ -4663,9 +5083,9 @@ export default function IkiBulananView({
             }`}
           >
             {/* Preview Info & Mode Switch Strip (Hidden on Print) */}
-            <div className="bg-white rounded-2xl border-2 border-slate-200 px-3.5 py-2.5 mb-3 flex flex-wrap items-center justify-between gap-2 print:hidden shadow-xs">
+            <div className="bg-white rounded-2xl border border-slate-200/80 px-3.5 py-2.5 mb-3 flex flex-wrap items-center justify-between gap-2 print:hidden shadow-xs">
               <div className="flex items-center gap-2 min-w-0">
-                <Eye className="w-4 h-4 text-emerald-600 shrink-0" />
+                <Eye className="w-4 h-4 text-[#0d5bd9] shrink-0" />
                 <div className="min-w-0">
                   <p className="text-xs font-extrabold text-slate-800 truncate">
                     Pratinjau Dokumen Resmi A4
@@ -4677,13 +5097,13 @@ export default function IkiBulananView({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                <div className="inline-flex bg-[#f4f7fb] p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setPreviewSubMode('pdf')}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
                       previewSubMode === 'pdf'
-                        ? 'bg-[#8dc63f] text-white shadow-xs'
+                        ? 'bg-[#0d5bd9] text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
@@ -4694,7 +5114,7 @@ export default function IkiBulananView({
                     onClick={() => setPreviewSubMode('html')}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
                       previewSubMode === 'html'
-                        ? 'bg-[#8dc63f] text-white shadow-xs'
+                        ? 'bg-[#0d5bd9] text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
@@ -4799,418 +5219,461 @@ export default function IkiBulananView({
               </div>
             )}
 
-            {/* A4 Sheet HTML View (Shown when previewSubMode === 'html' or during browser print) */}
+            {/* A4 Sheet View (1:1 proportions matching downloaded PDF output across mobile & desktop) */}
             <div
+              ref={a4StageRef}
               className={`${
                 previewSubMode === 'pdf' ? 'hidden print:block' : 'block'
-              } space-y-6 print:space-y-0 overflow-x-auto pb-4 print:pb-0 print:overflow-visible`}
+              } w-full pb-4 print:pb-0 print:overflow-visible`}
             >
-              {/* PAGE 1: OFFICIAL REPORT */}
               <div
-                className="iki-a4-page bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950 box-border overflow-hidden w-full"
+                className="iki-a4-scale-outer mx-auto overflow-hidden"
                 style={{
-                  maxWidth: '210mm',
-                  minHeight: '297mm',
-                  fontFamily: '"Times New Roman", Georgia, serif'
+                  width: a4Scale < 1 ? `${Math.round(793.7 * a4Scale)}px` : '210mm',
+                  height:
+                    a4Scale < 1 && a4StackHeight > 0
+                      ? `${Math.ceil(a4StackHeight * a4Scale)}px`
+                      : 'auto'
                 }}
               >
-                {/* KOP SURAT: Default menggunakan Kop Surat Resmi yang Sudah Ada (kopSuratBase64) */}
-                {!profileKop.useCustomKop ? (
-                  <div className="mb-3">
-                    <img
-                      src={kopSuratBase64}
-                      alt="Kop Surat Resmi Sekolah"
-                      className="w-full h-auto object-contain block mx-auto"
-                    />
-                  </div>
-                ) : (
-                  <div className="flex items-center justify-between gap-3 pb-3 border-b-[3px] border-double border-black">
-                    <div className="w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center shrink-0">
-                      {profileKop.logoPemprov ? (
-                        <img
-                          src={profileKop.logoPemprov}
-                          alt="Logo Pemprov Jabar"
-                          className="w-full h-full object-contain"
-                        />
-                      ) : (
-                        <div className="w-14 h-14 border border-dashed border-slate-300 rounded flex items-center justify-center text-[9px] text-center text-slate-400 font-sans leading-tight p-1 print:border-transparent print:text-transparent">
-                          Logo Pemprov
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex-1 min-w-0 text-center leading-tight break-words [overflow-wrap:anywhere]">
-                      <p className="text-[11px] sm:text-[13px] font-bold uppercase tracking-wide">
-                        PEMERINTAH DAERAH PROVINSI JAWA BARAT
-                      </p>
-                      <p className="text-[11px] sm:text-[13px] font-bold uppercase tracking-wide">
-                        DINAS PENDIDIKAN
-                      </p>
-                      <p className="text-[11px] sm:text-[13px] font-bold uppercase tracking-wide">
-                        CABANG DINAS PENDIDIKAN {profileKop.cabangDinas || 'WILAYAH VI'}
-                      </p>
-                      <p className="text-[14px] sm:text-[16px] font-black uppercase tracking-wider mt-0.5">
-                        {profileKop.namaSekolah || 'NAMA UNIT KERJA / SEKOLAH'}
-                      </p>
-                      <p className="text-[9.5px] sm:text-[10.5px] mt-0.5">
-                        {profileKop.alamatSekolah}
-                      </p>
-                      <p className="text-[9px] sm:text-[10px]">{profileKop.kontakSekolah}</p>
-                    </div>
-
-                    <div className="w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center shrink-0">
-                      {profileKop.logoSekolah ? (
-                        <img
-                          src={profileKop.logoSekolah}
-                          alt="Logo Sekolah"
-                          className="w-full h-full object-contain"
-                        />
-                      ) : (
-                        <div className="w-14 h-14 border border-dashed border-slate-300 rounded flex items-center justify-center text-[9px] text-center text-slate-400 font-sans leading-tight p-1 print:border-transparent print:text-transparent">
-                          Logo Sekolah
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* JUDUL LAPORAN */}
-                <div className="text-center mt-4 mb-4">
-                  <h2 className="text-[13px] sm:text-[14px] font-bold uppercase underline underline-offset-4">
-                    LAPORAN CAPAIAN INDIKATOR KINERJA INDIVIDU (IKI) BULANAN
-                  </h2>
-                  <p className="text-[11.5px] sm:text-[12px] font-bold mt-1">
-                    PERIODE: BULAN {draft.bulan.toUpperCase()} TAHUN {draft.tahun}
-                  </p>
-                </div>
-
-                {/* TABEL IDENTITAS PEGAWAI */}
-                <div className="mb-4 iki-avoid-break">
-                  <p className="text-[11.5px] font-bold mb-1.5">I. IDENTITAS PEGAWAI ASN</p>
-                  <table className="w-full table-fixed text-[11px] sm:text-[11.5px] border-collapse border border-black">
-                    <tbody>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold w-[35%] bg-slate-50 print:bg-transparent break-words">
-                          Nama Lengkap &amp; Gelar
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 font-bold w-[65%] break-words [overflow-wrap:anywhere]">
-                          {profileKop.namaPegawai || '................................................'}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
-                          NIP / NI PPPK
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 tabular-nums break-words">
-                          {profileKop.nipPegawai || '................................................'}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
-                          Pangkat / Golongan
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 break-words">
-                          {profileKop.pangkatGolongan || '-'}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
-                          Jabatan
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 break-words">
-                          {profileKop.jabatan}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
-                          Mata Pelajaran / Tugas Tambahan
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 break-words">
-                          {profileKop.mapelTugasTambahan || '-'}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="border border-black px-2.5 py-1.5 font-bold bg-slate-50 print:bg-transparent break-words">
-                          Unit Kerja
-                        </td>
-                        <td className="border border-black px-2.5 py-1.5 break-words">
-                          {profileKop.namaSekolah || '-'} (Cabang Dinas Pendidikan{' '}
-                          {profileKop.cabangDinas || 'Wilayah VI'})
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* TABEL MATRIKS CAPAIAN KINERJA (Table-fixed inside A4 bounds) */}
-                <div className="mb-4">
-                  <p className="text-[11.5px] font-bold mb-1.5">
-                    II. MATRIKS CAPAIAN RENCANA HASIL KERJA (RHK) &amp; IKI BULANAN
-                  </p>
-                  <table className="iki-print-table w-full table-fixed text-[10px] sm:text-[10.5px] border-collapse border border-black">
-                    <thead>
-                      <tr className="bg-slate-200 font-bold text-center">
-                        <th className="border border-black px-1 py-2 w-[6%]">No</th>
-                        <th className="border border-black px-1.5 py-2 text-left w-[26%]">
-                          Rencana Hasil Kerja (RHK)
-                        </th>
-                        <th className="border border-black px-1.5 py-2 text-left w-[28%]">
-                          Indikator Kinerja Individu (IKI)
-                        </th>
-                        <th className="border border-black px-1 py-2 w-[11%]">Satuan</th>
-                        <th className="border border-black px-1 py-2 w-[9%]">Target</th>
-                        <th className="border border-black px-1 py-2 w-[10%]">Realisasi</th>
-                        <th className="border border-black px-1 py-2 w-[10%]">Capaian</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {draft.rhkRows.map((row, idx) => {
-                        const pct = getRowPercentage(row);
-                        return (
-                          <tr key={row.id}>
-                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
-                              {idx + 1}
-                            </td>
-                            <td className="border border-black px-1.5 py-1.5 align-top leading-snug break-words [overflow-wrap:anywhere]">
-                              {row.rhk || '-'}
-                            </td>
-                            <td className="border border-black px-1.5 py-1.5 align-top leading-snug break-words [overflow-wrap:anywhere]">
-                              {row.iki || '-'}
-                            </td>
-                            <td className="border border-black px-1 py-1.5 text-center align-top break-words">
-                              {row.satuan}
-                            </td>
-                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
-                              {row.target === '' ? 0 : row.target}
-                            </td>
-                            <td className="border border-black px-1 py-1.5 text-center align-top tabular-nums">
-                              {row.realisasi === '' ? 0 : row.realisasi}
-                            </td>
-                            <td className="border border-black px-1 py-1.5 text-center font-bold align-top tabular-nums">
-                              {pct}%
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      <tr className="bg-slate-100 font-bold">
-                        <td colSpan={6} className="border border-black px-2 py-1.5 text-right break-words">
-                          Rata-Rata Capaian Kinerja Bulan {draft.bulan} {draft.tahun}
-                        </td>
-                        <td className="border border-black px-1 py-1.5 text-center tabular-nums">
-                          {averageCapaian}%
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* POIN URAIAN, KENDALA, SOLUSI */}
-                <div className="mb-4 space-y-2.5 text-[11px] sm:text-[11.5px] leading-relaxed">
-                  <p className="font-bold">III. LAPORAN PELAKSANAAN TUGAS</p>
-                  <div className="pl-2 space-y-2">
-                    <div className="iki-avoid-break">
-                      <p className="font-bold">A. Uraian Pelaksanaan Kegiatan:</p>
-                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
-                        {draft.uraianKegiatan.trim() ||
-                          '- Belum ada uraian pelaksanaan kegiatan yang diisi.'}
-                      </p>
-                    </div>
-                    <div className="iki-avoid-break">
-                      <p className="font-bold">B. Kendala yang Dihadapi:</p>
-                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
-                        {draft.kendala.trim() ||
-                          '- Tidak ada kendala berarti selama pelaksanaan kegiatan.'}
-                      </p>
-                    </div>
-                    <div className="iki-avoid-break">
-                      <p className="font-bold">C. Solusi / Tindak Lanjut:</p>
-                      <p className="text-justify whitespace-pre-line break-words [overflow-wrap:anywhere] mt-0.5">
-                        {draft.solusi.trim() || '- Melanjutkan program kerja dan evaluasi secara berkala.'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                {/* DAFTAR LAMPIRAN BUKTI DUKUNG PER INDIKATOR (Link Google Drive Klikable) */}
-                <div className="mb-6 text-[11px] sm:text-[11.5px] space-y-2.5">
-                  <p className="font-bold">IV. DAFTAR LAMPIRAN BUKTI DUKUNG</p>
-
-                  <div className="pl-2 space-y-2">
-                    <p className="font-bold text-[11px]">
-                      A. Bukti Lampiran per Indikator (Tautan Google Drive):
-                    </p>
-                    <ol className="pl-5 list-decimal space-y-1.5">
-                      {draft.rhkRows.map((row, idx) => {
-                        const rowLinks = getRowDriveLinks(row);
-                        return (
-                          <li key={`att_row_${row.id}`} className="iki-avoid-break break-words">
-                            <p className="font-semibold leading-snug break-words">
-                              {row.rhk || `Indikator #${idx + 1}`}
-                            </p>
-                            {rowLinks.length === 0 ? (
-                              <p className="text-[10.5px] italic text-slate-500 mt-0.5">
-                                - Belum ada link Google Drive yang dilampirkan.
-                              </p>
-                            ) : (
-                              <div className="mt-0.5 space-y-0.5">
-                                {rowLinks.map((lnk) => (
-                                  <div key={lnk.id} className="text-[10.5px] leading-snug break-words">
-                                    <span className="font-medium text-slate-700">
-                                      {lnk.label}:{' '}
-                                    </span>
-                                    <a
-                                      href={lnk.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="text-[#1D4ED8] underline break-all hover:text-[#1E3A8A]"
-                                    >
-                                      {lnk.url}
-                                    </a>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  </div>
-
-
-                </div>
-
-                {/* BLOK PENGESAHAN TANDA TANGAN (Simetris & Presisi Di Dalam Batas A4) */}
-                <div className="iki-avoid-break pt-4 mt-2 grid grid-cols-2 gap-6 text-[11px] sm:text-[11.5px] leading-snug">
-                  <div className="flex justify-start pl-16 sm:pl-24 min-w-0">
-                    <div className="w-full max-w-[235px] text-left flex flex-col relative">
-                      <div className="min-h-[38px] relative z-10">
-                        <p>Mengetahui,</p>
-                        <p className="font-bold break-words">
-                          {profileKop.jabatanAtasan || 'Kepala Sekolah'}
-                        </p>
-                      </div>
-                      <div className="h-20 relative flex items-center py-1">
-                        {(transparentStampUrl || profileKop.schoolStampUrl) && (
-                          <img
-                            src={transparentStampUrl || profileKop.schoolStampUrl}
-                            alt="Stempel Sekolah"
-                            className="w-[100px] h-[100px] object-contain absolute -left-[50px] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
-                          />
-                        )}
-                        {trimmedKepalaSigUrl && (
-                          <img
-                            src={trimmedKepalaSigUrl}
-                            alt="Tanda Tangan Kepala Sekolah"
-                            className="max-h-[72px] max-w-[205px] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
-                          />
-                        )}
-                      </div>
-                      <p className="font-bold underline underline-offset-2 decoration-1 break-words relative z-10">
-                        {profileKop.namaAtasan || '(__________________________________)'}
-                      </p>
-                      <p className="tabular-nums mt-0.5 break-words relative z-10">
-                        NIP. {profileKop.nipAtasan || '__________________________'}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end pr-1 sm:pr-2 min-w-0">
-                    <div className="w-full max-w-[235px] text-center flex flex-col items-center">
-                      <div className="min-h-[38px] w-full">
-                        <p className="break-words">
-                          {profileKop.kotaTtd || 'Cililin'},{' '}
-                          {profileKop.tanggalTtd || getFormattedTodayIndonesian()}
-                        </p>
-                        <p className="font-bold">Pegawai yang Melaporkan,</p>
-                      </div>
-                      <div className="h-20 w-full relative flex items-center justify-center py-1">
-                        {trimmedPegawaiSigUrl && (
-                          <img
-                            src={trimmedPegawaiSigUrl}
-                            alt="Tanda Tangan Pegawai"
-                            className="max-h-18 max-w-[145px] object-contain mx-auto relative z-10"
-                          />
-                        )}
-                      </div>
-                      <p className="font-bold underline underline-offset-2 decoration-1 break-words">
-                        {profileKop.namaPegawai || '(__________________________________)'}
-                      </p>
-                      <p className="tabular-nums mt-0.5 break-words">
-                        NIP. {profileKop.nipPegawai || '__________________________'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* PAGE 2 (HALAMAN LAMPIRAN BUKTI DUKUNG FOTO & BERKAS GAMBAR) */}
-              {imageDocsForAttachmentPage.length > 0 && (
                 <div
-                  className="iki-a4-page iki-page-break bg-white border border-slate-300 shadow-lg mx-auto p-6 sm:p-10 text-slate-950 box-border overflow-hidden w-full"
+                  ref={a4SheetStackRef}
+                  className="iki-a4-scale-inner space-y-6 print:space-y-0"
                   style={{
-                    maxWidth: '210mm',
-                    minHeight: '297mm',
-                    fontFamily: '"Times New Roman", Georgia, serif'
+                    width: '210mm',
+                    transform: a4Scale < 1 ? `scale(${a4Scale})` : 'none',
+                    transformOrigin: 'top left'
                   }}
                 >
-                  <div className="text-center pb-3 mb-5 border-b-2 border-black">
-                    <h3 className="text-[13px] sm:text-[14px] font-bold uppercase">
-                      LAMPIRAN DOKUMENTASI BUKTI DUKUNG KEGIATAN
-                    </h3>
-                    <p className="text-[11px] font-bold mt-0.5">
-                      LAPORAN IKI BULAN {draft.bulan.toUpperCase()} TAHUN {draft.tahun} —{' '}
-                      {profileKop.namaSekolah || 'UNIT KERJA'}
-                    </p>
-                    <p className="text-[10.5px] mt-0.5">
-                      Pegawai: {profileKop.namaPegawai || '-'} (NIP. {profileKop.nipPegawai || '-'})
-                    </p>
+                  {/* PAGE 1: OFFICIAL REPORT (Exact 210mm x 297mm margins & typography matching buildIkiPdfDocument) */}
+                  <div
+                    className="iki-a4-page bg-white border border-slate-300 shadow-lg text-black box-border overflow-hidden"
+                    style={{
+                      width: '210mm',
+                      minHeight: '297mm',
+                      padding: '12mm 16mm 18mm 16mm',
+                      fontFamily: '"Times New Roman", Times, Georgia, serif'
+                    }}
+                  >
+                    {/* 1. KOP SURAT */}
+                    {!profileKop.useCustomKop ? (
+                      <div className="mb-[5mm]">
+                        <img
+                          src={kopSuratBase64}
+                          alt="Kop Surat Resmi Sekolah"
+                          className="w-full h-auto object-contain block mx-auto"
+                        />
+                      </div>
+                    ) : (
+                      <div className="mb-[6mm]">
+                        <div className="flex items-start justify-between gap-[3mm] pb-[2mm]">
+                          <div className="w-[18mm] h-[18mm] flex items-center justify-center shrink-0">
+                            {profileKop.logoPemprov && (
+                              <img
+                                src={profileKop.logoPemprov}
+                                alt="Logo Pemprov Jabar"
+                                className="w-full h-full object-contain"
+                              />
+                            )}
+                          </div>
+
+                          <div className="flex-1 min-w-0 text-center text-[#0f172a] leading-[1.2] break-words [overflow-wrap:anywhere]">
+                            <p className="text-[10.5pt] font-bold uppercase">
+                              PEMERINTAH DAERAH PROVINSI JAWA BARAT
+                            </p>
+                            <p className="text-[10.5pt] font-bold uppercase">
+                              DINAS PENDIDIKAN
+                            </p>
+                            <p className="text-[10.5pt] font-bold uppercase">
+                              CABANG DINAS PENDIDIKAN {(profileKop.cabangDinas || 'WILAYAH VI').toUpperCase()}
+                            </p>
+                            <p className="text-[12pt] font-bold uppercase mt-[0.5mm]">
+                              {(profileKop.namaSekolah || 'NAMA UNIT KERJA / SEKOLAH').toUpperCase()}
+                            </p>
+                            <p className="text-[8.5pt] font-normal mt-[0.5mm]">
+                              {profileKop.alamatSekolah || '-'}
+                            </p>
+                            {profileKop.kontakSekolah && (
+                              <p className="text-[8.5pt] font-normal">{profileKop.kontakSekolah}</p>
+                            )}
+                          </div>
+
+                          <div className="w-[18mm] h-[18mm] flex items-center justify-center shrink-0">
+                            {profileKop.logoSekolah && (
+                              <img
+                                src={profileKop.logoSekolah}
+                                alt="Logo Sekolah"
+                                className="w-full h-full object-contain"
+                              />
+                            )}
+                          </div>
+                        </div>
+                        <div className="border-t-[0.8mm] border-black" />
+                        <div className="border-t-[0.25mm] border-black mt-[1.2mm]" />
+                      </div>
+                    )}
+
+                    {/* 2. JUDUL LAPORAN */}
+                    <div className="text-center mb-[5.5mm]">
+                      <h2 className="inline-block text-[11.5pt] font-bold uppercase border-b-[0.35mm] border-black pb-[0.5mm]">
+                        LAPORAN CAPAIAN INDIKATOR KINERJA INDIVIDU (IKI) BULANAN
+                      </h2>
+                      <p className="text-[10.5pt] font-bold mt-[1.5mm]">
+                        PERIODE: BULAN {draft.bulan.toUpperCase()} TAHUN {draft.tahun}
+                      </p>
+                    </div>
+
+                    {/* 3. IDENTITAS PEGAWAI ASN */}
+                    <div className="mb-[6mm] iki-avoid-break">
+                      <p className="text-[10pt] font-bold mb-[2mm]">I. IDENTITAS PEGAWAI ASN</p>
+                      <table className="w-full table-fixed text-[9.5pt] border-collapse border border-black leading-[1.3]">
+                        <tbody>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold w-[33.71%] bg-[#f8fafc] print:bg-transparent break-words">
+                              Nama Lengkap &amp; Gelar
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold w-[66.29%] break-words [overflow-wrap:anywhere]">
+                              {profileKop.namaPegawai || '................................................'}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold bg-[#f8fafc] print:bg-transparent break-words">
+                              NIP / NI PPPK
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] tabular-nums break-words">
+                              {profileKop.nipPegawai || '................................................'}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold bg-[#f8fafc] print:bg-transparent break-words">
+                              Pangkat / Golongan
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] break-words">
+                              {profileKop.pangkatGolongan || '-'}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold bg-[#f8fafc] print:bg-transparent break-words">
+                              Jabatan
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] break-words">
+                              {profileKop.jabatan}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold bg-[#f8fafc] print:bg-transparent break-words">
+                              Mata Pelajaran / Tugas Tambahan
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] break-words">
+                              {profileKop.mapelTugasTambahan || '-'}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] font-bold bg-[#f8fafc] print:bg-transparent break-words">
+                              Unit Kerja
+                            </td>
+                            <td className="border border-black px-[2.5mm] py-[1.8mm] break-words">
+                              {profileKop.namaSekolah || '-'} (Cabang Dinas Pendidikan{' '}
+                              {profileKop.cabangDinas || 'Wilayah VI'})
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* 4. MATRIKS CAPAIAN RHK & IKI BULANAN (Exact PDF column proportions: 9/49/55/18/14/16/17 mm) */}
+                    <div className="mb-[6mm]">
+                      <p className="text-[10pt] font-bold mb-[2mm]">
+                        II. MATRIKS CAPAIAN RENCANA HASIL KERJA (RHK) &amp; IKI BULANAN
+                      </p>
+                      <table className="iki-print-table w-full table-fixed text-[8.6pt] border-collapse border border-black leading-[1.3]">
+                        <thead>
+                          <tr className="bg-[#e2e8f0] font-bold text-center align-middle">
+                            <th className="border border-black p-[1.8mm] w-[5.06%]">No</th>
+                            <th className="border border-black p-[1.8mm] w-[27.53%]">
+                              Rencana Hasil Kerja (RHK)
+                            </th>
+                            <th className="border border-black p-[1.8mm] w-[30.90%]">
+                              Indikator Kinerja Individu (IKI)
+                            </th>
+                            <th className="border border-black p-[1.8mm] w-[10.11%]">Satuan</th>
+                            <th className="border border-black p-[1.8mm] w-[7.87%]">Target</th>
+                            <th className="border border-black p-[1.8mm] w-[8.99%]">Realisasi</th>
+                            <th className="border border-black p-[1.8mm] w-[9.55%]">Capaian</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {draft.rhkRows.map((row, idx) => {
+                            const pct = getRowPercentage(row);
+                            return (
+                              <tr key={row.id}>
+                                <td className="border border-black p-[1.8mm] text-center align-top tabular-nums">
+                                  {idx + 1}
+                                </td>
+                                <td className="border border-black p-[1.8mm] align-top break-words [overflow-wrap:anywhere]">
+                                  {row.rhk || '-'}
+                                </td>
+                                <td className="border border-black p-[1.8mm] align-top break-words [overflow-wrap:anywhere]">
+                                  {row.iki || '-'}
+                                </td>
+                                <td className="border border-black p-[1.8mm] text-center align-top break-words">
+                                  {row.satuan}
+                                </td>
+                                <td className="border border-black p-[1.8mm] text-center align-top tabular-nums">
+                                  {row.target === '' ? 0 : row.target}
+                                </td>
+                                <td className="border border-black p-[1.8mm] text-center align-top tabular-nums">
+                                  {row.realisasi === '' ? 0 : row.realisasi}
+                                </td>
+                                <td className="border border-black p-[1.8mm] text-center font-bold align-top tabular-nums">
+                                  {pct}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          <tr className="bg-[#f1f5f9] font-bold">
+                            <td colSpan={6} className="border border-black p-[1.8mm] text-right break-words">
+                              Rata-Rata Capaian Kinerja Bulan {draft.bulan} {draft.tahun}
+                            </td>
+                            <td className="border border-black p-[1.8mm] text-center tabular-nums">
+                              {averageCapaian}%
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* 5. LAPORAN PELAKSANAAN TUGAS */}
+                    <div className="mb-[5.5mm] space-y-[2.2mm] leading-[1.35]">
+                      <p className="text-[10pt] font-bold">III. LAPORAN PELAKSANAAN TUGAS</p>
+                      <div className="pl-[2mm] space-y-[2mm] text-[9.5pt]">
+                        <div className="iki-avoid-break">
+                          <p className="font-bold">A. Uraian Pelaksanaan Kegiatan:</p>
+                          <p className="whitespace-pre-line break-words [overflow-wrap:anywhere] mt-[0.6mm]">
+                            {draft.uraianKegiatan.trim() ||
+                              '- Belum ada uraian pelaksanaan kegiatan yang diisi.'}
+                          </p>
+                        </div>
+                        <div className="iki-avoid-break">
+                          <p className="font-bold">B. Kendala yang Dihadapi:</p>
+                          <p className="whitespace-pre-line break-words [overflow-wrap:anywhere] mt-[0.6mm]">
+                            {draft.kendala.trim() ||
+                              '- Tidak ada kendala berarti selama pelaksanaan kegiatan.'}
+                          </p>
+                        </div>
+                        <div className="iki-avoid-break">
+                          <p className="font-bold">C. Solusi / Tindak Lanjut:</p>
+                          <p className="whitespace-pre-line break-words [overflow-wrap:anywhere] mt-[0.6mm]">
+                            {draft.solusi.trim() || '- Melanjutkan program kerja dan evaluasi secara berkala.'}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 6. DAFTAR LAMPIRAN BUKTI DUKUNG */}
+                    <div className="mb-[6mm] space-y-[2mm] leading-[1.32]">
+                      <p className="text-[10pt] font-bold">IV. DAFTAR LAMPIRAN BUKTI DUKUNG</p>
+                      <div className="pl-[2mm] space-y-[2mm]">
+                        <p className="font-bold text-[9.5pt]">
+                          A. Bukti Lampiran per Indikator (Tautan Google Drive):
+                        </p>
+                        <div className="pl-[1mm] space-y-[2mm]">
+                          {draft.rhkRows.map((row, idx) => {
+                            const rowLinks = getRowDriveLinks(row);
+                            return (
+                              <div key={`att_row_${row.id}`} className="iki-avoid-break break-words">
+                                <p className="text-[9.2pt] font-bold leading-[1.3] break-words">
+                                  {idx + 1}. {row.rhk || `Indikator #${idx + 1}`}
+                                </p>
+                                {rowLinks.length === 0 ? (
+                                  <p className="pl-[4mm] text-[8.8pt] italic text-[#64748b] mt-[0.5mm]">
+                                    - Belum ada link Google Drive yang dilampirkan.
+                                  </p>
+                                ) : (
+                                  <div className="pl-[4mm] mt-[0.6mm] space-y-[1mm]">
+                                    {rowLinks.map((lnk) => (
+                                      <div key={lnk.id} className="text-[8.8pt] leading-[1.3] break-words">
+                                        {lnk.label?.trim() && (
+                                          <p className="text-[#334155]">{lnk.label.trim()}:</p>
+                                        )}
+                                        <a
+                                          href={lnk.url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-[#1d4ed8] underline break-all hover:text-[#1e3a8a]"
+                                        >
+                                          {lnk.url}
+                                        </a>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 7. BLOK PENGESAHAN TANDA TANGAN (Exact 12mm offset, 68mm left & right boxes, 22mm stamp 50% overlap strictly above name matching PDF) */}
+                    <div className="iki-avoid-break pt-[4mm] flex items-start justify-between leading-[1.3]">
+                      <div className="ml-[12mm] w-[68mm] text-left flex flex-col relative shrink-0">
+                        <div className="min-h-[9.5mm] text-[9.8pt] relative z-10">
+                          <p>Mengetahui,</p>
+                          <p className="font-bold break-words">
+                            {profileKop.jabatanAtasan || 'Kepala Sekolah'}
+                          </p>
+                        </div>
+                        <div className="h-[21.5mm] mt-[1mm] mb-[0.8mm] relative flex items-center">
+                          {(transparentStampUrl || profileKop.schoolStampUrl) && (
+                            <img
+                              src={transparentStampUrl || profileKop.schoolStampUrl}
+                              alt="Stempel Sekolah"
+                              className="w-[22mm] max-h-[20mm] object-contain absolute -left-[11mm] top-1/2 -translate-y-1/2 mix-blend-multiply opacity-100 z-20 pointer-events-none"
+                            />
+                          )}
+                          {trimmedKepalaSigUrl && (
+                            <img
+                              src={trimmedKepalaSigUrl}
+                              alt="Tanda Tangan Kepala Sekolah"
+                              className="max-h-[20mm] max-w-[48mm] w-auto object-contain absolute left-0 top-1/2 -translate-y-1/2 z-10 pointer-events-none"
+                            />
+                          )}
+                        </div>
+                        <div className="leading-[1.2] relative z-10">
+                          <p className="text-[9.5pt] font-bold underline underline-offset-2 decoration-1 break-words">
+                            {profileKop.namaAtasan || '(__________________________________)'}
+                          </p>
+                          <p className="text-[9.2pt] tabular-nums mt-[0.3mm] break-words">
+                            NIP. {profileKop.nipAtasan || '__________________________'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="ml-auto w-[68mm] text-center flex flex-col items-center shrink-0">
+                        <div className="min-h-[9.5mm] w-full text-[9.8pt]">
+                          <p className="break-words">
+                            {profileKop.kotaTtd || 'Cililin'},{' '}
+                            {profileKop.tanggalTtd || getFormattedTodayIndonesian()}
+                          </p>
+                          <p className="font-bold">Pegawai yang Melaporkan,</p>
+                        </div>
+                        <div className="h-[21.5mm] mt-[1mm] mb-[0.8mm] w-full relative flex items-center justify-center">
+                          {trimmedPegawaiSigUrl && (
+                            <img
+                              src={trimmedPegawaiSigUrl}
+                              alt="Tanda Tangan Pegawai"
+                              className="max-h-[19mm] max-w-[42mm] w-auto object-contain mx-auto relative z-10"
+                            />
+                          )}
+                        </div>
+                        <div className="leading-[1.2]">
+                          <p className="text-[9.5pt] font-bold underline underline-offset-2 decoration-1 break-words">
+                            {profileKop.namaPegawai || '(__________________________________)'}
+                          </p>
+                          <p className="text-[9.2pt] tabular-nums mt-[0.3mm] break-words">
+                            NIP. {profileKop.nipPegawai || '__________________________'}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 print:grid-cols-2">
-                    {imageDocsForAttachmentPage.map((item) => (
-                      <div
-                        key={item.id}
-                        className="iki-avoid-break border border-black p-2.5 flex flex-col bg-white"
-                      >
-                        <div className="w-full h-48 sm:h-52 bg-slate-50 flex items-center justify-center overflow-hidden border border-slate-200 mb-2">
-                          <img
-                            src={item.dataUrl}
-                            alt={item.caption}
-                            className="w-full h-full object-contain"
-                          />
-                        </div>
-                        <p className="text-[10.5px] text-center font-bold leading-snug break-words">
-                          {item.caption}
+                  {/* PAGE 2 (HALAMAN LAMPIRAN BUKTI DUKUNG FOTO & BERKAS GAMBAR - Exact 2-col 76mm PDF layout) */}
+                  {imageDocsForAttachmentPage.length > 0 && (
+                    <div
+                      className="iki-a4-page iki-page-break bg-white border border-slate-300 shadow-lg text-black box-border overflow-hidden"
+                      style={{
+                        width: '210mm',
+                        minHeight: '297mm',
+                        padding: '16mm 16mm 18mm 16mm',
+                        fontFamily: '"Times New Roman", Times, Georgia, serif'
+                      }}
+                    >
+                      <div className="text-center pb-[2mm] mb-[6mm] border-b-[0.5mm] border-black">
+                        <h3 className="text-[11pt] font-bold uppercase">
+                          LAMPIRAN DOKUMENTASI BUKTI DUKUNG KEGIATAN
+                        </h3>
+                        <p className="text-[9.5pt] font-bold mt-[0.8mm]">
+                          LAPORAN IKI BULAN {draft.bulan.toUpperCase()} TAHUN {draft.tahun} —{' '}
+                          {profileKop.namaSekolah || 'UNIT KERJA'}
+                        </p>
+                        <p className="text-[9pt] mt-[0.6mm]">
+                          Pegawai: {profileKop.namaPegawai || '-'} (NIP. {profileKop.nipPegawai || '-'})
                         </p>
                       </div>
-                    ))}
-                  </div>
+
+                      <div className="grid grid-cols-2 gap-[6mm]">
+                        {imageDocsForAttachmentPage.map((item) => (
+                          <div
+                            key={item.id}
+                            className="iki-avoid-break border-[0.25mm] border-black p-[3mm] h-[76mm] flex flex-col justify-between bg-white"
+                          >
+                            <div className="w-full h-[56mm] flex items-center justify-center overflow-hidden">
+                              <img
+                                src={item.dataUrl}
+                                alt={item.caption}
+                                className="max-w-full max-h-full object-contain"
+                              />
+                            </div>
+                            <p className="text-[8.5pt] text-center font-bold leading-[1.2] break-words line-clamp-2">
+                              {item.caption || 'Dokumentasi Kegiatan'}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
+            </div>
+
+            {/* Unified Action Card Right Below Pratinjau PDF (Symmetrical & Full-Width) */}
+            <div className="mt-4 bg-white rounded-3xl border border-slate-200/80 shadow-sm p-4 sm:p-5 space-y-2 print:hidden">
+              <button
+                type="button"
+                disabled={isReporting || isSavingDraft}
+                onClick={() => handlePrintOrSavePdf('report')}
+                className="w-full h-12 px-5 rounded-2xl bg-[#0d5bd9] hover:bg-[#0a46b0] disabled:opacity-60 text-white font-extrabold text-sm transition-colors flex items-center justify-center gap-2 shadow-sm shadow-blue-600/20 cursor-pointer"
+              >
+                {isReporting || isSavingDraft ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <Send className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {isReporting || isSavingDraft
+                    ? 'Menyimpan & Mengunduh PDF...'
+                    : 'Laporkan'}
+                </span>
+              </button>
+              <p className="text-[11px] font-medium text-slate-500 text-center leading-snug">
+                Menyimpan laporan {draft.bulan} {draft.tahun} secara permanen, memperbarui daftar draft, sekaligus mengunduh PDF A4.
+              </p>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Saved Cloud Drafts Modal (Firebase Permanent Draft Manager) */}
+      {/* Saved Cloud Drafts Modal (Supabase Permanent Draft Manager) */}
       {showSavedDraftsModal && (
         <div className="fixed inset-0 z-[225] flex items-center justify-center p-4 print:hidden">
           <div
             onClick={() => setShowSavedDraftsModal(false)}
             className="absolute inset-0 bg-slate-900/60 backdrop-blur-xs"
           />
-          <div className="relative bg-white rounded-2xl p-5 sm:p-6 max-w-2xl w-full shadow-2xl border border-slate-200 z-10 flex flex-col max-h-[85vh]">
+          <div className="relative bg-white rounded-3xl p-5 sm:p-6 max-w-2xl w-full shadow-2xl border border-slate-200 z-10 flex flex-col max-h-[85vh]">
             <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200">
               <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-[#eff6ff] border border-blue-200 text-[#0d5bd9] flex items-center justify-center shrink-0">
                   <Cloud className="w-5 h-5" />
                 </div>
                 <div>
                   <h3 className="text-base font-extrabold text-slate-900">
-                    Daftar Draft Tersimpan Permanen (Firebase)
+                    Daftar Draft Laporan Bulanan ({draft.tahun})
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Pilih draft bulan sebelumnya untuk diambil, dibuka kembali ke editor, diedit, atau dicetak ke PDF kapan saja.
+                    Pilih bulan yang sudah dilaporkan untuk dibuka kembali, atau klik bulan yang belum dilaporkan untuk mulai mengisi formulir baru.
                   </p>
                 </div>
               </div>
@@ -5220,7 +5683,7 @@ export default function IkiBulananView({
                   onClick={() => fetchSavedDraftsFromFirebase(false)}
                   disabled={isLoadingFirebaseDrafts}
                   className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer disabled:opacity-50"
-                  title="Muat ulang daftar dari Firebase"
+                  title="Muat ulang daftar draft"
                 >
                   <RefreshCw
                     className={`w-4 h-4 ${isLoadingFirebaseDrafts ? 'animate-spin' : ''}`}
@@ -5240,17 +5703,17 @@ export default function IkiBulananView({
             <div className="flex-1 overflow-y-auto py-4 space-y-2.5">
               {isLoadingFirebaseDrafts && savedFirebaseDrafts.length === 0 ? (
                 <div className="py-12 flex flex-col items-center justify-center gap-2 text-slate-500">
-                  <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-                  <span className="text-xs font-semibold">Memuat daftar draft dari Firebase...</span>
+                  <Loader2 className="w-6 h-6 animate-spin text-[#0d5bd9]" />
+                  <span className="text-xs font-semibold">Memuat daftar draft tersimpan...</span>
                 </div>
               ) : savedFirebaseDrafts.length === 0 ? (
                 <div className="py-10 px-4 text-center space-y-2 bg-slate-50 rounded-2xl border border-dashed border-slate-300">
                   <FolderOpen className="w-8 h-8 text-slate-400 mx-auto" />
                   <p className="text-sm font-bold text-slate-700">
-                    Belum ada draft yang disimpan di Firebase
+                    Belum ada laporan bulan yang tersimpan
                   </p>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Klik tombol <strong>Simpan Draft</strong> pada toolbar di atas untuk menyimpan laporan bulan aktif ke Firebase secara permanen.
+                    Klik tombol <strong>Laporkan</strong> di bawah Pratinjau PDF untuk menyimpan laporan bulan aktif secara permanen sekaligus mengunduh PDF.
                   </p>
                 </div>
               ) : (
@@ -5276,22 +5739,22 @@ export default function IkiBulananView({
                   return (
                     <div
                       key={item.id}
-                      className={`p-3.5 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      className={`p-3.5 rounded-2xl border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                         isCurrentPeriod
-                          ? 'border-emerald-300 bg-emerald-50/60'
-                          : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                          ? 'border-[#0d5bd9] bg-[#eff6ff]/70'
+                          : 'border-slate-200 bg-[#f8fafc] hover:bg-white'
                       }`}
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="inline-flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
-                            <Calendar className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <Calendar className="w-4 h-4 text-[#0d5bd9] shrink-0" />
                             <span>
                               {item.bulan} {item.tahun}
                             </span>
                           </span>
                           {isCurrentPeriod && (
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                            <span className="px-2 py-0.5 rounded-full bg-[#0d5bd9] text-white text-[10px] font-bold">
                               Periode Aktif
                             </span>
                           )}
@@ -5308,7 +5771,7 @@ export default function IkiBulananView({
                         <button
                           type="button"
                           onClick={() => handleLoadDraftFromFirebase(item)}
-                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                          className="px-3.5 py-2 rounded-xl bg-[#0d5bd9] hover:bg-[#0a46b0] text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shadow-xs"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                           <span>Buka &amp; Edit</span>
@@ -5336,7 +5799,7 @@ export default function IkiBulananView({
             </div>
 
             <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-              <span>Disimpan aman pada akun Firebase Anda ({savedFirebaseDrafts.length} draft).</span>
+              <span>Tersimpan aman pada akun Anda ({savedFirebaseDrafts.length} draft).</span>
               <button
                 type="button"
                 onClick={() => setShowSavedDraftsModal(false)}
@@ -5397,9 +5860,13 @@ export default function IkiBulananView({
         formatLabel="PDF"
         onClose={() => setSigPromptAction(null)}
         onConfirm={(includeSignatures) => {
-          const act = sigPromptAction || 'save';
+          const act = sigPromptAction || 'report';
           setSigPromptAction(null);
-          void runPrintOrSavePdf(act, includeSignatures);
+          if (act === 'report') {
+            void handleReportAndDownloadPdf(includeSignatures);
+          } else {
+            void runPrintOrSavePdf(act, includeSignatures);
+          }
         }}
       />
     </div>

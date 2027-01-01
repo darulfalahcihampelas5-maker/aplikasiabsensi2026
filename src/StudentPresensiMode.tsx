@@ -8,7 +8,7 @@ import {
   startOfMonth,
   subMonths
 } from 'date-fns';
-import { id as idLocale } from 'date-fns/locale';
+import { id as idLocale } from 'date-fns/locale/id';
 import {
   ArrowDown,
   ArrowUp,

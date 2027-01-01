@@ -1,4 +1,5 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 import { FileCheck2, PenLine, X } from 'lucide-react';
 
 interface SignatureExportPromptModalProps {
@@ -19,17 +20,17 @@ export default function SignatureExportPromptModal({
   onConfirm,
   onClose
 }: SignatureExportPromptModalProps) {
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === 'undefined') return null;
 
   const isExcel = formatLabel === 'Excel';
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[100] bg-slate-900/55 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-[1050] bg-slate-900/55 backdrop-blur-sm flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="bg-white w-full max-w-md rounded-3xl shadow-2xl border-2 border-slate-200 overflow-hidden"
+        className="bg-white w-full max-w-md rounded-3xl shadow-2xl border-2 border-slate-200 overflow-hidden max-h-[calc(100dvh-24px)] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
@@ -104,6 +105,7 @@ export default function SignatureExportPromptModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
