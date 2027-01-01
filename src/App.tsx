@@ -126,6 +126,7 @@ import {
   getSupabaseCollectionSignature,
   getCachedSyncSignature,
   setCachedSyncSignature,
+  removeCachedSyncSignature,
   hasFirestoreBackfillDone,
   markFirestoreBackfillDone,
   querySupabaseCollection,
@@ -133,6 +134,7 @@ import {
   saveSupabaseDocumentsBatch,
   deleteSupabaseDocument,
   deleteSupabaseDocumentsBatch,
+  deleteSupabaseCollection,
   flushSupabaseRetryQueue,
   subscribePendingSupabaseSync,
   type AppRecordPayload
@@ -3514,9 +3516,43 @@ export default function App() {
       const uid = currentUser.uid;
 
       if (type === 'new_semester' || type === 'new_year') {
-        const sessionIds = attendanceSessions.map(s => s.id);
-        if (sessionIds.length > 0) {
-          await deleteSupabaseDocumentsBatch(uid, 'attendanceSessions', sessionIds);
+        const now = new Date();
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const isPreservedExam = (title: unknown) => {
+          const upper = String(title || '').trim().toUpperCase();
+          return upper === 'PTS' || upper === 'ASAS' || upper === 'SAS';
+        };
+
+        // Preserve only PTS, ASAS, and SAS column names with emptied scores; delete all other Nama Tugas
+        const existingAssignments = await querySupabaseCollection(uid, 'gradeAssignments');
+        const seenExamKey = new Set<string>();
+        const preservedEmptyExams: AppRecordPayload[] = [];
+        for (const item of existingAssignments) {
+          const titleUpper = String(item.title || '').trim().toUpperCase();
+          const cls = String(item.className || '').trim();
+          if (!isPreservedExam(titleUpper) || !cls) continue;
+          const dedupKey = `${cls.toUpperCase()}__${titleUpper}`;
+          if (seenExamKey.has(dedupKey)) continue;
+          seenExamKey.add(dedupKey);
+          preservedEmptyExams.push({
+            userId: uid,
+            collectionName: 'gradeAssignments',
+            docId: item.id,
+            data: {
+              ...item,
+              date: todayStr,
+              scores: {}
+            }
+          });
+        }
+
+        const [sessionsOk, gradesOk] = await Promise.all([
+          deleteSupabaseCollection(uid, 'attendanceSessions'),
+          deleteSupabaseCollection(uid, 'gradeAssignments')
+        ]);
+
+        if (gradesOk && preservedEmptyExams.length > 0) {
+          await saveSupabaseDocumentsBatch(preservedEmptyExams);
         }
 
         const updatedProfile = {
@@ -3534,15 +3570,32 @@ export default function App() {
           localStorage.setItem(`kaguci_profile_${activeUserCustomData.username.toLowerCase()}`, JSON.stringify(updatedProfile));
         }
 
-        setAttendanceSessions([]);
+        // Prevent legacy Firestore backfill from resurrecting pre-reset sessions or grades
+        markFirestoreBackfillDone(`sessions_${uid}`);
+        markFirestoreBackfillDone(`gradeAssignments_${uid}`);
+        removeCachedSyncSignature(`sessions_${uid}`);
+        removeCachedSyncSignature(`gradeAssignments_${uid}`);
         localStorage.removeItem(`kaguci_sessions_${uid}`);
-        showToast(type === 'new_semester' ? `Semester Baru (${newSemesterChoice}) berhasil disiapkan di Supabase.` : 'Pembersihan Tahun Ajaran baru telah disiapkan di Supabase.', 'success');
+        localStorage.removeItem(`kaguci_assignments_${uid}`);
+        setAttendanceSessions([]);
+
+        if (!sessionsOk || !gradesOk) {
+          showToast('Reset lokal selesai, namun penghapusan cloud sedang diantrekan. Pastikan koneksi internet aktif.', 'info');
+        } else {
+          showToast(
+            type === 'new_semester'
+              ? `Semester Baru (${newSemesterChoice}) siap. Presensi, nama tugas, dan semua nilai dikosongkan (PTS/ASAS/SAS tetap tersedia kosong).`
+              : 'Tahun Ajaran baru siap. Presensi, nama tugas, dan semua nilai dikosongkan (PTS/ASAS/SAS tetap tersedia kosong).',
+            'success'
+          );
+        }
         await finishUI(type);
 
       } else if (type === 'everything') {
-        await Promise.all([
-          deleteSupabaseDocumentsBatch(uid, 'attendanceSessions', attendanceSessions.map(s => s.id)),
-          deleteSupabaseDocumentsBatch(uid, 'students', students.map(s => s.id)),
+        const [sessionsOk, gradesOk, studentsOk] = await Promise.all([
+          deleteSupabaseCollection(uid, 'attendanceSessions'),
+          deleteSupabaseCollection(uid, 'gradeAssignments'),
+          deleteSupabaseCollection(uid, 'students'),
           saveSupabaseDocument(uid, 'users', uid, {
             classList: [],
             profileData: {
@@ -3564,12 +3617,23 @@ export default function App() {
           role: 'Guru Mapel', waliKelasClass: ''
         });
 
+        markFirestoreBackfillDone(`sessions_${uid}`);
+        markFirestoreBackfillDone(`gradeAssignments_${uid}`);
+        markFirestoreBackfillDone(`students_${uid}`);
+        removeCachedSyncSignature(`sessions_${uid}`);
+        removeCachedSyncSignature(`gradeAssignments_${uid}`);
+        removeCachedSyncSignature(`students_${uid}`);
         localStorage.removeItem(`kaguci_students_${uid}`);
         localStorage.removeItem(`kaguci_classList_${uid}`);
         localStorage.removeItem(`kaguci_avatar_${uid}`);
         localStorage.removeItem(`kaguci_sessions_${uid}`);
+        localStorage.removeItem(`kaguci_assignments_${uid}`);
 
-        showToast('Seluruh data berhasil dihapus dari Supabase.', 'success');
+        if (!sessionsOk || !gradesOk || !studentsOk) {
+          showToast('Reset lokal selesai, namun sebagian penghapusan cloud sedang diantrekan.', 'info');
+        } else {
+          showToast('Seluruh data (termasuk presensi, tugas, dan nilai) berhasil dihapus dari Supabase.', 'success');
+        }
         await finishUI('everything');
 
       } else if (type === 'clear_all_students') {
@@ -4793,8 +4857,6 @@ export default function App() {
             profileData={profileData}
             activeUserFullname={activeUserCustomData?.fullname}
             classList={effectiveClassList}
-            students={effectiveStudents}
-            attendanceSessions={attendanceSessions}
             activeDb={activeDb}
             activeAuth={activeAuth}
             isAdmin={isAdmin}
@@ -5310,6 +5372,140 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+
+                    {/* Tombol Batal & Simpan Data (Tepat di bawah Frame 6 — sejajar, rapi & simetris) */}
+                    {isProfileEditing && (
+                      <div className="p-4 bg-white border-2 border-slate-400 rounded-2xl shadow-xs">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsProfileEditing(false);
+                            }}
+                            disabled={isProfileSaving}
+                            className="w-full px-5 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 text-xs sm:text-sm font-bold flex items-center justify-center rounded-xl transition-all cursor-pointer disabled:opacity-60"
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setIsProfileSaving(true);
+                              trackOp('write', 1);
+                              try {
+                                const cleanProfileData = {
+                                  namaGuruMapel: profileData.namaGuruMapel || '',
+                                  namaKepalaSekolah: profileData.namaKepalaSekolah || '',
+                                  nipGuruMapel: profileData.nipGuruMapel || '',
+                                  nipKepalaSekolah: profileData.nipKepalaSekolah || '',
+                                  namaKurikulum: profileData.namaKurikulum || '',
+                                  nipKurikulum: profileData.nipKurikulum || '',
+                                  jabatanKurikulum: profileData.jabatanKurikulum || 'Wakasek Kurikulum',
+                                  namaKesiswaan: profileData.namaKesiswaan || '',
+                                  nipKesiswaan: profileData.nipKesiswaan || '',
+                                  jabatanKesiswaan: profileData.jabatanKesiswaan || 'Wakasek Kesiswaan',
+                                  namaGuruWali: profileData.namaGuruWali || '',
+                                  nipGuruWali: profileData.nipGuruWali || '',
+                                  jabatanGuruWali: profileData.jabatanGuruWali || 'Guru Wali',
+                                  namaBK: profileData.namaBK || '',
+                                  nipBK: profileData.nipBK || '',
+                                  jabatanBK: profileData.jabatanBK || 'Guru BK',
+                                  namaBK2: profileData.namaBK2 || '',
+                                  nipBK2: profileData.nipBK2 || '',
+                                  namaHumas: profileData.namaHumas || '',
+                                  nipHumas: profileData.nipHumas || '',
+                                  jabatanHumas: profileData.jabatanHumas || 'Wakasek Humas',
+                                  semester: profileData.semester || 'Ganjil',
+                                  tahunPelajaran: profileData.tahunPelajaran || '',
+                                  mataPelajaran: profileData.mataPelajaran || '',
+                                  mataPelajaran2: profileData.mataPelajaran2 || '',
+                                  role: normalizeTeacherRole(profileData.role),
+                                  waliKelasClass: profileData.waliKelasClass || '',
+                                  presensiPinCode: profileData.presensiPinCode || '',
+                                  jumlahSiswaLakiLaki: profileData.jumlahSiswaLakiLaki || 0,
+                                  jumlahSiswaPerempuan: profileData.jumlahSiswaPerempuan || 0,
+                                  pegawaiSignatureUrl: profileData.pegawaiSignatureUrl || '',
+                                  weightAttendance: profileData.weightAttendance ?? 10,
+                                  weightAssignments: profileData.weightAssignments ?? 40,
+                                  weightPTS: profileData.weightPTS ?? 25,
+                                  weightASAS: profileData.weightASAS ?? 25
+                                };
+
+                                // 1. Immediately update state so UI updates instantaneously
+                                setProfileData(cleanProfileData);
+
+                                // 2. Immediately persist to localStorage for instant offline & reload resilience
+                                if (activeUserCustomData?.username) {
+                                  safeSetLocalStorage(`kaguci_profile_${activeUserCustomData.username.toLowerCase().trim()}`, JSON.stringify(cleanProfileData));
+                                }
+                                safeSetLocalStorage('kaguci_profile_cache', JSON.stringify(cleanProfileData));
+                                if (activeAuth.currentUser) {
+                                  cachePegawaiSignature(activeAuth.currentUser.uid, cleanProfileData.pegawaiSignatureUrl || '');
+                                }
+
+                                const activeUid = activeAuth.currentUser?.uid || '';
+                                const activeEmail = activeAuth.currentUser?.email || '';
+                                const activeUnameKey = (
+                                  activeUserCustomData?.username ||
+                                  (activeEmail.includes('@') ? activeEmail.split('@')[0] : '')
+                                ).toLowerCase().trim();
+
+                                const savePayload = {
+                                  profileData: cleanProfileData, // Correct nested format
+                                  ...cleanProfileData,
+                                  ...(activeUid ? { uid: activeUid } : {}),
+                                  ...(activeEmail ? { email: activeEmail } : {}),
+                                  ...(activeUnameKey ? { username: activeUnameKey } : {}),
+                                  updatedAt: new Date().toISOString()
+                                };
+
+                                // 3. Save profile & official signatures directly to Supabase (no Firestore writes!)
+                                const syncTasks: Promise<boolean>[] = [];
+                                if (activeAuth.currentUser) {
+                                  syncTasks.push(
+                                    mergeSupabaseDocument(activeAuth.currentUser.uid, 'users', activeAuth.currentUser.uid, savePayload)
+                                  );
+                                  if (isAdmin) {
+                                    syncTasks.push(
+                                      saveOfficialSignaturesToFirestore(activeDb, activeAuth.currentUser.uid, officialSignatures)
+                                        .then((res) => res === 'ok')
+                                        .catch(() => false)
+                                    );
+                                  }
+                                }
+                                const results = await Promise.all(syncTasks);
+                                const allOk = results.every(Boolean);
+                                lastUsersUsageFetchRef.current = 0;
+                                if (!allOk) {
+                                  showToast('Profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase (cek koneksi / RLS).', 'info');
+                                } else {
+                                  showToast('Profil berhasil disimpan ke Supabase', 'success');
+                                }
+                                setIsProfileEditing(false);
+                              } catch (err) {
+                                console.error('Error saving profile:', err);
+                                if (isQuotaError(err)) {
+                                  notifyQuotaExceeded({ path: 'profile' });
+                                  showToast(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
+                                } else {
+                                  showToast('Profil Berhasil Disimpan di Perangkat Anda', 'info');
+                                }
+                                setIsProfileEditing(false);
+                              } finally {
+                                setIsProfileSaving(false);
+                              }
+                            }}
+                            disabled={isProfileSaving}
+                            className="w-full px-5 py-3 bg-[#8dc63f] hover:bg-[#7bc025] text-white text-xs sm:text-sm font-bold flex items-center justify-center rounded-xl shadow-[0_4px_12px_rgba(5,150,105,0.3)] transition-all gap-2 cursor-pointer disabled:opacity-70 disabled:shadow-none"
+                          >
+                            {isProfileSaving ? (
+                              <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                            ) : null}
+                            Simpan Data
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* 7. Tanda Tangan Digital & Stempel Sekolah */}
                     <div className="p-4 sm:p-5 bg-slate-50 border-2 border-slate-400 rounded-2xl shadow-xs space-y-4">
@@ -5904,135 +6100,6 @@ export default function App() {
                     </motion.div>
                   )}
                 </AnimatePresence>
-
-                {isProfileEditing && (
-                  <div className="flex justify-end gap-3 mt-6">
-                    <button 
-                      onClick={() => {
-                        setIsProfileEditing(false);
-                      }}
-                      disabled={isProfileSaving}
-                      className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold justify-center rounded-xl transition-all"
-                    >
-                      Batal
-                    </button>
-                    <button 
-                      onClick={async () => {
-                        setIsProfileSaving(true);
-                        trackOp('write', 1);
-                        try {
-                          const cleanProfileData = {
-                            namaGuruMapel: profileData.namaGuruMapel || '',
-                            namaKepalaSekolah: profileData.namaKepalaSekolah || '',
-                            nipGuruMapel: profileData.nipGuruMapel || '',
-                            nipKepalaSekolah: profileData.nipKepalaSekolah || '',
-                            namaKurikulum: profileData.namaKurikulum || '',
-                            nipKurikulum: profileData.nipKurikulum || '',
-                            jabatanKurikulum: profileData.jabatanKurikulum || 'Wakasek Kurikulum',
-                            namaKesiswaan: profileData.namaKesiswaan || '',
-                            nipKesiswaan: profileData.nipKesiswaan || '',
-                            jabatanKesiswaan: profileData.jabatanKesiswaan || 'Wakasek Kesiswaan',
-                            namaGuruWali: profileData.namaGuruWali || '',
-                            nipGuruWali: profileData.nipGuruWali || '',
-                            jabatanGuruWali: profileData.jabatanGuruWali || 'Guru Wali',
-                            namaBK: profileData.namaBK || '',
-                            nipBK: profileData.nipBK || '',
-                            jabatanBK: profileData.jabatanBK || 'Guru BK',
-                            namaBK2: profileData.namaBK2 || '',
-                            nipBK2: profileData.nipBK2 || '',
-                            namaHumas: profileData.namaHumas || '',
-                            nipHumas: profileData.nipHumas || '',
-                            jabatanHumas: profileData.jabatanHumas || 'Wakasek Humas',
-                            semester: profileData.semester || 'Ganjil',
-                            tahunPelajaran: profileData.tahunPelajaran || '',
-                            mataPelajaran: profileData.mataPelajaran || '',
-                            mataPelajaran2: profileData.mataPelajaran2 || '',
-                            role: normalizeTeacherRole(profileData.role),
-                            waliKelasClass: profileData.waliKelasClass || '',
-                            presensiPinCode: profileData.presensiPinCode || '',
-                            jumlahSiswaLakiLaki: profileData.jumlahSiswaLakiLaki || 0,
-                            jumlahSiswaPerempuan: profileData.jumlahSiswaPerempuan || 0,
-                            pegawaiSignatureUrl: profileData.pegawaiSignatureUrl || '',
-                            weightAttendance: profileData.weightAttendance ?? 10,
-                            weightAssignments: profileData.weightAssignments ?? 40,
-                            weightPTS: profileData.weightPTS ?? 25,
-                            weightASAS: profileData.weightASAS ?? 25
-                          };
-
-                          // 1. Immediately update state so UI updates instantaneously
-                          setProfileData(cleanProfileData);
-
-                          // 2. Immediately persist to localStorage for instant offline & reload resilience
-                          if (activeUserCustomData?.username) {
-                            safeSetLocalStorage(`kaguci_profile_${activeUserCustomData.username.toLowerCase().trim()}`, JSON.stringify(cleanProfileData));
-                          }
-                          safeSetLocalStorage('kaguci_profile_cache', JSON.stringify(cleanProfileData));
-                          if (activeAuth.currentUser) {
-                            cachePegawaiSignature(activeAuth.currentUser.uid, cleanProfileData.pegawaiSignatureUrl || '');
-                          }
-
-                          const activeUid = activeAuth.currentUser?.uid || '';
-                          const activeEmail = activeAuth.currentUser?.email || '';
-                          const activeUnameKey = (
-                            activeUserCustomData?.username ||
-                            (activeEmail.includes('@') ? activeEmail.split('@')[0] : '')
-                          ).toLowerCase().trim();
-
-                          const savePayload = {
-                            profileData: cleanProfileData, // Correct nested format
-                            ...cleanProfileData,
-                            ...(activeUid ? { uid: activeUid } : {}),
-                            ...(activeEmail ? { email: activeEmail } : {}),
-                            ...(activeUnameKey ? { username: activeUnameKey } : {}),
-                            updatedAt: new Date().toISOString()
-                          };
-                          
-                          // 3. Save profile & official signatures directly to Supabase (no Firestore writes!)
-                          const syncTasks: Promise<boolean>[] = [];
-                          if (activeAuth.currentUser) {
-                            syncTasks.push(
-                              mergeSupabaseDocument(activeAuth.currentUser.uid, 'users', activeAuth.currentUser.uid, savePayload)
-                            );
-                            if (isAdmin) {
-                              syncTasks.push(
-                                saveOfficialSignaturesToFirestore(activeDb, activeAuth.currentUser.uid, officialSignatures)
-                                  .then((res) => res === 'ok')
-                                  .catch(() => false)
-                              );
-                            }
-                          }
-                          const results = await Promise.all(syncTasks);
-                          const allOk = results.every(Boolean);
-                          lastUsersUsageFetchRef.current = 0;
-                          if (!allOk) {
-                            showToast('Profil disimpan di perangkat ini. Gagal menyinkronkan ke Supabase (cek koneksi / RLS).', 'info');
-                          } else {
-                            showToast('Profil berhasil disimpan ke Supabase', 'success');
-                          }
-                          setIsProfileEditing(false);
-                        } catch (err) {
-                          console.error('Error saving profile:', err);
-                          if (isQuotaError(err)) {
-                            notifyQuotaExceeded({ path: 'profile' });
-                            showToast(QUOTA_EXCEEDED_SAVE_MESSAGE, 'info');
-                          } else {
-                            showToast('Profil Berhasil Disimpan di Perangkat Anda', 'info');
-                          }
-                          setIsProfileEditing(false);
-                        } finally {
-                          setIsProfileSaving(false);
-                        }
-                      }}
-                      disabled={isProfileSaving}
-                      className="px-5 py-2.5 bg-[#8dc63f] hover:bg-[#7bc025] text-white text-sm font-bold justify-center rounded-xl shadow-[0_4px_12px_rgba(5,150,105,0.3)] transition-all flex items-center gap-2 disabled:opacity-70 disabled:shadow-none"
-                    >
-                      {isProfileSaving ? (
-                        <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                      ) : null}
-                      Simpan Data
-                    </button>
-                  </div>
-                )}
               </div>
 
               {/* Akses Petugas Presensi (Siswa) - Khusus Wali Kelas & Dual Role */}
@@ -6239,9 +6306,15 @@ export default function App() {
                   <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse"></span>
                   Pusat Pemeliharaan &amp; Reset Data
                 </h3>
-                <p className="text-xs text-slate-600 mb-5 leading-relaxed">
+                <p className="text-xs text-slate-600 mb-3 leading-relaxed">
                   Kelola database absensi Anda secara fleksibel. Lakukan pembersihan riwayat secara berkala untuk menyambut ajaran baru maupun reset total.
                 </p>
+                <div className="mb-5 p-3.5 rounded-xl bg-amber-50 border border-amber-300 flex items-start gap-2.5 text-amber-900">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <p className="text-[11px] leading-relaxed font-medium">
+                    <strong className="font-black text-amber-950">Penting! Sebelum melakukan Reset:</strong> Harap simpan/unduh (backup data) terlebih dahulu seluruh <strong>Laporan Presensi Mapel, Laporan Wali Kelas, Data Nilai, dan laporan penting lainnya</strong> agar tidak lupa dan tetap memiliki arsip data.
+                  </p>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <button
@@ -6260,7 +6333,7 @@ export default function App() {
                       Reset Semester Baru
                     </span>
                     <span className="text-[10px] text-slate-500 leading-normal group-hover:text-emerald-700 transition-colors">
-                      Hapus riwayat sesi absensi semester lalu dengan konfirmasi password. Data siswa &amp; kelas tetap aman.
+                      Hapus riwayat absensi, nama tugas lama, &amp; seluruh nilai (kolom PTS/ASAS/SAS tetap tersedia kosong). Data siswa &amp; kelas tetap aman.
                     </span>
                   </button>
 
@@ -6278,7 +6351,7 @@ export default function App() {
                       Reset Tahun Ajaran Baru
                     </span>
                     <span className="text-[10px] text-slate-500 leading-normal group-hover:text-amber-600 transition-colors">
-                      Hapus semua riwayat absensi, tapi tetap pertahankan seluruh biodata siswa &amp; daftar kelas.
+                      Hapus riwayat absensi, nama tugas lama, &amp; seluruh nilai (PTS/ASAS/SAS tetap kosong). Biodata siswa &amp; kelas tetap aman.
                     </span>
                   </button>
 
@@ -6296,7 +6369,7 @@ export default function App() {
                       Reset Semua Data
                     </span>
                     <span className="text-[10px] text-slate-500 leading-normal group-hover:text-rose-500 transition-colors">
-                      Hapus seluruh daftar siswa, kelas, &amp; seluruh riwayat absensi secara total dan permanen.
+                      Hapus seluruh daftar siswa, kelas, nilai/tugas, &amp; seluruh riwayat absensi secara total dan permanen.
                     </span>
                   </button>
                 </div>
@@ -8003,7 +8076,7 @@ export default function App() {
                 initial={{ opacity: 0, scale: 0.95, y: 15 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.95, y: 15 }}
-                className="bg-white rounded-3xl p-6 md:p-8 shadow-2xl max-w-md w-full space-y-6 border-2 border-slate-400 text-left"
+                className="bg-white rounded-3xl p-6 md:p-8 shadow-2xl max-w-md w-full max-h-[90vh] overflow-y-auto space-y-5 border-2 border-slate-400 text-left"
               >
                 <div className="flex items-start gap-4">
                   <div className={`p-3 rounded-2xl ${resetModalType === 'new_semester' ? 'bg-emerald-50 text-[#8dc63f]' : resetModalType === 'new_year' ? 'bg-amber-50 text-amber-600' : 'bg-rose-50 text-rose-600'}`}>
@@ -8023,10 +8096,11 @@ export default function App() {
                   {resetModalType === 'new_semester' ? (
                     <>
                       <p>
-                        Anda akan mereset data sesi absensi untuk menyambut <strong>Semester Baru</strong>.
+                        Anda akan mereset data sesi absensi serta seluruh data penilaian untuk menyambut <strong>Semester Baru</strong>.
                       </p>
                       <ul className="list-disc list-inside space-y-1 text-slate-600 text-xs mt-2 pl-1 font-sans">
-                        <li>Semua <strong>{attendanceSessions.length} sesi absensi</strong> semester sebelumnya akan direset bersih.</li>
+                        <li>Semua <strong>{attendanceSessions.length} sesi absensi</strong> &amp; nilai kehadiran akan direset bersih (kembali 0).</li>
+                        <li>Semua <strong>nama tugas lama &amp; seluruh nilai</strong> akan dihapus. Kolom <strong>PTS, ASAS / SAS</strong> tetap tersedia dalam keadaan kosong.</li>
                         <li>Master biodata siswa <strong>({students.length} orang)</strong> &amp; daftar kelas tetap aman terlindungi.</li>
                         <li>Status semester pada profil Anda akan diperbarui ke semester baru yang dipilih.</li>
                       </ul>
@@ -8037,9 +8111,9 @@ export default function App() {
                         Anda akan mereset database untuk menyambut <strong>Tahun Ajaran Baru</strong>.
                       </p>
                       <ul className="list-disc list-inside space-y-1 text-slate-600 text-xs mt-2 pl-1 font-sans">
-                        <li>Semua <strong>{attendanceSessions.length} sesi absensi</strong> akan dihapus permanen.</li>
+                        <li>Semua <strong>{attendanceSessions.length} sesi absensi</strong> &amp; statistik kehadiran akan dihapus permanen (kembali 0%).</li>
+                        <li>Semua <strong>nama tugas lama &amp; seluruh nilai</strong> akan dihapus. Kolom <strong>PTS, ASAS / SAS</strong> tetap tersedia dalam keadaan kosong.</li>
                         <li>Data biodata siswa <strong>({students.length} orang)</strong> &amp; daftar kelas tetap aman.</li>
-                        <li>Statistik kehadiran siswa akan kembali kosong (0%).</li>
                       </ul>
                     </>
                   ) : resetModalType === 'clear_all_students' ? (
@@ -8060,6 +8134,7 @@ export default function App() {
                       <ul className="list-disc list-inside space-y-1 text-slate-600 text-xs mt-2 pl-1 mb-2 font-sans">
                         <li>Semua biodata siswa <strong>({students.length} siswa)</strong>.</li>
                         <li>Semua riwayat &amp; <strong>{attendanceSessions.length} sesi absensi</strong> di cloud.</li>
+                        <li>Semua daftar tugas &amp; nilai siswa (Tugas, PTS, ASAS/SAS).</li>
                         <li>Seluruh daftar kelas yang terdaftar.</li>
                         <li>Biodata profil sekolah (Nama Guru, Mata Pelajaran, dsb).</li>
                       </ul>
@@ -8069,6 +8144,20 @@ export default function App() {
                     </>
                   )}
                 </div>
+
+                {(resetModalType === 'new_semester' || resetModalType === 'new_year' || resetModalType === 'everything') && (
+                  <div className="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="text-xs text-amber-950 leading-relaxed space-y-1">
+                      <p className="font-black uppercase tracking-wide text-[11px] text-amber-900">
+                        Wajib Simpan (Backup) Data Terlebih Dahulu!
+                      </p>
+                      <p className="font-medium text-amber-900">
+                        Sebelum menekan tombol reset, mohon <strong>lakukan penyimpanan / unduh (backup data)</strong> terlebih dahulu untuk <strong>Laporan Presensi Mapel, Laporan Wali Kelas, Data Nilai, dll.</strong> agar Anda tidak lupa dan tetap memiliki salinan arsip data.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {resetModalType === 'new_semester' && (
                   <div className="space-y-4 pt-1">
@@ -8287,12 +8376,12 @@ export default function App() {
                   </h3>
                   <p className="text-xs text-slate-600 leading-relaxed font-sans">
                     {resetSuccessModal === 'new_semester'
-                      ? 'Seluruh riwayat dan sesi absensi semester lalu telah direset bersih. Biodata siswa & daftar kelas Anda tetap aman, serta semester baru telah aktif!'
+                      ? 'Seluruh riwayat absensi, nilai kehadiran, serta nama tugas lama telah dihapus bersih. Kolom PTS, ASAS / SAS tetap tersedia dalam keadaan kosong, biodata siswa & daftar kelas aman, dan semester baru aktif!'
                       : resetSuccessModal === 'new_year' 
-                      ? 'Seluruh riwayat, kehadiran, dan sesi absensi telah dibersihkan sepenuhnya dari cloud. Daftar siswa dan kelas Anda tetap terawat dengan aman dan siap kembali digunakan!' 
+                      ? 'Seluruh riwayat absensi, nilai kehadiran, serta nama tugas lama telah dihapus bersih. Kolom PTS, ASAS / SAS tetap tersedia dalam keadaan kosong, dan daftar siswa & kelas tetap aman!' 
                       : resetSuccessModal === 'clear_all_students'
                       ? 'Seluruh data siswa berhasil dihapus secara permanen. Daftar kelas dan riwayat absensi tidak ikut terhapus.'
-                      : 'Seluruh database Anda (daftar siswa, riwayat absensi, sesi absensi, daftar kelas, dan profil sekolah) telah berhasil dihapus seutuhnya secara permanen dari server cloud.'}
+                      : 'Seluruh database Anda (daftar siswa, riwayat absensi, daftar tugas & nilai, daftar kelas, dan profil sekolah) telah berhasil dihapus seutuhnya secara permanen dari server cloud.'}
                   </p>
                 </div>
 

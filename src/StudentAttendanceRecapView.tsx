@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { isWaliKelasOnly } from './roleUtils';
 import { 
   Calendar, 
@@ -12,10 +12,7 @@ import {
   Info,
   ZoomIn,
   ZoomOut,
-  RotateCcw,
-  Upload,
-  Trash2,
-  Lock
+  RotateCcw
 } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { id } from 'date-fns/locale/id';
@@ -31,8 +28,6 @@ import {
   getCachedOfficialSignatures,
   drawKepalaSignatureAndStampPdf,
   drawPegawaiSignaturePdf,
-  processSignatureImageFile,
-  savePegawaiSignatureToFirestore,
   ensureTransparentStampPng,
   enhanceSignatureClarity
 } from './signatureUtils';
@@ -107,11 +102,8 @@ export default function StudentAttendanceRecapView({
   attendanceScope,
   profileData,
   officialSignatures,
-  activeDb,
-  activeAuth,
   defaultClass,
   showToast,
-  onPegawaiSignatureUpdated,
   onBackToClassReport
 }: StudentAttendanceRecapViewProps) {
   const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
@@ -152,26 +144,6 @@ export default function StudentAttendanceRecapView({
   }, [effectiveOfficialSig.kepalaSignatureUrl]);
 
   const pegawaiSigUrl = localPegawaiSigUrl;
-  const pegawaiSigUploadRef = useRef<HTMLInputElement>(null);
-
-  const handleSelfSignatureChange = async (nextUrl: string) => {
-    setLocalPegawaiSigUrl(nextUrl);
-    onPegawaiSignatureUpdated?.(nextUrl);
-    await savePegawaiSignatureToFirestore(activeDb, activeAuth?.currentUser?.uid, nextUrl);
-  };
-
-  const handleUploadSelfSignatureFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const pngUrl = await processSignatureImageFile(file, 500);
-      await handleSelfSignatureChange(pngUrl);
-      showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
-    } catch (err) {
-      showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
-    }
-  };
 
   const isWaliKelas = isWaliKelasOnly(profileData?.role);
   const rawHomeroom = (profileData?.waliKelasClass || '').trim();
@@ -1412,52 +1384,9 @@ export default function StudentAttendanceRecapView({
                 </div>
               </div>
 
-              <div className="p-2.5 bg-white rounded-xl border border-slate-300 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-slate-800">TTD Guru Mapel / Wali Kelas</span>
-                  {pegawaiSigUrl && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleSelfSignatureChange('');
-                        showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
-                      }}
-                      className="text-[10px] font-bold text-rose-600 hover:underline flex items-center gap-0.5 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      Hapus
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="w-12 h-9 rounded-lg border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
-                    {pegawaiSigUrl ? (
-                      <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
-                    ) : (
-                      <UserIcon className="w-3.5 h-3.5 text-slate-400" />
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => pegawaiSigUploadRef.current?.click()}
-                    className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{pegawaiSigUrl ? 'Ganti TTD Sendiri' : 'Upload TTD Sendiri'}</span>
-                  </button>
-                  <input
-                    ref={pegawaiSigUploadRef}
-                    type="file"
-                    accept="image/png, image/jpeg"
-                    onChange={handleUploadSelfSignatureFile}
-                    className="hidden"
-                  />
-                </div>
-                <p className="text-[9.5px] text-slate-500 flex items-center gap-1 leading-tight">
-                  <Lock className="w-3 h-3 text-amber-600 shrink-0" />
-                  <span>TTD Kepala Sekolah &amp; Stempel khusus diisi oleh Admin.</span>
-                </p>
-              </div>
+              <p className="text-[10px] text-slate-500 font-medium px-2.5 py-2 bg-white rounded-xl border border-slate-200 leading-tight">
+                Tanda tangan Guru Mapel / Wali Kelas, Kepala Sekolah &amp; Stempel diatur melalui menu <strong>Profil</strong>.
+              </p>
             </div>
           </div>
         </div>

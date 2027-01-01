@@ -24,7 +24,6 @@ import {
   Eye,
   AlertCircle,
   FileSpreadsheet,
-  Upload,
   Lock,
   MessageCircle,
   Copy,
@@ -60,8 +59,6 @@ import {
   getCachedOfficialSignatures,
   drawKepalaSignatureAndStampPdf,
   drawPegawaiSignaturePdf,
-  processSignatureImageFile,
-  savePegawaiSignatureToFirestore,
   ensureTransparentStampPng,
   enhanceSignatureClarity
 } from './signatureUtils';
@@ -164,8 +161,7 @@ export default function StudentGradesView({
   activeDb,
   activeAuth,
   showToast,
-  initialSubTab = 'input',
-  onPegawaiSignatureUpdated
+  initialSubTab = 'input'
 }: StudentGradesViewProps) {
   const effectiveOfficialSig = officialSignatures || getCachedOfficialSignatures();
   const [localPegawaiSigUrl, setLocalPegawaiSigUrl] = useState<string>(profileData?.pegawaiSignatureUrl || '');
@@ -203,27 +199,6 @@ export default function StudentGradesView({
       cancelled = true;
     };
   }, [effectiveOfficialSig.kepalaSignatureUrl]);
-
-  const gradesPegawaiSigInputRef = useRef<HTMLInputElement>(null);
-
-  const handleSelfSignatureChange = async (nextUrl: string) => {
-    setLocalPegawaiSigUrl(nextUrl);
-    onPegawaiSignatureUpdated?.(nextUrl);
-    await savePegawaiSignatureToFirestore(activeDb, activeAuth?.currentUser?.uid, nextUrl);
-  };
-
-  const handleUploadSelfSignatureFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const pngUrl = await processSignatureImageFile(file, 500);
-      await handleSelfSignatureChange(pngUrl);
-      showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
-    } catch (err) {
-      showToast?.((err as Error).message || 'Gagal memproses gambar tanda tangan.', 'error');
-    }
-  };
   // Effective profile data from props or local storage fallback
   const effectiveProfile: ProfileRecord = useMemo(() => {
     if (profileData && (profileData.mataPelajaran || profileData.tahunPelajaran)) {
@@ -3952,54 +3927,9 @@ export default function StudentGradesView({
                             </div>
                           </div>
 
-                          {/* Upload TTD Guru Mapel / Wali Kelas Sendiri */}
-                          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                            <div className="flex items-center gap-3">
-                              <div className="w-14 h-10 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
-                                {pegawaiSigUrl ? (
-                                  <img src={pegawaiSigUrl} alt="TTD Guru" className="w-full h-full object-contain" />
-                                ) : (
-                                  <UserCheck className="w-4 h-4 text-slate-400" />
-                                )}
-                              </div>
-                              <div>
-                                <p className="text-xs font-bold text-slate-800">TTD Guru Mata Pelajaran / Wali Kelas (Upload Sendiri)</p>
-                                <p className="text-[10.5px] text-slate-500 flex items-center gap-1">
-                                  <Lock className="w-3 h-3 text-amber-600 shrink-0" />
-                                  <span>TTD Kepala Sekolah &amp; Stempel hanya dapat diisi oleh Admin.</span>
-                                </p>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => gradesPegawaiSigInputRef.current?.click()}
-                                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-                              >
-                                <Upload className="w-3.5 h-3.5" />
-                                <span>{pegawaiSigUrl ? 'Ganti TTD Saya' : 'Upload TTD Saya'}</span>
-                              </button>
-                              {pegawaiSigUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    handleSelfSignatureChange('');
-                                    showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
-                                  }}
-                                  className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer"
-                                >
-                                  Hapus
-                                </button>
-                              )}
-                              <input
-                                ref={gradesPegawaiSigInputRef}
-                                type="file"
-                                accept="image/png, image/jpeg"
-                                onChange={handleUploadSelfSignatureFile}
-                                className="hidden"
-                              />
-                            </div>
-                          </div>
+                          <p className="text-[11px] text-slate-500 font-medium text-center px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl">
+                            Tanda tangan Guru Mapel / Wali Kelas, Kepala Sekolah &amp; Stempel diatur melalui menu <strong>Profil</strong>.
+                          </p>
                         </div>
                       );
                     })()}

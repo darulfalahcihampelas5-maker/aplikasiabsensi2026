@@ -448,6 +448,14 @@ export function setCachedSyncSignature(key: string, signature: string): void {
   }
 }
 
+export function removeCachedSyncSignature(key: string): void {
+  try {
+    localStorage.removeItem(`kaguci_supa_sig_${key}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function hasFirestoreBackfillDone(key: string): boolean {
   try {
     return localStorage.getItem(`kaguci_fb_backfill_${key}`) === '1';
@@ -588,6 +596,14 @@ export async function deleteSupabaseCollection(
 ): Promise<boolean> {
   if (!userId || !collectionName) return false;
   const opKey = `col_del|${userId}|${collectionName}`;
+  // Discard stale queued upsert/delete ops for this collection so old records cannot resurrect after reset
+  const existingQueue = readRetryQueue();
+  const prunedQueue = existingQueue.filter(
+    (item) => !(item.userId === userId && item.collectionName === collectionName && item.type !== 'delete_collection')
+  );
+  if (prunedQueue.length !== existingQueue.length) {
+    writeRetryQueue(prunedQueue);
+  }
   try {
     const { error } = await supabase
       .from('app_records')

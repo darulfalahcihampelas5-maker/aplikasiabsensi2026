@@ -56,7 +56,6 @@ import {
 import {
   deleteSupabaseDocument,
   getCachedSyncSignature,
-  getSupabaseCollectionSignature,
   getSupabaseDocument,
   getSupabaseUpdatedAt,
   hasFirestoreBackfillDone,
@@ -73,10 +72,8 @@ import {
   saveOfficialSignaturesToFirestore,
   cachePegawaiSignature,
   compressImageFile,
-  processSignatureImageFile,
   processStampImageFile,
   ensureTransparentStampPng,
-  savePegawaiSignatureToFirestore,
   trimSignatureWhitespace,
   enhanceSignatureClarity,
   drawKepalaSignatureAndStampPdf,
@@ -85,32 +82,6 @@ import {
   detectPdfImageFormat
 } from './signatureUtils';
 import SignatureExportPromptModal from './SignatureExportPromptModal';
-
-export interface IkiStudent {
-  id: string;
-  nisn: string;
-  name: string;
-  class: string;
-  userId?: string;
-}
-
-export interface IkiAttendanceSession {
-  id: string;
-  date: string;
-  className: string;
-  meetingNumber: number;
-  records: Record<string, string>;
-  userId?: string;
-}
-
-export interface IkiStudentAssignment {
-  id: string;
-  title: string;
-  className: string;
-  date: string;
-  scores: Record<string, number | string>;
-  userId?: string;
-}
 
 export interface UploadedDocumentFile {
   id: string;
@@ -210,8 +181,6 @@ interface IkiBulananViewProps {
   };
   activeUserFullname?: string;
   classList?: string[];
-  students?: IkiStudent[];
-  attendanceSessions?: IkiAttendanceSession[];
   activeDb?: Firestore;
   activeAuth?: Auth;
   isAdmin?: boolean;
@@ -554,35 +523,9 @@ const getTemplateByJabatan = (
   };
 };
 
-interface ComputedAppMetrics {
-  monthPrefix: string;
-  // Attendance
-  monthlySessionsCount: number;
-  overallSessionsCount: number;
-  attendanceClassesCount: number;
-  hadirEffective: number;
-  sakit: number;
-  izin: number;
-  alpa: number;
-  totalAttendanceRecords: number;
-  attendanceRate: number;
-  // Grades
-  gradeScopeUsed: 'month' | 'all';
-  assignmentsCount: number;
-  monthlyAssignmentsCount: number;
-  overallAssignmentsCount: number;
-  gradedClassesCount: number;
-  filledGradeEntries: number;
-  expectedGradeEntries: number;
-  gradeCompletenessPct: number;
-  avgGradeScore: number;
-}
-
 export default function IkiBulananView({
   profileData,
   activeUserFullname,
-  students = [],
-  attendanceSessions = [],
   activeDb,
   activeAuth,
   isAdmin = false,
@@ -754,99 +697,6 @@ export default function IkiBulananView({
     return fallback;
   });
 
-  // Load Student Assignments (Input Nilai Siswa) from LocalStorage + read-only Firestore snapshot
-  const [assignments, setAssignments] = useState<IkiStudentAssignment[]>(() => {
-    const uid = activeAuth?.currentUser?.uid || 'guest';
-    try {
-      const raw =
-        localStorage.getItem(`kaguci_assignments_${uid}`) ||
-        localStorage.getItem('kaguci_assignments_guest');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {
-      // Ignore
-    }
-    return [];
-  });
-
-  useEffect(() => {
-    const uid = activeAuth?.currentUser?.uid || 'guest';
-    try {
-      const raw =
-        localStorage.getItem(`kaguci_assignments_${uid}`) ||
-        localStorage.getItem('kaguci_assignments_guest');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setAssignments(parsed);
-      }
-    } catch {
-      // Ignore
-    }
-
-    let cancelled = false;
-    let lastFetchTime = 0;
-    const loadAssignments = async (allowBackfill: boolean) => {
-      const now = Date.now();
-      if (now - lastFetchTime < 5000) return;
-      lastFetchTime = now;
-      try {
-        const sigKey = `gradeAssignments_${uid}`;
-        const remoteSig = await getSupabaseCollectionSignature(uid, 'gradeAssignments');
-        const hasLocal = Boolean(localStorage.getItem(`kaguci_assignments_${uid}`));
-        if (remoteSig && hasLocal && getCachedSyncSignature(sigKey) === remoteSig) {
-          return;
-        }
-
-        let list = (await querySupabaseCollection(uid, 'gradeAssignments')) as unknown as IkiStudentAssignment[];
-        const bfKey = `gradeAssignments_${uid}`;
-        if (list.length === 0 && allowBackfill && activeDb && !hasFirestoreBackfillDone(bfKey) && !isFirestoreQuotaBlocked()) {
-          try {
-            const q = query(collection(activeDb, 'gradeAssignments'), where('userId', '==', uid));
-            const snapshot = await getDocs(q);
-            markFirestoreBackfillDone(bfKey);
-            const fallback: IkiStudentAssignment[] = [];
-            snapshot.forEach((docSnap) => {
-              fallback.push({ id: docSnap.id, ...docSnap.data() } as IkiStudentAssignment);
-            });
-            if (fallback.length > 0) {
-              list = fallback;
-              fallback.forEach((item) => {
-                void saveSupabaseDocument(uid, 'gradeAssignments', item.id, item as unknown as Record<string, unknown>);
-              });
-            }
-          } catch (err) {
-            if (isQuotaError(err)) markFirestoreQuotaBlocked(true);
-            else console.warn('IKI Bulanan fallback assignments load warning:', err);
-          }
-        }
-        if (cancelled) return;
-        setAssignments(list);
-        if (remoteSig) setCachedSyncSignature(sigKey, remoteSig);
-        try {
-          localStorage.setItem(`kaguci_assignments_${uid}`, JSON.stringify(list));
-        } catch {
-          // Ignore quota error on cache update
-        }
-      } catch (err) {
-        console.warn('IKI Bulanan Supabase assignments load warning:', err);
-      }
-    };
-
-    void loadAssignments(true);
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && Date.now() - lastFetchTime > 300000) {
-        void loadAssignments(false);
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      cancelled = true;
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [activeDb, activeAuth]);
-
   const [activeEditorTab, setActiveEditorTab] = useState<'profil' | 'laporan' | 'bukti'>('laporan');
   const [viewMode, setViewMode] = useState<'split' | 'editor' | 'preview'>('split');
   const [showToolbarSettings, setShowToolbarSettings] = useState<boolean>(false);
@@ -913,159 +763,36 @@ export default function IkiBulananView({
 
   const pemprovLogoInputRef = useRef<HTMLInputElement>(null);
   const sekolahLogoInputRef = useRef<HTMLInputElement>(null);
-  const kepalaSigInputRef = useRef<HTMLInputElement>(null);
-  const pegawaiSigInputRef = useRef<HTMLInputElement>(null);
   const schoolStampInputRef = useRef<HTMLInputElement>(null);
 
   const handleUploadSignatureOrStamp = async (
     e: React.ChangeEvent<HTMLInputElement>,
-    field: 'kepalaSignatureUrl' | 'pegawaiSignatureUrl' | 'schoolStampUrl'
+    field: 'schoolStampUrl'
   ) => {
-    if ((field === 'kepalaSignatureUrl' || field === 'schoolStampUrl') && !isAdmin) {
+    if (!isAdmin) {
       e.target.value = '';
-      showToast?.('Tanda Tangan Kepala Sekolah dan Stempel hanya dapat diisi oleh Admin.', 'error');
+      showToast?.('Stempel Sekolah hanya dapat diisi oleh Admin.', 'error');
       return;
     }
-    if ((field === 'kepalaSignatureUrl' || field === 'schoolStampUrl') && isProfileLocked) {
+    if (isProfileLocked) {
       e.target.value = '';
       return;
     }
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const processed =
-        field === 'schoolStampUrl'
-          ? await processStampImageFile(file, 400)
-          : await processSignatureImageFile(file, 500);
+      const processed = await processStampImageFile(file, 400);
       setProfileKop((prev) => ({ ...prev, [field]: processed }));
-      if (field === 'pegawaiSignatureUrl') {
-        const uid = activeAuth?.currentUser?.uid;
-        onPegawaiSignatureUpdated?.(processed);
-        await savePegawaiSignatureToFirestore(activeDb, uid, processed);
-        if (uid) {
-          void mergeSupabaseDocument(uid, 'iki_profiles', uid, {
-            pegawaiSignatureUrl: processed,
-            updatedAt: new Date().toISOString()
-          });
-        }
-        showToast?.('TTD Guru Mapel / Wali Kelas berhasil diunggah dan disimpan.', 'success');
-      } else {
-        showToast?.(
-          'Berkas tanda tangan / stempel (latar transparan) berhasil diperbarui. Klik Simpan.',
-          'success'
-        );
-      }
+      showToast?.(
+        'Berkas stempel (latar transparan) berhasil diperbarui. Klik Simpan.',
+        'success'
+      );
     } catch (err) {
       showToast?.((err as Error).message || 'Gagal mengunggah file tanda tangan/stempel.', 'error');
     } finally {
       e.target.value = '';
     }
   };
-
-  // Compute real live metrics from Presensi & Input Nilai Siswa
-  const appMetrics: ComputedAppMetrics = useMemo(() => {
-    const monthIndex = Math.max(0, MONTHS_ID.indexOf(draft.bulan));
-    const monthNumStr = String(monthIndex + 1).padStart(2, '0');
-    const monthPrefix = `${draft.tahun}-${monthNumStr}`;
-
-    // 1. Rekap Daftar Hadir Siswa
-    const monthlySessions = attendanceSessions.filter((s) =>
-      (s.date || '').startsWith(monthPrefix)
-    );
-    let hadirEffective = 0;
-    let sakit = 0;
-    let izin = 0;
-    let alpa = 0;
-    const attendanceClassSet = new Set<string>();
-
-    monthlySessions.forEach((session) => {
-      if (session.className) attendanceClassSet.add(session.className);
-      Object.values(session.records || {}).forEach((status) => {
-        if (status === 'Hadir' || status === 'Dispen') hadirEffective += 1;
-        else if (status === 'Sakit') sakit += 1;
-        else if (status === 'Izin') izin += 1;
-        else if (status === 'Alpa') alpa += 1;
-      });
-    });
-
-    const totalAttendanceRecords = hadirEffective + sakit + izin + alpa;
-    const attendanceRate =
-      totalAttendanceRecords > 0
-        ? Math.round((hadirEffective / totalAttendanceRecords) * 1000) / 10
-        : 0;
-
-    // 2. Rekap Daftar Nilai Siswa
-    const monthlyAssignments = assignments.filter((a) =>
-      (a.date || '').startsWith(monthPrefix)
-    );
-    const gradeScopeUsed: 'month' | 'all' =
-      draft.gradeScope === 'month'
-        ? 'month'
-        : draft.gradeScope === 'all'
-        ? 'all'
-        : monthlyAssignments.length > 0
-        ? 'month'
-        : 'all';
-
-    const targetAssignments = gradeScopeUsed === 'month' ? monthlyAssignments : assignments;
-    const gradedClassSet = new Set<string>();
-    let filledGradeEntries = 0;
-    let expectedGradeEntries = 0;
-    let totalScoreSum = 0;
-    let numericScoreCount = 0;
-
-    targetAssignments.forEach((assign) => {
-      if (assign.className) gradedClassSet.add(assign.className);
-      const classStudents = students.filter((st) => st.class === assign.className);
-      const scoreObj = assign.scores || {};
-      const recordedKeys = Object.keys(scoreObj);
-      const expectedForThis = classStudents.length > 0 ? classStudents.length : recordedKeys.length;
-      expectedGradeEntries += expectedForThis;
-
-      Object.values(scoreObj).forEach((val) => {
-        if (val !== '' && val !== null && val !== undefined) {
-          filledGradeEntries += 1;
-          const num = Number(val);
-          if (!Number.isNaN(num)) {
-            totalScoreSum += num;
-            numericScoreCount += 1;
-          }
-        }
-      });
-    });
-
-    const gradeCompletenessPct =
-      expectedGradeEntries > 0
-        ? Math.min(100, Math.round((filledGradeEntries / expectedGradeEntries) * 1000) / 10)
-        : filledGradeEntries > 0
-        ? 100
-        : 0;
-
-    const avgGradeScore =
-      numericScoreCount > 0 ? Math.round((totalScoreSum / numericScoreCount) * 10) / 10 : 0;
-
-    return {
-      monthPrefix,
-      monthlySessionsCount: monthlySessions.length,
-      overallSessionsCount: attendanceSessions.length,
-      attendanceClassesCount: attendanceClassSet.size,
-      hadirEffective,
-      sakit,
-      izin,
-      alpa,
-      totalAttendanceRecords,
-      attendanceRate,
-      gradeScopeUsed,
-      assignmentsCount: targetAssignments.length,
-      monthlyAssignmentsCount: monthlyAssignments.length,
-      overallAssignmentsCount: assignments.length,
-      gradedClassesCount: gradedClassSet.size,
-      filledGradeEntries,
-      expectedGradeEntries,
-      gradeCompletenessPct,
-      avgGradeScore
-    };
-  }, [attendanceSessions, assignments, students, draft.bulan, draft.tahun, draft.gradeScope]);
 
   // Helper to construct the 4 standard RHK rows with integrated Quantity-Quality-Time IKI
   const buildCanonicalRhkRows = (existingRows: RhkRow[] = draft.rhkRows): RhkRow[] => {
@@ -1196,7 +923,7 @@ export default function IkiBulananView({
         }
       }
 
-      // Auto-check checklist statuses if indicator has Drive link or live app data
+      // Auto-check checklist statuses if indicator has Drive link inside IKI
       const skbmRow = nextRows.find((r) => r.id === 'rhk_auto_skbm');
       const modulRow = nextRows.find((r) => r.id === 'rhk_auto_modul');
       const presensiRow = nextRows.find((r) => r.id === 'rhk_auto_presensi');
@@ -1223,7 +950,8 @@ export default function IkiBulananView({
         }
         if (
           lower.includes('daftar hadir') &&
-          (appMetrics.monthlySessionsCount > 0 || (presensiRow && getRowDriveLinks(presensiRow).length > 0)) &&
+          presensiRow &&
+          getRowDriveLinks(presensiRow).length > 0 &&
           !chk.checked
         ) {
           changed = true;
@@ -1231,7 +959,8 @@ export default function IkiBulananView({
         }
         if (
           lower.includes('daftar nilai') &&
-          (appMetrics.assignmentsCount > 0 || (nilaiRow && getRowDriveLinks(nilaiRow).length > 0)) &&
+          nilaiRow &&
+          getRowDriveLinks(nilaiRow).length > 0 &&
           !chk.checked
         ) {
           changed = true;
@@ -1249,7 +978,6 @@ export default function IkiBulananView({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    appMetrics,
     profileKop.mapelTugasTambahan,
     draft.bulan,
     draft.tahun
@@ -2893,7 +2621,6 @@ export default function IkiBulananView({
     draft,
     profileKop,
     averageCapaian,
-    appMetrics,
     checkedAttachments
   ]);
 
@@ -4182,28 +3909,16 @@ export default function IkiBulananView({
                   </h3>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    {/* Tanda Tangan Kepala Sekolah (Admin Only) */}
-                    <div className={`p-3.5 rounded-xl border space-y-2.5 ${isAdmin ? 'border-slate-200 bg-slate-50/70' : 'border-slate-200 bg-slate-100/80 opacity-85'}`}>
+                    {/* Tanda Tangan Kepala Sekolah (Read-only — upload hanya di Menu Profil) */}
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-100/80 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-slate-700 flex items-center gap-1">
-                          {!isAdmin && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                           <span>Tandatangan Kepala Sekolah</span>
                         </span>
-                        {isAdmin ? (
-                          profileKop.kepalaSignatureUrl && !isProfileLocked && (
-                            <button
-                              type="button"
-                              onClick={() => setProfileKop((p) => ({ ...p, kepalaSignatureUrl: '' }))}
-                              className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
-                            >
-                              Hapus
-                            </button>
-                          )
-                        ) : (
-                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">
-                            Khusus Admin
-                          </span>
-                        )}
+                        <span className="text-[10px] font-bold text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                          Menu Profil
+                        </span>
                       </div>
                       <div className="flex items-center gap-3">
                         <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
@@ -4217,29 +3932,12 @@ export default function IkiBulananView({
                             <FileText className="w-4 h-4 text-slate-400" />
                           )}
                         </div>
-                        <button
-                          type="button"
-                          disabled={!isAdmin || isProfileLocked}
-                          onClick={() => kepalaSigInputRef.current?.click()}
-                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer disabled:bg-slate-200/70 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
-                        >
-                          <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>{isAdmin ? 'Upload TTD' : 'Terkunci'}</span>
-                        </button>
-                        <input
-                          ref={kepalaSigInputRef}
-                          type="file"
-                          disabled={!isAdmin || isProfileLocked}
-                          accept="image/png, image/jpeg"
-                          onChange={(e) => handleUploadSignatureOrStamp(e, 'kepalaSignatureUrl')}
-                          className="hidden"
-                        />
-                      </div>
-                      {!isAdmin && (
-                        <p className="text-[10px] text-slate-500 font-medium leading-tight">
-                          Hanya dapat diisi atau diubah oleh Admin.
+                        <p className="text-[10.5px] text-slate-600 font-medium leading-tight">
+                          {profileKop.kepalaSignatureUrl
+                            ? 'TTD tersimpan otomatis. Upload/ubah hanya di menu Profil.'
+                            : 'Belum diunggah. Upload hanya di menu Profil (Admin).'}
                         </p>
-                      )}
+                      </div>
                     </div>
 
                     {/* Stempel Sekolah (Admin Only) */}
@@ -4302,31 +4000,16 @@ export default function IkiBulananView({
                       )}
                     </div>
 
-                    {/* Tanda Tangan Guru Mapel / Wali Kelas (Upload Sendiri) */}
-                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                    {/* Tanda Tangan Guru Mapel / Wali Kelas (Read-only — upload hanya di Menu Profil) */}
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-100/80 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-700">TTD Guru Mapel / Wali Kelas</span>
-                        {profileKop.pegawaiSignatureUrl && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setProfileKop((p) => ({ ...p, pegawaiSignatureUrl: '' }));
-                              onPegawaiSignatureUpdated?.('');
-                              const uid = activeAuth?.currentUser?.uid;
-                              await savePegawaiSignatureToFirestore(activeDb, uid, '');
-                              if (uid) {
-                                void mergeSupabaseDocument(uid, 'iki_profiles', uid, {
-                                  pegawaiSignatureUrl: '',
-                                  updatedAt: new Date().toISOString()
-                                });
-                              }
-                              showToast?.('TTD Guru Mapel / Wali Kelas dihapus.', 'info');
-                            }}
-                            className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
-                          >
-                            Hapus
-                          </button>
-                        )}
+                        <span className="text-xs font-bold text-slate-700 flex items-center gap-1">
+                          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span>TTD Guru Mapel / Wali Kelas</span>
+                        </span>
+                        <span className="text-[10px] font-bold text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                          Menu Profil
+                        </span>
                       </div>
                       <div className="flex items-center gap-3">
                         <div className="w-16 h-12 rounded-lg border border-slate-300 bg-white flex items-center justify-center overflow-hidden shrink-0">
@@ -4340,25 +4023,12 @@ export default function IkiBulananView({
                             <UserCheck className="w-4 h-4 text-slate-400" />
                           )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => pegawaiSigInputRef.current?.click()}
-                          className="flex-1 py-2 px-3 rounded-lg bg-white border border-slate-300 hover:border-emerald-600 text-xs font-bold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>{profileKop.pegawaiSignatureUrl ? 'Ganti TTD' : 'Upload TTD'}</span>
-                        </button>
-                        <input
-                          ref={pegawaiSigInputRef}
-                          type="file"
-                          accept="image/png, image/jpeg"
-                          onChange={(e) => handleUploadSignatureOrStamp(e, 'pegawaiSignatureUrl')}
-                          className="hidden"
-                        />
+                        <p className="text-[10.5px] text-slate-600 font-medium leading-tight">
+                          {profileKop.pegawaiSignatureUrl
+                            ? 'TTD tersimpan otomatis. Upload/ubah hanya di menu Profil.'
+                            : 'Belum diunggah. Upload hanya di menu Profil.'}
+                        </p>
                       </div>
-                      <p className="text-[10px] text-slate-500 font-medium leading-tight">
-                        Dapat diunggah langsung oleh Guru Mapel / Wali Kelas &amp; tersimpan otomatis.
-                      </p>
                     </div>
                   </div>
                 </div>
@@ -5829,7 +5499,7 @@ export default function IkiBulananView({
                   Reset Form Laporan Bulanan?
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Tindakan ini akan mereset narasi kegiatan dan tautan link Google Drive bukti lampiran untuk memulai laporan bulan baru (data Presensi &amp; Nilai dari aplikasi akan disinkronkan ulang). Data{' '}
+                  Tindakan ini akan mereset narasi kegiatan dan tautan link Google Drive bukti lampiran untuk memulai laporan bulan baru. Data{' '}
                   <strong>Profil &amp; Kop Instansi</strong> serta draft yang sudah disimpan di Firebase tetap aman.
                 </p>
               </div>
